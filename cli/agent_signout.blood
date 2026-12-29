@@ -1,0 +1,203 @@
+/// `aws agent-registry sign-out`: ends sign-ins at whoever gave them, and forgets them here.
+namespace aws
+
+/// A file with tokens that could not be revoked before: what is in it, or why that can't be read.
+priv struct RegPending { path: str, held: V, why: str = "" }
+
+priv fn reg_pending_name(endpoint: str, id: str) -> str { let name = reg_entry_name(endpoint, id); if reg_is_bare_id(id) { "$id.$name" } else { name } }
+
+/// The registry in the name of such a file; `None` where it isn't one.
+priv fn reg_pending_id(name: str) -> Option<str> {
+    if reg_is_entry_name(name) { return .Some("") }
+    let dot = name.find(".") ?? return .None
+    if reg_is_bare_id(name[..dot]) && reg_is_entry_name(name[dot + 1..]) { .Some("${name[..dot]}") } else { .None }
+}
+
+priv fn reg_tokens_fit(v: V) -> bool {
+    let .List(all) = v else { return false }
+    for t in all {
+        if !(t is .Map(_)) || !t.copy_of("refreshToken").truthy() || !t.copy_of("revocationEndpoint").truthy() { return false }
+        for key in ["refreshToken", "revocationEndpoint", "clientId", "issuer"] { if t.get(key).is_some() && !(t.copy_of(key) is .Str(_)) { return false } }
+    }
+    all.len() > 0
+}
+
+priv fn reg_bad_pending(path: str, why: str) -> Option<RegPending> { .Some(RegPending { path: path.clone(), held: .Null, why: why.clone() }) }
+
+/// `None` where there is no such file.
+priv fn reg_read_pending(path: str) -> Option<RegPending> needs { std.sys.Fs } {
+    let text = match try kit_read_words(path) { .Ok(t) => t ?? return reg_bad_pending(path, "it is not valid JSON"), .Err(std.sys.IoError { kind, .. }) => return if kind == .NotFound { .None } else { reg_bad_pending(path, "${os_error(kind)}: ${py_repr(path)}") } }
+    let v = match try parse_json(text) { .Ok(v) => v, .Err(_) => return reg_bad_pending(path, "it is not valid JSON") }
+    if !(v is .Map(_)) { return reg_bad_pending(path, "it is not a JSON object") }
+    let (id, endpoint) = (v.copy_of("registryId").text_or(""), v.copy_of("endpoint").text_or(""))
+    if id == "" || endpoint == "" { return reg_bad_pending(path, "it names no registry or no endpoint") }
+    if split_path(path).1 != reg_pending_name(endpoint, id) { return reg_bad_pending(path, "its name does not match the registry and endpoint in it") }
+    if !reg_tokens_fit(v.copy_of("tokens")) { return reg_bad_pending(path, "it holds no list of refresh tokens to revoke") }
+    let own = Dict.new()
+    for key in ["registryId", "endpoint", "tokens"] { own.push(key, v.copy_of(key)) }
+    .Some(RegPending { path: path.clone(), held: .Map(own) })
+}
+
+priv fn reg_names_in(dir: str) -> Vec<str> needs { std.sys.Fs } { let out: Vec<str> = []; for e in std.sys.Fs.list(dir) ?? [] { out.push(e.name.clone()) }; out.sort(); out }
+
+priv fn reg_all_pending() -> Vec<RegPending> needs { Vars, std.sys.Fs } {
+    let dir = reg_pending_dir()
+    if (try std.sys.Fs.list(dir)) is .Err(std.sys.IoError { kind, .. }) { return if kind == .NotFound { [] } else { [RegPending { path: dir.clone(), held: .Null, why: "${os_error(kind)}: ${py_repr(dir)}" }] } }
+    let out: Vec<RegPending> = []
+    for n in reg_names_in(dir) { if reg_pending_id(n).is_some() { if reg_read_pending("$dir/$n") is .Some(p) { out.push(p) } } }
+    out
+}
+
+/// Adds the token of a sign-in to those that are still to be revoked.
+priv fn reg_add_pending(entry: V) needs { World } fails { OsFail } {
+    let (id, endpoint) = (entry.copy_of("registryId").text_or(""), entry.copy_of("endpoint").text_or(""))
+    if id == "" || endpoint == "" { fail OsFail { text: "the cached sign-in names no registry or no endpoint" } }
+    let token = Dict.new()
+    for key in ["refreshToken", "revocationEndpoint", "clientId", "issuer"] { let s = entry.copy_of(key).text_or(""); if s != "" { token.push(key, .Str(s)) } }
+    if !token.has("refreshToken") || !token.has("revocationEndpoint") { fail OsFail { text: "the cached sign-in has no refresh token or revocation endpoint that can be kept" } }
+    let path = "${reg_pending_dir()}/${reg_pending_name(endpoint, id)}"
+    let all: Vec<V> = []
+    if reg_read_pending(path) is .Some(p) {
+        if p.why != "" { fail OsFail { text: "could not read $path: ${p.why}" } }
+        if p.held.copy_of("tokens") is .List(l) { all = l.clone() }
+    }
+    let known = false
+    for t in all { if same_value(t.copy_of("refreshToken"), token.copy_of("refreshToken")) { known = true } }
+    if !known { all.push(.Map(token)) }
+    let d = Dict.new()
+    d.push("registryId", .Str(id))
+    d.push("endpoint", .Str(endpoint))
+    d.push("tokens", .List(all))
+    reg_write_entry(path, d)?
+}
+
+/// Takes the tokens that are revoked out of their file, which goes with the last.
+priv fn reg_drop_pending(path: str, gone: Vec<str>) needs { World } fails { OsFail } {
+    let .Some(p) = reg_read_pending(path) else { return }
+    if p.why != "" { fail OsFail { text: "could not read $path: ${p.why}" } }
+    let .List(all) = p.held.copy_of("tokens") else { return }
+    let left: Vec<V> = []
+    for t in all { if !gone.contains(t.str_of("refreshToken")) { left.push(t.clone()) } }
+    if left.len() == 0 { try { kit_unlink(path)? } catch { std.sys.IoError { kind, .. } => if kind != .NotFound { fail os_fail(kind, path) } }; return }
+    if left.len() == all.len() { return }
+    if p.held is .Map(d) { let own = d.clone(); own.set("tokens", .List(left)); reg_write_entry(path, own)? }
+}
+
+/// Why the token of a sign-in is still good; `None` when it isn't.
+priv fn reg_revoke(entry: V, bundle: str) -> Option<str> needs { World } {
+    let ask = form([("token", py_str(entry.copy_of("refreshToken"))), ("token_type_hint", "refresh_token"), ("client_id", if entry.copy_of("clientId").truthy() { py_str(entry.copy_of("clientId")) } else { "" })])
+    match move try reg_fetch(entry.str_of("revocationEndpoint"), .Some(ask), "endpoint", bundle) {
+        .Ok(_) => .None
+        .Err(e) => .Some(match e {
+            .Status { code, .. } => { let body = reg_printable(e.body(1200)); "HTTP $code from the identity provider${if body == "" { "" } else { ": $body" }}" }
+            .Unreached { reason } => reg_printable(reason)
+            _ => reg_printable(e.text())
+        })
+    }
+}
+
+priv fn reg_label(entry: V) -> str { "Registry ${reg_shown(entry.copy_of("registryId"))} at ${reg_shown(entry.copy_of("endpoint"))}" }
+
+priv fn reg_again(entry: V) -> str { "run aws agent-registry sign-out --registry-id ${reg_shown(entry.copy_of("registryId"))} again" }
+
+priv fn reg_unreadable(p: RegPending, how: str) needs { std.sys.Stdio } {
+    warn("$how not read the refresh tokens kept for revocation in ${p.path} (${reg_printable(p.why)}). Left it in place: check it, and delete it once its refresh tokens are revoked or have expired.\n")
+}
+
+/// Tries again what an earlier sign-out could not do.
+priv fn reg_retry(p: RegPending, bundle: str) -> bool needs { World } {
+    if p.why != "" { reg_unreadable(p, "Could"); return false }
+    let label = reg_label(p.held)
+    let gone: Vec<str> = []
+    let count: u64 = 0
+    if p.held.copy_of("tokens") is .List(all) {
+        count = all.len()
+        for t in all {
+            match reg_revoke(t, bundle) {
+                .None => { gone.push(t.str_of("refreshToken")); warn("$label: revoked a refresh token that an earlier sign-out could not revoke.\n") }
+                .Some(why) => warn("$label: could not revoke a refresh token that an earlier sign-out could not revoke either ($why). Kept it so the revocation can be retried: ${reg_again(p.held)}.\n")
+            }
+        }
+    }
+    if gone.len() > 0 { if (try reg_drop_pending(p.path, gone)) is .Err(OsFail { text }) { warn("$label: could not remove the revoked refresh tokens from ${p.path}: ${reg_printable(text)}\n"); return false } }
+    gone.len() == count
+}
+
+/// False when a file can't be removed, which `so_far` then says too.
+priv fn reg_remove_entry(path: str, so_far: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let why = try { kit_unlink(path)?; "" } catch { std.sys.IoError { kind, .. } => if kind == .NotFound { "" } else { "${os_error(kind)}: ${py_repr(path)}" } }
+    if why != "" { warn("$so_far; could not remove $path: ${reg_printable(why)}\n") }
+    why == ""
+}
+
+priv fn reg_end(path: str, entry: V, bundle: str) -> bool needs { World } {
+    let label: str = if entry.is_null() { "Unreadable cache entry" } else { reg_label(entry) }
+    let done: str = "revoked the refresh token"
+    if entry.is_null() { done = "did not revoke the refresh token (the CLI cannot read the entry)" }
+    else if !entry.copy_of("refreshToken").truthy() { done = "did not revoke the refresh token (there is no refresh token)" }
+    else if entry.copy_of("revocationEndpoint").text_or("") == "" { done = "did not revoke the refresh token (the identity provider does not advertise a revocation endpoint)" }
+    else if reg_revoke(entry, bundle) is .Some(why) {
+        // The token is still good, and without it nobody could end that.
+        if (try reg_add_pending(entry)) is .Err(OsFail { text }) {
+            warn("$label: could not revoke the refresh token ($why), and could not keep it to retry the revocation later (${reg_printable(text)}). Left the sign-in in place so the revocation can be retried: ${reg_again(entry)}.\n")
+            return false
+        }
+        if reg_remove_entry(path, "$label: could not revoke the refresh token ($why); kept it so the revocation can be retried") {
+            warn("$label: could not revoke the refresh token ($why). Removed the sign-in from this machine and kept the refresh token so the revocation can be retried: ${reg_again(entry)}.\n")
+        }
+        return false
+    }
+    if !reg_remove_entry(path, "$label: $done") { return false }
+    warn("$label: $done; removed the sign-in.\n")
+    true
+}
+
+/// Where `--endpoint-url` leads; empty without it.
+priv fn reg_asked_endpoint(root: Table, service: u64, top: Top) -> str needs { World } fails { Stop } {
+    let .Some(url) = top.g.endpoint else { return "" }
+    if url == "" { return "" }
+    let place = top.s.region_or_own()? ?? ""
+    if place != "" { return reg_endpoint(root, service, top, place, true)? }
+    reg_no_query(url, true)?
+    reg_https(url, "registry endpoint")?
+    kit_no_slash(url)
+}
+
+pub fn registry_sign_out(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let given = a.text("registry_id") ?? ""
+    if (given != "") == a.is("all") { fail bad_params("Specify exactly one of --registry-id and --all.") }
+    let dir = reg_cache_dir()
+    let pending: Vec<RegPending> = []
+    let entries: Vec<(str, V)> = []
+    let rests: Vec<str> = []
+    if a.is("all") {
+        pending = reg_all_pending()
+        for n in reg_names_in(dir) { if reg_is_entry_name(n) { entries.push(("$dir/$n", reg_read_object("$dir/$n"))) } }
+        for d in [dir.clone(), reg_pending_dir()] { for n in reg_names_in(d) { if reg_is_temp_name(n) { rests.push("$d/$n") } } }
+        if pending.len() == 0 && entries.len() == 0 && rests.len() == 0 { warn("Not signed in.\n"); return 0 }
+    } else {
+        let id = reg_bare_id(given)?
+        let endpoint = reg_asked_endpoint(root, service, top)?
+        let elsewhere: Vec<RegPending> = []
+        for p in reg_all_pending() {
+            if p.why == "" { if p.held.str_of("registryId") == id && (endpoint == "" || reg_same_place(p.held.str_of("endpoint")) == reg_same_place(endpoint)) { pending.push(p.clone()) } }
+            else if (reg_pending_id(split_path(p.path).1) ?? "") == id { pending.push(p.clone()) }
+            else { elsewhere.push(p.clone()) }
+        }
+        for n in reg_names_in(dir) {
+            if !reg_is_entry_name(n) { continue }
+            let v = reg_read_object("$dir/$n")
+            if v.copy_of("registryId").text_or("") == id && (endpoint == "" || reg_same_place(v.copy_of("endpoint").text_or("")) == reg_same_place(endpoint)) { entries.push(("$dir/$n", v)) }
+        }
+        for p in elsewhere { reg_unreadable(p, "Warning: could") }
+        if pending.len() == 0 && entries.len() == 0 { warn("No cached sign-in for $id${if endpoint == "" { "" } else { " at $endpoint" }}.\n"); return 0 }
+    }
+    let bundle = top.g.times.bundle.clone()
+    let good = true
+    for p in pending { if !reg_retry(p, bundle) { good = false } }
+    for e in entries { if !reg_end(e.0, e.1, bundle) { good = false } }
+    for path in rests {
+        try { kit_unlink(path)?; warn("Removed the unfinished cache write $path.\n") } catch { std.sys.IoError { kind, .. } => if kind != .NotFound { warn("Could not remove the unfinished cache write $path: ${reg_printable("${os_error(kind)}: ${py_repr(path)}")}\n"); good = false } }
+    }
+    if good { 0 } else { 1 }
+}

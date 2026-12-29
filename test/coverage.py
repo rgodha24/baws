@@ -3,6 +3,10 @@
     gen/py test/coverage.py
 """
 import collections, concurrent.futures, os, subprocess, sys
+
+if not os.environ.get('INSIDE') and sys.platform != 'darwin':  # Without a network, as these are all the commands there are.
+    os.environ['INSIDE'] = '1'
+    os.execvp('unshare', ['unshare', '-rn', 'sh', '-c', 'ip link set lo up; exec "$@"', 'sh', sys.executable, *sys.argv])
 from diff import OURS, create_clidriver
 
 HOME = '/nonexistent'
@@ -28,9 +32,10 @@ def main():
     rows = [r for n, c in driver.subcommand_table.items() if n != 'help' for r in walk([n], c)]
     ops = [r for r in rows if r[1] == 'ServiceOperation']
     rest = [r for r in rows if r[1] != 'ServiceOperation']
-    env = {'HOME': HOME, 'PATH': os.environ['PATH'], 'AWS_EC2_METADATA_DISABLED': 'true', 'AWS_REGION': 'us-east-1', 'AWS_ACCESS_KEY_ID': 'x', 'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_MAX_ATTEMPTS': '1'}
+    env = {'HOME': HOME, 'BAWS_FALLBACK': 'off', 'PATH': os.environ['PATH'], 'AWS_EC2_METADATA_DISABLED': 'true', 'AWS_REGION': 'us-east-1', 'AWS_ACCESS_KEY_ID': 'x', 'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_MAX_ATTEMPTS': '1'}
     def ask(r):
-        p = subprocess.run([OURS] + r[0] + needs(r[0], driver), env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+        try: p = subprocess.run([OURS] + r[0] + needs(r[0], driver), env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=10)
+        except subprocess.TimeoutExpired: return False  # It waits for a browser or a server.
         if b'Could not connect' not in p.stderr and '-v' in sys.argv: print(p.returncode, r, p.stderr[-150:])
         return b'not supported by baws' in p.stderr
     with concurrent.futures.ThreadPoolExecutor(16) as pool: no = [r for r, bad in zip(rest, pool.map(ask, rest)) if bad]

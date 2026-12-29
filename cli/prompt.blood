@@ -18,7 +18,14 @@ pub struct Question {
 }
 
 /// What was typed and not used yet, which may be for the next question.
-pub struct Typist { held: Vec<u8> = [], warned: bool = false }
+pub struct Typist {
+    held: Vec<u8> = []
+    warned: bool = false
+    /// What [[Typist.line]] got.
+    lines: Vec<str> = []
+    /// Whether the command goes on when it is broken off, and nothing is to be said of that.
+    pub calm: bool = false
+}
 
 priv struct Key { name: str, text: str = "" }
 
@@ -32,7 +39,7 @@ priv const NOTE_NOW: str = "\u{1b}[0;38;5;16;48;5;248m"
 priv const GROOVE: str = "\u{1b}[0;48;5;248m"
 priv const HANDLE: str = "\u{1b}[0;48;5;238m"
 
-pub fn interrupted() -> Stop needs { std.sys.Stdio } { print("\n"); Stop { code: 130, text: "" } }
+pub fn interrupted() -> Stop needs { std.sys.Stdio } { print("\n"); silent(130, "") }
 
 // The keys.
 
@@ -564,6 +571,72 @@ priv fn Typist.check(mut t: Typist, mode: Option<std.sys.TtyMode>, prompt: str) 
 /// Waits for the answer to where the cursor is, so that nobody else gets it.
 priv fn Typist.settle(mut t: Typist) needs { std.sys.Stdio, std.sys.Poll } { while t.report().is_none() { if !typing(1000) || !t.hear() { return } } }
 
+/// `compat_input`: a line with the keys that a shell has, and the lines before it on the arrow keys.
+/// At a terminal it can be as long as it likes, which the code of a sign-in needs.
+pub fn Typist.line(mut t: Typist, prompt: str) -> str needs { World } fails { Stop } {
+    print(prompt)
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return read_line() ?? fail general("EOF when reading a line") }
+    let mode = raw_terminal()
+    let cols = std.num.max(screen_size().1, 1u64)
+    let from = width_of(prompt.split("\n")[prompt.split("\n").len() - 1])
+    let none = Question { prompt: "" }
+    let d = Desk {}
+    let all = t.lines.clone()
+    all.push("")
+    let which = all.len() - 1
+    // Where the cursor is, counted in columns from the start of the prompt's last line.
+    let now = from
+    let how = ""
+    let row: Option<u64> = .None
+    let meta = false
+    while how == "" {
+        let key = t.next(mut row)
+        let end = d.chars.len()
+        let adds = key.name == "" && !meta && d.at == end
+        let step = match key.name { "up" | "c-p" => if which > 0 { which - 1 } else { which }, "down" | "c-n" => if which + 1 < all.len() { which + 1 } else { which }, _ => which }
+        match key.name {
+            "c-c" => { how = "stop"; continue }
+            "eof" => { how = if end == 0 { "end" } else { "done" }; continue }
+            "c-m" | "c-j" => { how = "done"; continue }
+            "escape" => { meta = t.held.len() > 0 || typing(1000); continue }
+            "row" => continue
+            "c-d" => if end == 0 { how = "end"; continue } else { let _ = d.press(key, meta, none) }
+            "c-i" => d.insert("\t", none)
+            "c-l" => { print("\u{1b}[H\u{1b}[2J$prompt"); now = from }
+            _ => if step != which {
+                all[which] = d.text()
+                which = step
+                d.swap(0, end, letters(all[which]))
+            } else { let _ = d.press(key, meta, none) }
+        }
+        meta = false
+        let text = if adds { drawn(key.text) } else { shown_as(d.chars, d.chars.len()) }
+        let total = (if adds { now } else { from }) + width_of(text)
+        // A line that ends at the edge has the cursor wait there until something is written after it.
+        let edge = if total % cols == 0 && total > from { " \r" } else { "" }
+        if adds { print("$text$edge"); now = total; continue }
+        let at = from + width_of(shown_as(d.chars, d.at))
+        let out: str = "\r"
+        if now / cols > 0 { out.push("\u{1b}[${now / cols}A") }
+        if from > 0 { out.push("\u{1b}[${from}C") }
+        out.push("$text$edge\u{1b}[J\r")
+        if total / cols > at / cols { out.push("\u{1b}[${total / cols - at / cols}A") }
+        if at % cols > 0 { out.push("\u{1b}[${at % cols}C") }
+        print(out)
+        now = at
+    }
+    if how == "end" { print("^D") }
+    if how == "done" { print("\r\n") }
+    put_back(mode)
+    if how == "stop" { fail if t.calm { silent(130, "") } else { interrupted() } }
+    if how == "end" { fail general("") }
+    let said = d.text()
+    if said != "" && (t.lines.len() == 0 || t.lines[t.lines.len() - 1] != said) { t.lines.push(said.clone()) }
+    said
+}
+
+priv fn shown_as(chars: Vec<str>, to: u64) -> str { let out: str = ""; for i in 0..to { out.push(drawn(chars[i])) }; out }
+
 /// The answer to a question, without the blanks around it.
 pub fn Typist.ask(mut t: Typist, q: Question) -> str needs { World } fails { Stop } {
     let mode = raw_terminal()
@@ -611,7 +684,7 @@ pub fn Typist.ask(mut t: Typist, q: Question) -> str needs { World } fails { Sto
         s.show()
     }
     put_back(mode)
-    if how == "stop" { fail interrupted() }
+    if how == "stop" { fail if t.calm { silent(130, "") } else { interrupted() } }
     if how == "end" { fail general("") }
     std.text.trim(d.text())
 }

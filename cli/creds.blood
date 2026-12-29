@@ -3,10 +3,14 @@ namespace aws
 
 /// Keys, or how to get them once a call has to be signed.
 pub struct Lender {
-    /// `none`, `keys`, `role`, `web` or `sso`.
+    /// `none`, `keys`, `role`, `web`, `sso` or `login`.
     kind: str
     facts: Dict
     source: Vec<Lender> = []
+    /// Whether what is lent is kept in a file.
+    keeps: bool = true
+    /// The id of the keys that a service said have expired, which are not to be had again.
+    refused: str = ""
 }
 
 pub fn Lender.none() -> Lender { Lender { kind: "none", facts: Dict.new() } }
@@ -96,10 +100,13 @@ priv fn Session.profile_lender(s: Session, g: Globals, profile: str, alone: bool
         d.push("file", .Str(token_file))
         d.push("role", .Str(role))
         if web_setting(own, "role_session_name", "AWS_ROLE_SESSION_NAME", alone) is .Some(n) { d.push("session", text_of(n)) }
-        return how(Lender { kind: "web", facts: d }, "assume-role-with-web-identity")
+        let keeps = keeps_keys(profile, own)?
+        d.push("token", .Str(web_token(d.copy_of("file").text_or(""))?))
+        return how(Lender { kind: "web", facts: d, keeps }, "assume-role-with-web-identity")
     }
     if s.sso_facts(profile, own)? is .Some(d) { return how(Lender { kind: "sso", facts: d.clone() }, "sso") }
     if written(s.credentials.copy_of(profile), "shared-credentials-file")? is .Some(l) { return l }
+    if own.copy_of("login_session") is .Str(name) { return how(login_lender(name)?, "login") }
     if own.copy_of("credential_process") is .Str(line) { return how(from_process(line, own, g.chain)?, "custom-process") }
     if written(s.own_profiles.copy_of(profile), "config-file")? is .Some(l) { return l }
     Lender.none()
@@ -108,6 +115,19 @@ priv fn Session.profile_lender(s: Session, g: Globals, profile: str, alone: bool
 priv fn web_setting(own: V, key: str, env: str, alone: bool) -> Option<str> needs { Vars } {
     if !alone { if Vars.var(env) is .Some(v) { return .Some(v.clone()) } }
     match own.copy_of(key) { .Str(v) => .Some(v.clone()), _ => .None }
+}
+
+priv fn web_token(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}"), _ => fail general("The web identity token is not text") }
+}
+
+/// Whether the keys of a role go into a file, which `credential_cache` says.
+priv fn keeps_keys(profile: str, own: V) -> bool fails { Stop } {
+    let v = own.copy_of("credential_cache")
+    if v.is_null() { return true }
+    let said = py_str(v)
+    if said != "file" && said != "memory" { fail general("The credential_cache \"$said\" in profile \"$profile\" is not valid. Valid values are: file, memory.") }
+    said == "file"
 }
 
 /// What `sso_*` in a profile come to, with its `sso_session`.
@@ -143,6 +163,7 @@ priv fn Session.role_lender(s: Session, g: Globals, profile: str, seen: Vec<str>
     }
     if own.copy_of("duration_seconds") is .Str(v) { if py_int(v) is .Some(n) { d.push("DurationSeconds", .Num(n.clone())) } }
     d.push("RoleArn", own.copy_of("role_arn"))
+    let keeps = keeps_keys(profile, own)?
     let source = Lender.none()
     if kind is .Str(name) {
         if from is .Str(_) { fail general("The profile \"$profile\" contains both source_profile and credential_source.") }
@@ -168,10 +189,25 @@ priv fn Session.role_lender(s: Session, g: Globals, profile: str, seen: Vec<str>
             if source.is_none() { fail general("The source profile \"$name\" must have credentials.") }
         } else { let next = seen.clone(); next.push(name.clone()); source = s.role_lender(g, name, next)? }
     } else { fail partial("assume-role", "source_profile or credential_source") }
-    how(Lender { kind: "role", facts: d, source: [source] }, "assume-role")
+    how(Lender { kind: "role", facts: d, source: [source], keeps }, "assume-role")
 }
 
-priv fn from_process(line: str, own: V, chain: str) -> Lender needs { std.sys.Process, Vars } fails { Stop } {
+/// Whether keys end so soon that other ones are asked for first.
+priv fn ends_soon(k: Keys) -> bool needs { std.sys.Clock } { match k.expires { .Some(e) => seconds_left(text_of(e)) < 900, .None => false } }
+
+priv fn from_process(line: str, own: V, chain: str) -> Lender needs { std.sys.Process, Vars, std.sys.Clock } fails { Stop } {
+    let k = said_by_process(line, own, chain)?
+    if !ends_soon(k) { return Lender.of(k) }
+    match try said_by_process(line, own, chain) {
+        .Ok(new) => {
+            if new.expires is .Some(e) { if seconds_left(text_of(e)) <= 0 { fail general("Credentials were refreshed, but the refreshed credentials are still expired.") } }
+            Lender.of(new.clone())
+        }
+        .Err(stop) => if k.expires is .Some(e) && seconds_left(text_of(e)) < 600 { fail stop.clone() } else { Lender.of(k) }
+    }
+}
+
+priv fn said_by_process(line: str, own: V, chain: str) -> Keys needs { std.sys.Process, Vars } fails { Stop } {
     let words = shell_split(line) ?? []
     if words.len() == 0 { fail general("No closing quotation") }
     let cmd = std.sys.command(words[0])
@@ -193,10 +229,14 @@ priv fn from_process(line: str, own: V, chain: str) -> Lender needs { std.sys.Pr
     if account == "" { account = own.str_of("aws_account_id") }
     if account != "" { k.account = .Some(account) }
     if v.str_of("Expiration") != "" { k.expires = .Some(v.str_of("Expiration")) }
-    Lender.of(k)
+    k
 }
 
-priv fn fetched(v: V, method: str) -> Lender {
+priv fn needs_end(v: V, provider: str, field: str) fails { Stop } { if v.copy_of(field).is_null() { fail unretrieved(provider, "Response did not contain: $field") } }
+
+priv fn fetched(v: V, method: str) -> Lender fails { Stop } {
+    for key in ["AccessKeyId", "SecretAccessKey", "Token"] { let _ = wanted(v, key)? }
+    needs_end(v, method, "Expiration")?
     let k = Keys { id: v.str_of("AccessKeyId"), secret: v.str_of("SecretAccessKey"), token: .Some(v.str_of("Token")) }
     if v.str_of("AccountId") != "" { k.account = .Some(v.str_of("AccountId")) }
     k.expires = .Some(v.str_of("Expiration"))
@@ -204,6 +244,15 @@ priv fn fetched(v: V, method: str) -> Lender {
 }
 
 priv fn from_container() -> Lender needs { Work } fails { Stop } {
+    let l = asked_container()?
+    if l.is_none() || !l.ends() { return l }
+    // It may have others by now, and if not, these may still do.
+    (try asked_container()).ok() ?? l
+}
+
+priv fn Lender.ends(l: Lender) -> bool needs { std.sys.Clock } { ends_soon(Keys { id: "", secret: "", expires: optional(l.facts, "expires") }) }
+
+priv fn asked_container() -> Lender needs { Work } fails { Stop } {
     let near = Vars.var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
     let full = Vars.var("AWS_CONTAINER_CREDENTIALS_FULL_URI")
     if near.is_none() && full.is_none() { return Lender.none() }
@@ -219,16 +268,18 @@ priv fn from_container() -> Lender needs { Work } fails { Stop } {
     }
     let host = std.text.lower(split_url(url).authority)
     if !host.starts_with("[") { host = "${host[..host.find(":") ?? host.len()]}" } else { host = "${host[1..host.find("]") ?? host.len()]}" }
-    if !(host.starts_with("127.") && is_ipv4(host) || host == "::1" || host == "169.254.170.2" || host == "169.254.170.23" || host == "fd00:ec2::23" || host == "localhost") {
-        fail general("Unsupported host '$host'.  Can only retrieve metadata from a loopback address or one of these hosts: 169.254.170.2, 169.254.170.23, fd00:ec2::23, localhost")
+    if split_url(url).scheme != "https" && !(host.starts_with("127.") && is_ipv4(host) || host == "::1" || host == "169.254.170.2" || host == "169.254.170.23" || host == "fd00:ec2::23" || host == "localhost") {
+        fail general("Unsupported host '${if host == "" { "None" } else { host }}'.  Can only retrieve metadata from a loopback address or one of these hosts: 169.254.170.2, 169.254.170.23, fd00:ec2::23, localhost")
     }
+    let scheme = split_url(url).scheme
+    if scheme != "http" && scheme != "https" { fail general("An HTTP Client raised an unhandled exception: Not supported URL scheme ${if scheme == "" { "None" } else { scheme }}") }
     let why: str = ""
     for i in 0..3 {
         let a = try { send_wire(Wire { method: "GET", url: url.clone(), headers: headers.clone(), body: [] }, Times { connect: 2000, read: 2000 })? } catch { Unsent { message } => { why = "Received error when attempting to retrieve container metadata: $message"; std.sys.Clock.sleep(std.time.millis(1000)); continue } }
         let text = std.text.from_utf8_lossy(a.body)
         if a.status == 200 {
             let v = try { parse_json(text)? } catch { _ => V.Null }
-            if !v.is_null() { return fetched(v, "container-role") }
+            if !v.is_null() { return fetched(v, "container-role")? }
             why = "Unable to parse JSON returned from container metadata services"
         } else { why = "Received non 200 response ${a.status} from container metadata: $text" }
         std.sys.Clock.sleep(std.time.millis(1000))
@@ -238,7 +289,8 @@ priv fn from_container() -> Lender needs { Work } fails { Stop } {
 }
 
 /// What the machine's own service answers at `path`: `None` when there is none, or no answer.
-priv fn Session.machine_says(s: Session, path: str) -> Option<str> needs { Work } fails { Stop } {
+/// `pass` is the token it gives out for its questions, once that was asked for.
+priv fn Session.machine_says(s: Session, path: str, mut pass: Option<Option<str>>) -> Option<str> needs { Work } fails { Stop } {
     if is_true(Vars.var("AWS_EC2_METADATA_DISABLED")) { return .None }
     let base = "http://169.254.169.254/"
     let mode = std.text.lower(s.setting("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE", "ec2_metadata_service_endpoint_mode")? ?? "")
@@ -246,11 +298,14 @@ priv fn Session.machine_says(s: Session, path: str) -> Option<str> needs { Work 
     if s.setting("AWS_EC2_METADATA_SERVICE_ENDPOINT", "ec2_metadata_service_endpoint")? is .Some(u) { base = if u.ends_with("/") { u.clone() } else { "$u/" } }
     let limit = 1000 * (std.num.parse_u64(s.setting("AWS_METADATA_SERVICE_TIMEOUT", "metadata_service_timeout")? ?? "1") ?? 1)
     let times = Times { connect: limit, read: limit }
-    let asks = Wire { method: "PUT", url: "${base}latest/api/token", headers: [("x-aws-ec2-metadata-token-ttl-seconds", "21600"), ("User-Agent", AGENT)], body: [] }
-    let token: Option<str> = .None
-    match try send_wire(asks, times) {
-        .Ok(a) => if a.status == 200 { token = .Some(std.text.from_utf8_lossy(a.body)) } else if a.status == 400 { return .None }
-        .Err(e) => if !e.message.starts_with("Read timeout") { return .None }
+    let token: Option<str> = pass.clone() ?? .None
+    if pass.is_none() {
+        let asks = Wire { method: "PUT", url: "${base}latest/api/token", headers: [("x-aws-ec2-metadata-token-ttl-seconds", "21600"), ("User-Agent", AGENT)], body: [] }
+        match try send_wire(asks, times) {
+            .Ok(a) => if a.status == 200 { token = .Some(std.text.from_utf8_lossy(a.body)) } else if a.status == 400 { return .None }
+            .Err(e) => if !e.message.starts_with("Read timeout") { return .None }
+        }
+        pass = .Some(token.clone())
     }
     if token.is_none() && is_true(s.setting("AWS_EC2_METADATA_V1_DISABLED", "ec2_metadata_v1_disabled")?) { fail general("Error retrieving metadata: Unable to retrieve token for use in IMDSv2 call and IMDSv1 has been disabled") }
     let w = Wire { method: "GET", url: "$base$path", headers: [("User-Agent", AGENT)], body: [] }
@@ -259,18 +314,26 @@ priv fn Session.machine_says(s: Session, path: str) -> Option<str> needs { Work 
 }
 
 priv fn from_machine(s: Session) -> Lender needs { Work } fails { Stop } {
+    let l = asked_machine(s)?
+    if l.is_none() || !l.ends() { return l }
+    match try asked_machine(s) { .Ok(new) => if new.is_none() { l } else { new.clone() }, .Err(_) => l }
+}
+
+priv fn asked_machine(s: Session) -> Lender needs { Work } fails { Stop } {
     let base = "latest/meta-data/iam/security-credentials/"
-    let .Some(role) = s.machine_says(base)? else { return Lender.none() }
-    let .Some(text) = s.machine_says("$base$role")? else { return Lender.none() }
+    let pass: Option<Option<str>> = .None
+    let .Some(role) = s.machine_says(base, mut pass)? else { return Lender.none() }
+    let .Some(text) = s.machine_says("$base$role", mut pass)? else { return Lender.none() }
     let v = try { parse_json(text)? } catch { _ => V.Null }
     for key in ["AccessKeyId", "SecretAccessKey", "Token", "Expiration"] { if v.get(key).is_none() { return Lender.none() } }
-    fetched(v, "iam-role")
+    fetched(v, "iam-role")?
 }
 
 /// The region of the options, the environment, the profile or the machine.
 pub fn Session.region_or_own(s: Session) -> Option<str> needs { Work } fails { Stop } {
     if s.region_name()? is .Some(r) { return .Some(r.clone()) }
-    match s.machine_says("latest/meta-data/placement/availability-zone/")? { .Some(zone) => .Some("${zone[..zone.len() - 1]}"), .None => .None }
+    let pass: Option<Option<str>> = .None
+    match s.machine_says("latest/meta-data/placement/availability-zone/", mut pass)? { .Some(zone) => .Some("${zone[..zone.len() - 1]}"), .None => .None }
 }
 
 // The files keys are kept in.
@@ -304,9 +367,10 @@ pub fn seconds_left(v: V) -> i64 needs { std.sys.Clock } {
     match when_of(v) { .Some(w) => w.epoch() - std.sys.Clock.wall().ns / 1_000_000_000, .None => 0 }
 }
 
-priv fn kept_keys(v: V) -> Option<Keys> needs { std.sys.Clock } {
-    let c = v.copy_of("Credentials")
-    if c.get("AccessKeyId").is_none() || seconds_left(c.copy_of("Expiration")) < 900 { return .None }
+priv fn Lender.kept(l: Lender, key: str) -> Option<Keys> needs { Vars, std.sys.Fs, std.sys.Clock } {
+    if !l.keeps { return .None }
+    let c = cached(KEYS_DIR, key).copy_of("Credentials")
+    if c.get("AccessKeyId").is_none() || c.str_of("AccessKeyId") == l.refused || seconds_left(c.copy_of("Expiration")) < 900 { return .None }
     .Some(keys_in(c))
 }
 
@@ -321,8 +385,73 @@ pub fn Lender.borrow(l: Lender, s: Session, g: Globals) -> Option<Keys> needs { 
         "keys" => .Some(Keys { id: l.facts.copy_of("id").text_or(""), secret: l.facts.copy_of("secret").text_or(""), token: optional(l.facts, "token"), account: optional(l.facts, "account"), expires: optional(l.facts, "expires") })
         "role" => .Some(l.as_role(s, g)?)
         "web" => .Some(l.as_role(s, g)?)
+        "login" => {
+            let now = Lender { kind: "keys", facts: l.facts.clone() }.borrow(s, g)?
+            if l.refused == "" && seconds_left(l.facts.copy_of("expires")) >= 300 { return now }
+            match login_refreshed(l.facts.copy_of("session").text_or(""), l.refused, s, g)? { .Some(k) => .Some(k.clone()), .None => now }
+        }
         _ => .Some(l.with_sso(s, g)?)
     }
+}
+
+/// Other keys than those a service said have expired, or the same ones where no others are to be had.
+/// `again` is false when nothing more is asked, and then it is only noted for the next command.
+pub fn Lender.renew(mut l: Lender, s: Session, g: Globals, old: Keys, again: bool) -> Keys needs { Work } fails { Stop } {
+    l.refused = old.id.clone()
+    let method = l.method()
+    if l.kind == "role" || l.kind == "web" || l.kind == "sso" {
+        let key = l.cache_key()
+        if l.keeps && cached(KEYS_DIR, key) is .Map(d) && d.copy_of("Credentials") is .Map(c) && c.copy_of("AccessKeyId").text_or("") == old.id {
+            c.set("Expiration", .Str(When { wall: std.sys.Clock.wall().ns / 1_000_000_000 }.zulu()))
+            d.set("Credentials", .Map(c))
+            keep(KEYS_DIR, key, .Map(d))
+        }
+    } else if l.kind != "login" && method != "container-role" && method != "iam-role" { return old.clone() }
+    // A code of an MFA device can't be asked for twice.
+    if !again || l.facts.has("SerialNumber") { return old.clone() }
+    let next: Option<Keys> = try {
+        match method { "container-role" => from_container()?.borrow(s, g)?, "iam-role" => from_machine(s)?.borrow(s, g)?, _ => l.borrow(s, g)? }
+    } catch { stop => {
+        let code: str = match stop.about { .Some(d) => d.copy_of("Code").text_or(""), .None => "" }
+        let final = match l.kind {
+            "role" | "web" => match code { "AccessDenied" | "IDPRejectedClaim" | "InvalidIdentityToken" | "MalformedPolicyDocument" | "PackedPolicyTooLarge" | "RegionDisabledException" => true, _ => false }
+            // What fails there fails for good, but for what the network or the service does.
+            "sso" => stop.about.is_none() && stop.text.contains("SSO")
+            "login" => true
+            _ => false
+        }
+        if final { fail stop }
+        .None
+    } }
+    if next is .Some(k) { if k.id != old.id && !(k.expires is .Some(e) && seconds_left(text_of(e)) <= 0) { l.refused = ""; return k.clone() } }
+    old.clone()
+}
+
+/// The name of the file the keys are kept in.
+priv fn Lender.cache_key(l: Lender) -> str {
+    let d = Dict.new()
+    if l.kind == "sso" {
+        d.push("accountId", text_of(py_str(l.facts.copy_of("sso_account_id"))))
+        d.push("roleName", text_of(py_str(l.facts.copy_of("sso_role_name"))))
+        match optional(l.facts, "sso_session") { .Some(n) => d.push("sessionName", text_of(n)), .None => d.push("startUrl", text_of(py_str(l.facts.copy_of("sso_start_url")))) }
+        return sha1_hex(json_text(.Map(d), Style { tight: true }))
+    }
+    let ask = l.role_ask()
+    if l.kind == "web" { ask.push("WebIdentityToken", l.facts.copy_of("token")) }
+    let names = ask.keys.clone()
+    names.sort_by { a, b => a.cmp(b) }
+    for n in names { d.push(n, ask.copy_of(n)) }
+    sha1_hex(json_text(.Map(d), Style { indent: 0 }))
+}
+
+/// What STS is asked for a role, as far as the profile says it.
+priv fn Lender.role_ask(l: Lender) -> Dict {
+    let ask = Dict.new()
+    if l.kind == "web" {
+        if l.facts.has("session") { ask.push("RoleSessionName", l.facts.copy_of("session")) }
+        ask.push("RoleArn", l.facts.copy_of("role"))
+    } else { for i in 0..l.facts.len() { if l.facts.keys[i] != "method" { ask.push(l.facts.keys[i], l.facts.values[i].clone()) } } }
+    ask
 }
 
 /// A client for getting keys, which no option of the top level points elsewhere.
@@ -333,22 +462,11 @@ pub fn inner(name: str, s: Session, g: Globals, place: Option<str>, signs: bool,
 
 priv fn Lender.as_role(l: Lender, s: Session, g: Globals) -> Keys needs { Work } fails { Stop } {
     let web = l.kind == "web"
-    let ask = Dict.new()
-    if web {
-        if l.facts.has("session") { ask.push("RoleSessionName", l.facts.copy_of("session")) }
-        ask.push("RoleArn", l.facts.copy_of("role"))
-    } else { for i in 0..l.facts.len() { if l.facts.keys[i] != "method" { ask.push(l.facts.keys[i], l.facts.values[i].clone()) } } }
-    let names = ask.keys.clone()
-    names.sort_by { a, b => a.cmp(b) }
-    let sorted = Dict.new()
-    for n in names { sorted.push(n, ask.copy_of(n)) }
-    let key = sha1_hex(json_text(.Map(sorted), Style { indent: 0 }))
-    if kept_keys(cached(KEYS_DIR, key)) is .Some(k) { return k }
+    let ask = l.role_ask()
+    let key = l.cache_key()
+    if l.kept(key) is .Some(k) { return k }
     if !ask.has("RoleSessionName") { ask.push("RoleSessionName", .Str("botocore-session-${std.sys.Clock.wall().ns / 1_000_000_000}")) }
-    if web {
-        let path = py_str(l.facts.copy_of("file"))
-        ask.push("WebIdentityToken", .Str(try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}"), _ => fail general("The web identity token is not text") }))
-    }
+    if web { ask.push("WebIdentityToken", .Str(web_token(py_str(l.facts.copy_of("file")))?)) }
     if ask.copy_of("SerialNumber") is .Str(serial) { ask.push("TokenCode", .Str(ask_secret("Enter MFA code for $serial: ")?)) }
     let from = if web { Lender.none() } else { match l.source[0].borrow(s, g)? { .Some(k) => Lender.of(k), .None => Lender.none() } }
     let c = inner("sts", s, g, s.region_or_own()?, !web, move from)?
@@ -358,7 +476,8 @@ priv fn Lender.as_role(l: Lender, s: Session, g: Globals) -> Keys needs { Work }
     if parse_arn(all.copy_of("AssumedRoleUser").str_of("Arn")) is .Map(a) { given.push("AccountId", a.copy_of("accountId")) }
     let k = keys_in(.Map(given.clone()))
     all.set("Credentials", .Map(given))
-    keep(KEYS_DIR, key, .Map(all))
+    if l.keeps { keep(KEYS_DIR, key, .Map(all)) }
+    let _ = wanted(answer, "Credentials")?
     k
 }
 
@@ -389,12 +508,8 @@ priv fn Lender.with_sso(l: Lender, s: Session, g: Globals) -> Keys needs { Work 
     let session = optional(l.facts, "sso_session")
     let account = py_str(l.facts.copy_of("sso_account_id"))
     let role = py_str(l.facts.copy_of("sso_role_name"))
-    let args = Dict.new()
-    args.push("accountId", text_of(account))
-    args.push("roleName", text_of(role))
-    match session { .Some(n) => args.push("sessionName", text_of(n)), .None => args.push("startUrl", text_of(url)) }
-    let key = sha1_hex(json_text(.Map(args), Style { tight: true }))
-    if kept_keys(cached(KEYS_DIR, key)) is .Some(k) { return k }
+    let key = l.cache_key()
+    if l.kept(key) is .Some(k) { return k }
     let region_name = py_str(l.facts.copy_of("sso_region"))
     let token = sso_token(s, g, url, session, region_name)?
     let ask = Dict.new()
@@ -404,9 +519,11 @@ priv fn Lender.with_sso(l: Lender, s: Session, g: Globals) -> Keys needs { Work 
     let c = inner("sso", s, g, .Some(region_name), false, Lender.none())?
     let v = match move c.ask(c.op_named("GetRoleCredentials"), .Map(ask), .None)? {
         .Ok(v) => v
-        .Err(f) => fail if f.code == "UnauthorizedException" { sso_expired() } else { refused_call(f.line("GetRoleCredentials")) }
+        .Err(f) => fail if f.code == "UnauthorizedException" { sso_expired() } else { refused_call(f, "GetRoleCredentials") }
     }
-    let got = v.copy_of("roleCredentials")
+    let got = wanted(v, "roleCredentials")?
+    for name in ["accessKeyId", "secretAccessKey", "sessionToken"] { let _ = wanted(got, name)? }
+    needs_end(got, "sso", "expiration")?
     let millis = std.num.parse_u64(got.str_of("expiration")) ?? 0
     let k = Dict.new()
     k.push("AccessKeyId", got.copy_of("accessKeyId"))
@@ -427,9 +544,9 @@ pub fn sso_expired() -> Stop { general("The SSO session associated with this pro
 pub fn sso_token(s: Session, g: Globals, url: str, session: Option<str>, region_name: str) -> str needs { Work } fails { Stop } {
     let name = match session { .Some(n) => n.clone(), .None => url.clone() }
     let key = sha1_hex(name)
+    if !is_file(expand_user("$TOKENS_DIR/$key.json")) { fail general("Error loading SSO Token: Token for $name does not exist") }
     let held = cached(TOKENS_DIR, key)
-    if held.is_null() { fail general("Error loading SSO Token: Token for $name does not exist") }
-    if held.get("accessToken").is_none() || held.get("expiresAt").is_none() { fail general("Error loading SSO Token: Token for $url is invalid") }
+    if held.get("accessToken").is_none() || when_of(held.copy_of("expiresAt")).is_none() { fail general("Error loading SSO Token: Token for $url is invalid") }
     let left = seconds_left(held.copy_of("expiresAt"))
     if session.is_none() { if left <= 0 { fail sso_expired() }; return held.str_of("accessToken") }
     if left < 900 {
@@ -447,8 +564,11 @@ priv fn refreshed(s: Session, g: Globals, held: V, url: str, region_name: str) -
     ask.push("clientId", held.copy_of("clientId"))
     ask.push("clientSecret", held.copy_of("clientSecret"))
     ask.push("refreshToken", held.copy_of("refreshToken"))
-    let c = inner("sso-oidc", s, g, .Some(region_name.clone()), false, Lender.none())?
-    let v = match move c.ask(c.op_named("CreateToken"), .Map(ask), .None)? { .Ok(v) => v, .Err(_) => return .None }
+    // What is kept may do though no other is to be had.
+    let v: V = try {
+        let c = inner("sso-oidc", s, g, .Some(region_name.clone()), false, Lender.none())?
+        match move c.ask(c.op_named("CreateToken"), .Map(ask), .None)? { .Ok(v) => v, .Err(_) => return .None }
+    } catch { _ => return .None }
     let ends = std.sys.Clock.wall().ns / 1_000_000_000 + (std.num.parse_u64(v.str_of("expiresIn")) ?? 0).to_i64()
     let out = Dict.new()
     out.push("startUrl", text_of(url))

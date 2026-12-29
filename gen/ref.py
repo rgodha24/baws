@@ -1,21 +1,25 @@
 """Finds the reference AWS CLI on this machine and makes its Python package importable.
 
 Run scripts here with `gen/py SCRIPT`, which picks the interpreter the CLI itself uses."""
-import os, re, shutil, subprocess, sys
+import glob, os, re, subprocess, sys
 
 def find():
-    """AWS_REF, or `aws` where that is the Python program and not baws under its name, or else the one flake.nix pins."""
-    aws = os.environ.get('AWS_REF') or shutil.which('aws')
-    if aws and open(aws, 'rb').read(2) == b'#!': return aws
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    link = root + '/out/reference'
-    if not os.path.exists(link): subprocess.run(['nix', 'build', root + '#reference', '--out-link', link], check=True)
-    return link + '/bin/aws'
+    """AWS_REF, or else what `reference.sh` makes. An `aws` on PATH may be another version, or baws under that name."""
+    if os.environ.get('AWS_REF'): return os.environ['AWS_REF']
+    here = os.path.dirname(os.path.abspath(__file__))
+    made = glob.glob(os.path.join(here, '..', 'out', 'ref-*', 'bin', 'aws'))
+    if len(made) == 1: return made[0]
+    return subprocess.run([os.path.join(here, 'reference.sh')], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 def wrapped():
     aws = os.path.realpath(find())
     inner = os.path.join(os.path.dirname(aws), '.aws-wrapped')
     return inner if os.path.exists(inner) else aws
+
+def groff():
+    """The groff that lays out the pages: what most systems have is this version, which flake.nix pins."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.environ.get('GROFF') or subprocess.run(['nix', 'build', '--no-link', '--print-out-paths', root + '#groff'], check=True, stdout=subprocess.PIPE, text=True).stdout.split()[0]
 
 def setup():
     import importlib.util, site, functools

@@ -184,11 +184,14 @@ pub fn Session.setting(s: Session, env: str, key: str) -> Option<str> needs { Va
 
 pub fn is_true(v: Option<str>) -> bool { match v { .Some(t) => std.text.lower(t) == "true", .None => false } }
 
+/// What the reference says where `s3` is a text instead of settings.
+pub const NO_SECTION: str = "'str' object has no attribute 'get'"
+
 /// A setting below `s3`.
 pub fn Session.s3_setting(s: Session, key: str) -> Option<str> needs { Vars } fails { Stop } {
     let own = s.scoped()?
     match own.get("s3") {
-        .Some(v) => match v { .Map(d) => match d.get(key) { .Some(x) => .Some(py_str(x)), .None => .None }, _ => .None }
+        .Some(v) => match v { .Map(d) => match d.get(key) { .Some(x) => .Some(py_str(x)), .None => .None }, _ => fail general(NO_SECTION) }
         .None => .None
     }
 }

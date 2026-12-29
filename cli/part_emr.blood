@@ -1,0 +1,24 @@
+/// The commands of emr: which there are, and what runs each.
+namespace aws
+
+pub fn emr_has(command: str) -> bool {
+    match command {
+        "emr describe-cluster" | "emr modify-cluster-attributes" | "emr terminate-clusters" | "emr add-instance-groups" | "emr add-steps" | "emr install-applications"
+        | "emr restore-from-hbase-backup" | "emr create-hbase-backup" | "emr schedule-hbase-backup" | "emr disable-hbase-backups" | "emr create-cluster" | "emr create-default-roles"
+        | "emr ssh" | "emr socks" | "emr put" | "emr get" | "emr-containers update-role-trust-policy" | "emr-containers create-role-associations"
+        | "emr-containers delete-role-associations" | "datapipeline create-default-roles" | "datapipeline list-runs" | "dlm create-default-role" => true
+        _ => false
+    }
+}
+
+pub fn emr_run(root: Table, service: u64, a: Asks, mut top: Top) -> u8 needs { World } fails { Stop } {
+    match a.command {
+        "emr-containers update-role-trust-policy" => emr_trust(root, service, a, top)?
+        "emr-containers create-role-associations" => emr_associate(root, a, top)?
+        "emr-containers delete-role-associations" => emr_dissociate(root, a, top)?
+        "datapipeline create-default-roles" => pipeline_roles(root, top)?
+        "datapipeline list-runs" => pipeline_runs(root, service, a, top)?
+        "dlm create-default-role" => dlm_role(root, a, top)?
+        _ => emr_command(root, service, a, top)?
+    }
+}

@@ -1,0 +1,478 @@
+/// `aws emr create-cluster`, and the steps, groups and applications that other commands take too.
+namespace aws
+
+/// Where the scripts of the service are in a region.
+priv fn emr_link(path: str, place: Option<str>) -> V { .Str("s3://${place.clone() ?? "us-east-1"}.elasticmapreduce$path") }
+
+priv const EMR_RUNNER: str = "/libs/script-runner/script-runner.jar"
+
+priv fn emr_missing_part(of: str, names: str) -> Stop { bad_params("The following required parameters are missing for $of: $names.") }
+
+priv fn emr_or_else(v: V, usual: str) -> V { if v.is_null() { text_of(usual) } else { v.clone() } }
+
+priv fn emr_list_in(v: V) -> Vec<V> { match v { .List(l) => l.clone(), _ => [] } }
+
+// Steps.
+pub fn emr_steps(steps: V, place: Option<str>, label: str) -> Vec<V> fails { Stop } {
+    let out: Vec<V> = []
+    for s in emr_list_in(steps) { out.push(.Map(emr_one_step(s, place, label != "")?)) }
+    out
+}
+
+priv fn emr_one_step(s: V, place: Option<str>, released: bool) -> Dict fails { Stop } {
+    let kind = std.text.lower(match s.copy_of("Type") { .Null => "custom_jar", v => py_str(v) })
+    let given = s.copy_of("Args")
+    let args: Vec<V> = []
+    let jar = if released { "command-runner.jar" } else { py_str(emr_link(EMR_RUNNER, place)) }
+    let usual: str = ""
+    match kind {
+        "custom_jar" => {
+            usual = "Custom JAR"
+            jar = s.str_of("Jar")
+            if jar == "" { fail emr_missing_part("CustomJARStepConfig", "Jar") }
+        }
+        "streaming" => { usual = "Streaming program"; emr_needs_args("StreamingStepConfig", given, true)?; if released { args.push(.Str("hadoop-streaming")) } else { jar = "/home/hadoop/contrib/streaming/hadoop-streaming.jar" } }
+        "hive" | "pig" => {
+            usual = if kind == "hive" { "Hive program" } else { "Pig program" }
+            emr_needs_args(if kind == "hive" { "HiveStepConfig" } else { "PigStepConfig" }, given, true)?
+            args.push(if released { .Str("$kind-script") } else { emr_link("/libs/$kind/$kind-script", place) })
+            args.push(.Str("--run-$kind-script"))
+            if !released { args.push(.Str("--$kind-versions")); args.push(.Str("latest")) }
+            args.push(.Str("--args"))
+        }
+        "impala" => {
+            if released { fail bad_params("The step type impala is not supported.") }
+            usual = "Impala program"
+            args.push(emr_link("/libs/impala/setup-impala", place))
+            args.push(.Str("--run-impala-script"))
+            emr_needs_args("ImpalaStepConfig", given, false)?
+        }
+        "spark" => { usual = "Spark application"; emr_needs_args("SparkStepConfig", given, false)?; args.push(.Str(if released { "spark-submit" } else { "/home/hadoop/spark/bin/spark-submit" })) }
+        _ => fail bad_params("The step type $kind is not supported.")
+    }
+    for x in emr_list_in(given) { args.push(x.clone()) }
+    let d = emr_step(jar, emr_or_else(s.copy_of("Name"), usual), emr_or_else(s.copy_of("ActionOnFailure"), "CONTINUE"), .List(args))
+    if kind == "custom_jar" {
+        let own = match d.copy_of("HadoopJarStep") { .Map(m) => m.clone(), _ => Dict.new() }
+        own.put_some("MainClass", s.copy_of("MainClass"))
+        if s.copy_of("Properties") is .Str(text) { own.push("Properties", emr_pairs(text.split(","))) }
+        d.set("HadoopJarStep", .Map(own))
+    }
+    let logs = Dict.new()
+    logs.put_some("LogUri", s.copy_of("LogUri"))
+    logs.put_some("EncryptionKeyArn", s.copy_of("EncryptionKeyArn"))
+    if logs.len() > 0 { let m = Dict.new(); m.push("S3MonitoringConfiguration", .Map(logs)); d.push("StepMonitoringConfiguration", .Map(m)) }
+    d
+}
+
+priv fn emr_needs_args(of: str, args: V, whole: bool) fails { Stop } {
+    if !args.truthy() { fail emr_missing_part(of, "Args") }
+    if whole && args is .List(l) && l.len() == 1 && py_str(l[0]).trim() == "" { fail bad_params("The parameter Args cannot be an empty list.") }
+}
+
+/// `key=value` texts as the service has them.
+priv fn emr_pairs(all: Vec<str>) -> V {
+    let out: Vec<V> = []
+    for x in all {
+        let cut = x.find("=") ?? x.len()
+        let d = Dict.new()
+        d.push("Key", .Str("${x[..cut]}"))
+        d.push("Value", .Str(if cut == x.len() { "" } else { "${x[cut + 1..]}" }))
+        out.push(.Map(d))
+    }
+    .List(out)
+}
+
+// Applications.
+priv struct EmrApps { list: Vec<V>, actions: Vec<V>, steps: Vec<V> }
+
+priv fn emr_action(name: str, path: V, args: Vec<V>) -> V {
+    let own = Dict.new()
+    own.put_some("Args", .List(args.clone()))
+    own.push("Path", path.clone())
+    let d = Dict.new()
+    d.push("Name", text_of(name))
+    d.push("ScriptBootstrapAction", .Map(own))
+    .Map(d)
+}
+
+/// A step that installs Hive or Pig with the service's own script.
+priv fn emr_install_step(title: str, kind: str, what: Vec<V>, failure: str, place: Option<str>) -> V {
+    let args: Vec<V> = [emr_link("/libs/$kind/$kind-script", place)]
+    for x in what { args.push(x.clone()) }
+    args.push(.Str("--$kind-versions"))
+    args.push(.Str("latest"))
+    .Map(emr_step(py_str(emr_link(EMR_RUNNER, place)), text_of(title), text_of(failure), .List(args)))
+}
+
+priv fn emr_apps(given: V, place: Option<str>, ami: str) -> EmrApps fails { Stop } {
+    let out = EmrApps { list: [], actions: [], steps: [] }
+    for a in emr_list_in(given) {
+        let args = a.copy_of("Args")
+        let name = std.text.lower(a.str_of("Name"))
+        match name {
+            "hive" => {
+                out.steps.push(emr_install_step("Install Hive", name, [.Str("--install-hive"), .Str("--base-path"), emr_link("/libs/hive", place)], "TERMINATE_CLUSTER", place))
+                for x in emr_list_in(args) {
+                    if !py_str(x).contains("--hive-site") { continue }
+                    // Its base path is that of the first region wherever it runs.
+                    out.steps.push(emr_install_step("Install Hive Site Configuration", name, [.Str("--base-path"), emr_link("/libs/hive", .None), .Str("--install-hive-site"), x.clone()], "CANCEL_AND_WAIT", place))
+                    break
+                }
+            }
+            "pig" => out.steps.push(emr_install_step("Install Pig", name, [.Str("--install-pig"), .Str("--base-path"), emr_link("/libs/pig", place)], "TERMINATE_CLUSTER", place))
+            "ganglia" => out.actions.push(emr_action("Install Ganglia", emr_link("/bootstrap-actions/install-ganglia", place), []))
+            "hbase" => {
+                out.actions.push(emr_action("Install HBase", emr_link("/bootstrap-actions/setup-hbase", place), []))
+                let jar = if ami >= "3.0" { "/home/hadoop/lib/hbase.jar" } else if ami >= "2.1" { "/home/hadoop/lib/hbase-0.92.0.jar" } else { fail bad_params("AMI version $ami is not compatible with HBase.") }
+                out.steps.push(.Map(emr_step(jar, .Str("Start HBase"), .Str("TERMINATE_CLUSTER"), emr_strs(["emr.hbase.backup.Main", "--start-master"]))))
+            }
+            "impala" => {
+                let own: Vec<V> = [.Str("--base-path"), emr_link("", place), .Str("--impala-version"), .Str("latest")]
+                if !args.is_null() { own.push(.Str("--impala-conf")); own.push(.Str(emr_joined_with(args))) }
+                out.actions.push(emr_action("Install Impala", emr_link("/libs/impala/setup-impala", place), own))
+            }
+            _ => { let d = Dict.new(); d.push("Name", text_of(name)); d.push("Args", .List(emr_list_in(args))); out.list.push(.Map(d)) }
+        }
+    }
+    out
+}
+
+priv fn emr_joined_with(v: V) -> str { let out: Vec<str> = []; for x in emr_list_in(v) { out.push(py_str(x)) }; std.text.join(out, ",") }
+
+pub fn emr_installed(given: V, place: Option<str>) -> Vec<V> fails { Stop } {
+    for a in emr_list_in(given) {
+        let name = a.str_of("Name")
+        match std.text.upper(name) {
+            "HIVE" | "PIG" => {}
+            "HBASE" | "GANGLIA" | "IMPALA" | "SPARK" | "MAPR" | "MAPR_M3" | "MAPR_M5" | "MAPR_M7" => fail bad_params("$name cannot be installed on a running cluster. 'Name' should be one of the following: HIVE, PIG")
+            _ => fail bad_params("Unknown application: $name. 'Name' should be one of the following: HIVE, PIG, HBASE, GANGLIA, IMPALA, SPARK, MAPR, MAPR_M3, MAPR_M5, MAPR_M7")
+        }
+    }
+    emr_apps(given, place, "")?.steps
+}
+
+// Machines.
+priv fn emr_copy_keys(from: V, mut to: Dict, keys: Vec<str>) { for k in keys { if from.get(k) is .Some(v) { to.set(k, v.to_owned()) } } }
+
+pub fn emr_groups(given: V) -> Vec<V> {
+    let out: Vec<V> = []
+    for g in emr_list_in(given) {
+        let d = Dict.new()
+        d.push("Name", if g.get("Name").is_some() { g.copy_of("Name") } else { g.copy_of("InstanceGroupType") })
+        emr_copy_keys(g, mut d, ["InstanceType", "InstanceCount"])
+        d.push("InstanceRole", .Str(std.text.upper(g.str_of("InstanceGroupType"))))
+        if g.get("BidPrice").is_some() && g.str_of("BidPrice") != "OnDemandPrice" { d.push("BidPrice", g.copy_of("BidPrice")) }
+        d.push("Market", .Str(if g.get("BidPrice").is_some() { "SPOT" } else { "ON_DEMAND" }))
+        emr_copy_keys(g, mut d, ["EbsConfiguration", "AutoScalingPolicy", "Configurations", "CustomAmiId"])
+        out.push(.Map(d))
+    }
+    out
+}
+
+priv fn emr_fleets(given: V) -> V {
+    let out: Vec<V> = []
+    for f in emr_list_in(given) {
+        let d = Dict.new()
+        d.push("Name", if f.get("Name").is_some() { f.copy_of("Name") } else { f.copy_of("InstanceFleetType") })
+        emr_copy_keys(f, mut d, ["InstanceFleetType", "TargetOnDemandCapacity", "TargetSpotCapacity", "InstanceTypeConfigs"])
+        for q in [("LaunchSpecifications", "SpotSpecification", "OnDemandSpecification"), ("ResizeSpecifications", "SpotResizeSpecification", "OnDemandResizeSpecification")] {
+            if f.get(q.0).is_none() { continue }
+            let own = Dict.new()
+            emr_copy_keys(f.copy_of(q.0), mut own, [q.1.clone(), q.2.clone()])
+            d.push(q.0, .Map(own))
+        }
+        emr_copy_keys(f, mut d, ["Context"])
+        out.push(.Map(d))
+    }
+    .List(out)
+}
+
+priv fn emr_plain_group(kind: str, role: str, count: V) -> V {
+    let d = Dict.new()
+    d.push("InstanceType", text_of(kind))
+    d.push("InstanceCount", count.clone())
+    d.push("InstanceRole", text_of(role))
+    d.push("Name", text_of(role))
+    d.push("Market", .Str("ON_DEMAND"))
+    .Map(d)
+}
+
+/// `int(text)`.
+priv fn emr_int(v: V) -> V fails { Stop } {
+    match py_int(py_str(v)) { .Some(n) => .Num(n), .None => fail general("invalid literal for int() with base 10: ${py_repr(py_str(v))}") }
+}
+
+priv fn emr_cluster_groups(v: Dict) -> Vec<V> fails { Stop } {
+    let kind = v.copy_of("instance_type")
+    let count = v.copy_of("instance_count")
+    let given = v.copy_of("instance_groups")
+    if !given.is_null() {
+        if !kind.is_null() || !count.is_null() { fail bad_params("You may not specify --instance-type or --instance-count with --instance-groups, because --instance-type and --instance-count are shortcut options for --instance-groups.") }
+        return emr_groups(given)
+    }
+    if kind.is_null() { fail bad_params("Must specify either --instance-groups or --instance-type with --instance-count(optional) to configure instance groups.") }
+    let out: Vec<V> = [emr_plain_group(py_str(kind), "MASTER", .Num("1"))]
+    if count.is_null() { return out }
+    let .Num(n) = emr_int(count)? else { return out }
+    if num_less("1", n) {
+        let core = std.num.parse_i64(n) ?? fail unsupported("A cluster of $n instances")
+        out.push(emr_plain_group(py_str(kind), "CORE", .Num("${core - 1}")))
+    }
+    out
+}
+
+priv fn emr_place_machines(mut cluster: Dict, mut own: Dict, given: V) fails { Stop } {
+    if given.get("SubnetId").is_some() && given.get("SubnetIds").is_some() { fail emr_not_both("SubnetId", "SubnetIds", "") }
+    if given.get("AvailabilityZone").is_some() && given.get("AvailabilityZones").is_some() { fail emr_not_both("AvailabilityZone", "AvailabilityZones", "") }
+    if (given.get("SubnetId").is_some() || given.get("SubnetIds").is_some()) && (given.get("AvailabilityZone").is_some() || given.get("AvailabilityZones").is_some()) { fail bad_params("You may not specify both a SubnetId and an AvailabilityZone (placement) because ec2SubnetId implies a placement.") }
+    for q in [("KeyName", "Ec2KeyName"), ("SubnetId", "Ec2SubnetId"), ("SubnetIds", "Ec2SubnetIds")] { own.put_some(q.1, given.copy_of(q.0)) }
+    for k in ["AvailabilityZone", "AvailabilityZones"] { if given.get(k).is_some() { let at = Dict.new(); at.put_some(k, given.copy_of(k)); own.set("Placement", .Map(at)) } }
+    cluster.put_some("JobFlowRole", given.copy_of("InstanceProfile"))
+    for k in ["EmrManagedMasterSecurityGroup", "EmrManagedSlaveSecurityGroup", "ServiceAccessSecurityGroup", "AdditionalMasterSecurityGroups", "AdditionalSlaveSecurityGroups"] { own.put_some(k, given.copy_of(k)) }
+}
+
+// EMRFS.
+priv fn emr_is_said(e: V, key: str, value: str) -> bool { e.get(key).is_some() && std.text.upper(e.str_of(key)) == value }
+
+priv fn emr_and_joined(names: Vec<str>) -> str { if names.len() < 2 { std.text.join(names, "") } else { "${std.text.join(names[..names.len() - 1].to_vec(), ", ")} and ${names[names.len() - 1]}" } }
+
+/// Fails where some of `keys` are there without what they are for, or, where that is there, some aren't.
+priv fn emr_check_emrfs(e: V, keys: Vec<str>, of: str, wanted: bool) fails { Stop } {
+    let odd: Vec<str> = []
+    for k in keys { if e.get(k).is_some() != wanted { odd.push(k.clone()) } }
+    if odd.len() == 0 { return }
+    if wanted { fail emr_missing_part(of, emr_and_joined(odd)) }
+    fail bad_params("$of is not specified. Thus,  following parameters are invalid: ${emr_and_joined(odd)}")
+}
+
+/// What the options of `--emrfs` are to Hadoop.
+priv fn emr_fs_properties(e: V) -> Dict fails { Stop } {
+    let encryption = std.text.upper(e.str_of("Encryption"))
+    let given = e.get("Encryption").is_some()
+    if given && encryption != "SERVERSIDE" && encryption != "CLIENTSIDE" { fail bad_params("The encryption type \"${e.str_of("Encryption")}\" is invalid. You must specify either ServerSide or ClientSide") }
+    if given && e.get("SSE").is_some() { fail bad_params("Both SSE=${py_str(e.copy_of("SSE"))} and Encryption=${e.str_of("Encryption")} are configured for --emrfs. You must specify only one of the two.") }
+    let by: str = ""
+    // In the order of the alphabet, as they are named.
+    let custom: Vec<str> = ["CustomProviderClass", "CustomProviderLocation"]
+    if encryption == "CLIENTSIDE" {
+        if e.get("ProviderType").is_none() { fail emr_missing_part("--emrfs Encryption=ClientSide", "ProviderType") }
+        by = std.text.upper(e.str_of("ProviderType"))
+        if by == "KMS" { emr_check_emrfs(e, ["KMSKeyId"], "--emrfs Encryption=ClientSide,ProviderType=KMS", true)? }
+        else if by == "CUSTOM" { emr_check_emrfs(e, custom, "--emrfs Encryption=ClientSide,ProviderType=Custom", true)? }
+        else { fail bad_params("The client side encryption type \"${e.str_of("ProviderType")}\" is not supported. You must specify either KMS or Custom") }
+    }
+    let consistent = e.get("Consistent").is_some()
+    if !consistent { emr_check_emrfs(e, ["RetryCount", "RetryPeriod"], "--emrfs Consistent=true/false", false)? }
+    if by != "KMS" { emr_check_emrfs(e, ["KMSKeyId"], "--emrfs Encryption=ClientSide,ProviderType=KMS", false)? }
+    if by != "CUSTOM" { emr_check_emrfs(e, custom, "--emrfs Encryption=ClientSide,ProviderType=Custom", false)? }
+
+    let d = Dict.new()
+    if consistent {
+        d.push("fs.s3.consistent", .Str(std.text.lower(py_str(e.copy_of("Consistent")))))
+        for q in [("RetryCount", "fs.s3.consistent.retryCount"), ("RetryPeriod", "fs.s3.consistent.retryPeriodSeconds")] { if e.get(q.0) is .Some(n) { d.push(q.1, .Str(py_str(n))) } }
+    }
+    if e.get("SSE").is_some() || emr_is_said(e, "Encryption", "SERVERSIDE") { d.push("fs.s3.enableServerSideEncryption", .Str(match e.copy_of("SSE") { .Null => "true", v => std.text.lower(py_str(v)) })) }
+    if by != "" {
+        d.push("fs.s3.cse.enabled", .Str("true"))
+        d.push("fs.s3.cse.encryptionMaterialsProvider", if by == "KMS" { .Str("com.amazon.ws.emr.hadoop.fs.cse.KMSEncryptionMaterialsProvider") } else { e.copy_of("CustomProviderClass") })
+        if by == "KMS" { d.push("fs.s3.cse.kms.keyId", e.copy_of("KMSKeyId")) }
+    }
+    for x in emr_list_in(e.copy_of("Args")) {
+        let text = py_str(x)
+        let cut = text.find("=") ?? text.len()
+        d.set("${text[..cut]}", .Str(if cut == text.len() { "" } else { "${text[cut + 1..]}" }))
+    }
+    d
+}
+
+priv fn emr_add_emrfs(mut cluster: Dict, e: V, place: Option<str>, released: bool) fails { Stop } {
+    let custom = emr_is_said(e, "Encryption", "CLIENTSIDE") && emr_is_said(e, "ProviderType", "CUSTOM")
+    if released {
+        let had = cluster.copy_of("Configurations")
+        let odd: Vec<str> = []
+        match had {
+            .List(l) => { for x in l { match x { .Map(m) => if m.copy_of("Classification") is .Str(s) && s == "emrfs-site" { fail bad_params("EMRFS should be configured either using --configuration or --emrfs but not both") }, .Null => {}, _ => odd.push(py_type(x)) } } }
+            .Map(m) => if m.len() > 0 { odd.push("<class 'str'>") }
+            .Str(s) => if s != "" { odd.push("<class 'str'>") }
+            .Null => if cluster.has("Configurations") { fail general("'NoneType' object is not iterable") }
+            _ => fail general("${emr_bare_type(py_type(had))} object is not iterable")
+        }
+        if odd.len() > 0 { fail general("${emr_bare_type(odd[0])} object has no attribute 'get'") }
+        let d = Dict.new()
+        let own = emr_fs_properties(e)?
+        if custom { own.set("fs.s3.cse.encryptionMaterialsProvider.uri", e.copy_of("CustomProviderLocation")) }
+        d.push("Classification", .Str("emrfs-site"))
+        d.push("Properties", .Map(own))
+        if had is .Map(_) { fail general("unsupported operand type(s) for +=: 'dict' and 'list'") }
+        if had is .Str(_) { fail general("can only concatenate str (not \"list\") to str") }
+        emr_add_to(mut cluster, "Configurations", [.Map(d)])
+        return
+    }
+    let properties = emr_fs_properties(e)?
+    let made: Vec<V> = []
+    if custom { made.push(emr_action("S3 get", .Str("file:/usr/share/aws/emr/scripts/s3get"), [.Str("-s"), e.copy_of("CustomProviderLocation"), .Str("-d"), .Str("/usr/share/aws/emr/auxlib"), .Str("-f")])) }
+    let args: Vec<V> = []
+    for i in 0..properties.len() {
+        args.push(.Str("-e"))
+        args.push(.Str(if properties.values[i].truthy() { "${properties.keys[i]}=${py_str(properties.values[i])}" } else { properties.keys[i].clone() }))
+    }
+    made.push(emr_action("Setup EMRFS", emr_link("/bootstrap-actions/configure-hadoop", place), args))
+    emr_add_to(mut cluster, "BootstrapActions", made)
+}
+
+/// `'int'` of `<class 'int'>`.
+priv fn emr_bare_type(shown: str) -> str { shown.replace("<class ", "").replace(">", "") }
+
+// The cluster.
+/// Adds to a list of the cluster, which there is none of while it would be empty.
+priv fn emr_add_to(mut cluster: Dict, key: str, more: Vec<V>) {
+    if more.len() == 0 { return }
+    let all = emr_list_in(cluster.copy_of(key))
+    for x in more { all.push(x.clone()) }
+    cluster.set(key, .List(all))
+}
+
+/// `apply_boolean_options` for an option and the one that says no.
+priv fn emr_yes_no(v: Dict, yes: str, no: str) -> bool fails { Stop } {
+    let (on, off) = (v.is_on(yes), v.is_on(no))
+    if on && off { fail bad_params("cannot use both --${yes.replace("_", "-")} and --${no.replace("_", "-")} options together.") }
+    on
+}
+
+priv fn emr_has_ami_form(s: str) -> bool { s.starts_with(".") || s.len() > 1 && is_digit(s.byte(0)) && s.byte(1) == '.' }
+
+priv fn emr_check_logging(config: V, log: V) fails { Stop } {
+    let policies = config.copy_of("S3LoggingConfiguration").copy_of("LogTypeUploadPolicy")
+    let .Map(all) = policies else { return }
+    if all.len() == 0 { return }
+    for i in 0..all.len() {
+        let kind = all.keys[i].clone()
+        let policy = py_str(all.values[i])
+        if kind != "system-logs" && kind != "application-logs" && kind != "persistent-ui-logs" { fail bad_params("Invalid log type specified for the current S3LoggingConfiguration. Supported log types: system-logs, application-logs, persistent-ui-logs") }
+        if policy != "emr-managed" && policy != "on-customer-s3only" && policy != "disabled" { fail bad_params("Invalid policy specified for the current S3LoggingConfiguration. Supported policies: emr-managed, on-customer-s3only, disabled") }
+        if kind == "persistent-ui-logs" && policy == "on-customer-s3only" { fail bad_params("Invalid policy for log type 'persistent-ui-logs'. Supported values for persistent-ui-logs: emr-managed, disabled") }
+    }
+    let needed = policies.str_of("system-logs") != "disabled" || policies.str_of("application-logs") != "disabled"
+    let given = log is .Str(s) && s.trim() != ""
+    if needed && !given { fail bad_params("A valid S3 location (LogUri) is required for the current S3LoggingConfiguration. Please specify an S3 bucket and try again.") }
+    if !needed && given { fail bad_params("LogUri must not be specified when system-logs and application-logs policies are both disabled in S3LoggingConfiguration") }
+}
+
+/// The applications that steps need and nobody asked for.
+priv fn emr_check_apps(v: Dict) fails { Stop } {
+    let have: Vec<str> = []
+    for a in emr_list_in(v.copy_of("applications")) { have.push(std.text.lower(a.str_of("Name"))) }
+    let lacking: Vec<str> = []
+    for s in emr_list_in(v.copy_of("steps")) {
+        let name: str = match std.text.lower(s.str_of("Type")) { "hive" => "Hive", "pig" => "Pig", "impala" => "Impala", _ => continue }
+        if !have.contains(std.text.lower(name)) && !lacking.contains(name) { lacking.push(name) }
+    }
+    if !v.copy_of("restore_from_hbase_backup").is_null() && !have.contains("hbase") { lacking.push("Hbase") }
+    if lacking.len() > 0 { fail bad_params("Some of the steps require the following applications to be installed: ${std.text.join(lacking, ", ")}. Please install the applications using --applications.") }
+}
+
+pub fn emr_create(root: Table, service: u64, given: Dict, top: Top) -> u8 needs { World } fails { Stop } {
+    let v = given.clone()
+    let place = top.s.region_or_own()?
+    let label = v.copy_of("release_label")
+    let ami = v.copy_of("ami_version")
+    let p = Dict.new()
+    p.push("Name", v.copy_of("name"))
+    if !ami.is_null() && !label.is_null() { fail emr_not_both("--ami-version", "--release-label", "") }
+    if ami.is_null() && label.is_null() { fail bad_params("Either --ami-version or --release-label is required.") }
+    let usual_roles = v.is_on("use_default_roles")
+    let hint = " Either choose --use-default-roles or use both --service-role <roleName> and --ec2-attributes InstanceProfile=<profileName>."
+    if usual_roles && !v.copy_of("service_role").is_null() { fail emr_not_both("--use-default-roles", "--service-role", hint) }
+    if usual_roles && v.copy_of("ec2_attributes").get("InstanceProfile").is_some() { fail emr_not_both("--use-default-roles", "--ec2-attributes InstanceProfile", hint) }
+    let fleets = v.copy_of("instance_fleets")
+    if !fleets.is_null() && !v.copy_of("instance_groups").is_null() { fail emr_not_both("--instance-groups", "--instance-fleets", "") }
+    let own = Dict.new()
+    if fleets.is_null() { own.push("InstanceGroups", .List(emr_cluster_groups(v)?)) } else { own.push("InstanceFleets", emr_fleets(fleets)) }
+
+    if label.is_null() {
+        if !emr_has_ami_form(py_str(ami)) { fail bad_params("The supplied AMI version \"${py_str(ami)}\" is invalid. Please see AMI Versions Supported in Amazon EMR in Amazon Elastic MapReduce Developer Guide: http://docs.aws.amazon.com/ElasticMapReduce/latest/DeveloperGuide/ami-versions-supported.html") }
+        p.push("AmiVersion", ami.clone())
+    } else {
+        p.push("ReleaseLabel", label.clone())
+        if v.copy_of("configurations") is .Str(text) { p.push("Configurations", try { parse_json(text)? } catch { _ => fail bad_params("invalid json argument for option --configurations") }) }
+    }
+    p.put_some("AdditionalInfo", v.copy_of("additional_info"))
+    p.put_some("LogUri", v.copy_of("log_uri"))
+    p.put_some("OSReleaseLabel", v.copy_of("os_release_label"))
+    p.put_some("LogEncryptionKmsKeyId", v.copy_of("log_encryption_kms_key_id"))
+    if usual_roles {
+        v.set("service_role", .Str("EMR_DefaultRole"))
+        let d = match v.copy_of("ec2_attributes") { .Map(d) => d.clone(), _ => Dict.new() }
+        d.set("InstanceProfile", .Str("EMR_EC2_DefaultRole"))
+        v.set("ec2_attributes", .Map(d))
+    }
+    p.put_some("ServiceRole", v.copy_of("service_role"))
+    if v.copy_of("auto_scaling_role").is_null() {
+        for g in emr_list_in(v.copy_of("instance_groups")) { if g.get("AutoScalingPolicy").is_some() { fail bad_params("Must specify --auto-scaling-role when configuring an AutoScaling policy for an instance group.") } }
+    }
+    p.put_some("AutoScalingRole", v.copy_of("auto_scaling_role"))
+    p.put_some("ScaleDownBehavior", v.copy_of("scale_down_behavior"))
+
+    if !v.is_on("auto_terminate") { v.set("no_auto_terminate", .Bool(true)) }
+    own.push("KeepJobFlowAliveWhenNoSteps", .Bool(emr_yes_no(v, "no_auto_terminate", "auto_terminate")?))
+    own.push("TerminationProtected", .Bool(emr_yes_no(v, "termination_protected", "no_termination_protected")?))
+    if v.is_on("unhealthy_node_replacement") || v.is_on("no_unhealthy_node_replacement") { own.push("UnhealthyNodeReplacement", .Bool(emr_yes_no(v, "unhealthy_node_replacement", "no_unhealthy_node_replacement")?)) }
+    if !v.is_on("no_visible_to_all_users") { v.set("visible_to_all_users", .Bool(true)) }
+    p.push("VisibleToAllUsers", .Bool(emr_yes_no(v, "visible_to_all_users", "no_visible_to_all_users")?))
+    let tags: Vec<str> = []
+    for t in emr_list_in(v.copy_of("tags")) { tags.push(py_str(t)) }
+    p.push("Tags", emr_pairs(tags))
+    p.push("Instances", .Null)
+    if !v.copy_of("ec2_attributes").is_null() { emr_place_machines(mut p, mut own, v.copy_of("ec2_attributes"))? }
+    p.set("Instances", .Map(own))
+
+    let released = label.truthy()
+    if emr_yes_no(v, "enable_debugging", "no_enable_debugging")? {
+        if v.copy_of("log_uri").is_null() { fail bad_params("LogUri not specified. You must specify a logUri if you enable debugging when creating a cluster.") }
+        let jar = if released { "command-runner.jar" } else { py_str(emr_link(EMR_RUNNER, place)) }
+        let what: V = if released { .Str("state-pusher-script") } else { emr_link("/libs/state-pusher/0.1/fetch", place) }
+        emr_add_to(mut p, "Steps", [.Map(emr_step(jar, .Str("Setup Hadoop Debugging"), .Str("TERMINATE_CLUSTER"), .List([what])))])
+    }
+    if v.copy_of("applications") is .List(l) {
+        if label.is_null() {
+            let made = emr_apps(.List(l.clone()), place, py_str(ami))?
+            emr_add_to(mut p, "NewSupportedProducts", made.list)
+            emr_add_to(mut p, "BootstrapActions", made.actions)
+            emr_add_to(mut p, "Steps", made.steps)
+        } else { p.push("Applications", .List(l.clone())) }
+    }
+    if v.copy_of("restore_from_hbase_backup") is .Map(d) { emr_add_to(mut p, "Steps", [.Map(emr_restore(d.copy_of("Dir"), d.copy_of("BackupVersion")))]) }
+    if v.copy_of("bootstrap_actions") is .List(l) {
+        if emr_list_in(p.copy_of("BootstrapActions")).len() + l.len() > 16 { fail bad_params("maximum number of bootstrap actions for a cluster exceeded.") }
+        let made: Vec<V> = []
+        for b in l {
+            let d = Dict.new()
+            d.push("Name", emr_or_else(b.copy_of("Name"), "Bootstrap action"))
+            let script = Dict.new()
+            for k in ["Path", "Args"] { script.put_some(k, b.copy_of(k)) }
+            d.put_some("ScriptBootstrapAction", .Map(script))
+            made.push(.Map(d))
+        }
+        emr_add_to(mut p, "BootstrapActions", made)
+    }
+    if !v.copy_of("emrfs").is_null() { emr_add_emrfs(mut p, v.copy_of("emrfs"), place, released)? }
+    if !v.copy_of("steps").is_null() { emr_add_to(mut p, "Steps", emr_steps(v.copy_of("steps"), place, if released { "x" } else { "" })?) }
+    p.put_some("SecurityConfiguration", v.copy_of("security_configuration"))
+    p.put_some("CustomAmiId", v.copy_of("custom_ami_id"))
+    for q in [("ebs_root_volume_size", "EbsRootVolumeSize"), ("ebs_root_volume_iops", "EbsRootVolumeIops"), ("ebs_root_volume_throughput", "EbsRootVolumeThroughput")] { if !v.copy_of(q.0).is_null() { p.put_some(q.1, emr_int(v.copy_of(q.0))?) } }
+    p.put_some("RepoUpgradeOnBoot", v.copy_of("repo_upgrade_on_boot"))
+    p.put_some("KerberosAttributes", v.copy_of("kerberos_attributes"))
+    if !v.copy_of("step_concurrency_level").is_null() { p.push("StepConcurrencyLevel", v.copy_of("step_concurrency_level")) }
+    p.put_some("StepExecutionRoleArn", v.copy_of("step_execution_role_arn"))
+    for q in [("extended_support", "ExtendedSupport"), ("session_enabled", "SessionEnabled")] { if v.is_on(q.0) || v.is_on("no_${q.0}") { p.push(q.1, .Bool(emr_yes_no(v, q.0, "no_${q.0}")?)) } }
+    for q in [("managed_scaling_policy", "ManagedScalingPolicy"), ("placement_group_configs", "PlacementGroupConfigs"), ("auto_termination_policy", "AutoTerminationPolicy"), ("monitoring_configuration", "MonitoringConfiguration")] { p.put_some(q.1, v.copy_of(q.0)) }
+    emr_check_logging(v.copy_of("monitoring_configuration"), v.copy_of("log_uri"))?
+    emr_check_apps(v)?
+
+    let c = emr_client(root, service, top)?
+    let got = c.must(c.op_named("RunJobFlow"), .Map(p), .None)?
+    let out = Dict.new()
+    if got.get("JobFlowId").is_some() { out.push("ClusterId", got.copy_of("JobFlowId")); out.push("ClusterArn", got.copy_of("ClusterArn")) }
+    show("run_job_flow", .Map(out), top)?
+}

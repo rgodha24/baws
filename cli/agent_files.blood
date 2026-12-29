@@ -1,0 +1,182 @@
+/// Files as the agent toolkit changes them: under a lock, and whole or not at all.
+namespace aws
+
+/// An error of the system, in Python's words.
+pub struct OsFail { pub text: str }
+
+priv fn os_fail(kind: std.sys.IoKind, path: str) -> OsFail { OsFail { text: "${os_error(kind)}: ${py_repr(path)}" } }
+
+pub fn kit_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
+
+/// `lexists`: a link to nothing is there too.
+pub fn kit_there_itself(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+pub fn kit_is_link(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.lstat(path) { .Ok(s) => s.kind == .Symlink, .Err(_) => false } }
+
+/// `realpath`: links are followed as far as there is anything.
+pub fn kit_real_path(path: str) -> str needs { Vars, std.sys.Fs } { kit_real_path_in(kit_abs_path_raw(path), 0) }
+
+priv fn kit_abs_path_raw(path: str) -> str needs { Vars } { if path.starts_with("/") { path.clone() } else { join_path(here(), path) } }
+
+priv fn kit_real_path_in(path: str, depth: u64) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { out = "${out[..(match try out.rfind("/") { .Ok(i) => i, .Err(_) => 0 })]}"; continue }
+        let next = "$out/$part"
+        if depth < 40 && kit_is_link(next) {
+            let to = std.sys.Fs.read_link(next) ?? ""
+            next = if to == "" { next } else { kit_real_path_in(if to.starts_with("/") { to } else { "$out/$to" }, depth + 1) }
+            if next == "/" { next = "" }
+        }
+        out = next
+    }
+    if out == "" { "/" } else { out }
+}
+
+/// `makedirs(path, exist_ok=True)`, where the umask alone says who may enter.
+pub fn kit_make_dirs(path: str) needs { std.sys.Fs } fails { OsFail } {
+    if path == "" { fail OsFail { text: "[Errno 2] No such file or directory: ''" } }
+    if is_dir(path) { return }
+    let up = split_path(path).0
+    if up != "" && up != path && !kit_there(up) { kit_make_dirs(up)? }
+    try { std.sys.Fs.create_dir_mode(path, 0o777)? } catch { std.sys.IoError { kind, .. } => if !is_dir(path) { fail os_fail(kind, path) } }
+}
+
+pub fn kit_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+/// The text of a file, with its line ends as `\n`: `None` where it isn't UTF-8.
+pub fn kit_read_words(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    match move try std.text.from_utf8(data) { .Ok(t) => .Some(if t.contains("\r") { t.replace("\r\n", "\n").replace("\r", "\n") } else { t }), .Err(_) => .None }
+}
+
+/// Removes a file or a link, and never a folder.
+pub fn kit_unlink(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(path)?.kind == .Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
+    std.sys.Fs.remove(path)?
+}
+
+/// `secrets.token_hex(n)`.
+pub fn kit_token_hex(n: u64) -> str needs { std.sys.Random } { std.enc.hex_str(std.sys.Random.bytes(n) ?? []) }
+
+/// Puts `text` in the place of a file, which keeps its old text when that fails. Without a mode only the owner can read it.
+pub fn kit_write_whole(path: str, text: str, prefix: str, mode: Option<u32>, end: str = ".tmp") needs { std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { OsFail } {
+    let dir = split_path(path).0
+    let aside = join_path(dir, "$prefix${kit_token_hex(4)}$end")
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(aside), .CreateNew, 0o600)? } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, aside) }
+    if mode is .Some(m) { let _ = try std.sys.FsSys.fchmod(fd.borrow().raw_fd(), m) }
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    let _ = try std.sys.Fs.close(move fd)
+    try { wrote?; std.sys.Fs.rename(aside, path)? } catch { std.sys.IoError { kind, .. } => {
+        let _ = try std.sys.Fs.remove(aside)
+        fail OsFail { text: "${os_error(kind)}: ${py_repr(aside)} -> ${py_repr(path)}" }
+    } }
+}
+
+// Locks. The file stays when the lock is gone.
+
+pub linear struct Held { fd: std.os.Fd }
+
+/// Waits `seconds` for the lock of `path`.
+pub fn kit_hold(path: str, seconds: u64) -> Held needs { std.sys.Fs, std.sys.Clock } fails { OsFail } {
+    kit_make_dirs(split_path(path).0)?
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)? } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, path) }
+    let end = std.sys.Clock.now() + seconds * 1_000_000_000
+    loop {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { break }
+        if std.sys.Clock.now() >= end {
+            let _ = try std.sys.Fs.close(move fd)
+            fail OsFail { text: "timed out after $seconds seconds waiting for $path" }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    Held { fd: move fd }
+}
+
+pub fn Held.let_go(move h: Held) needs { std.sys.Fs } { let Held { fd } = move h; let _ = try std.sys.Fs.close(move fd) }
+
+// Directories that are changed as one, and what is left of a change that was cut short.
+
+priv struct Leftover { name: str, path: str, backup: bool }
+
+priv fn kit_sibling(live: str, kind: str) -> str needs { std.sys.Random } { let (dir, name) = split_path(live); join_path(dir, ".$name.aws-cli-$kind-${kit_token_hex(8)}") }
+
+/// The leftover that a name in a directory stands for.
+priv fn kit_leftover_of(dir: str, entry: str) -> Option<Leftover> {
+    let n = entry.len()
+    if n < 18 || !entry.starts_with(".") || !entry.is_char_boundary(n - 16) { return .None }
+    for i in n - 16..n { let b = entry.byte(i); if !(is_digit(b) || b >= 'a' && b <= 'f') { return .None } }
+    let head = "${entry[1..n - 16]}"
+    for kind in ["staging", "backup", "trash"] {
+        let tail = ".aws-cli-$kind-"
+        if head.ends_with(tail) && head.len() > tail.len() { return .Some(Leftover { name: "${head[..head.len() - tail.len()]}", path: join_path(dir, entry), backup: kind == "backup" }) }
+    }
+    .None
+}
+
+priv fn kit_leftovers(dir: str) -> Vec<Leftover> needs { std.sys.Fs } fails { OsFail } {
+    let all = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, .. } => if kind == .NotFound || kind == .NotDir { return [] } else { fail os_fail(kind, dir) } }
+    let out: Vec<Leftover> = []
+    for e in all { if kit_leftover_of(dir, e.name) is .Some(l) { if !kit_is_link(l.path) && is_dir(l.path) { out.push(l.clone()) } } }
+    out
+}
+
+pub fn kit_has_leftovers(dir: str, name: Option<str>) -> bool needs { std.sys.Fs } fails { OsFail } {
+    for l in kit_leftovers(dir)? { match name { .Some(n) => if n == l.name { return true }, .None => return true } }
+    false
+}
+
+/// Brings back what a change that was cut short had put aside, and removes the rest of it. Without a name, of all in `dir`.
+pub fn kit_recover(dir: str, name: Option<str>) needs { std.sys.Fs } fails { OsFail } {
+    let left = kit_leftovers(dir)?
+    let back: Vec<str> = []
+    for l in left {
+        if name is .Some(n) && n != l.name { continue }
+        let live = join_path(dir, l.name)
+        if l.backup && !kit_there_itself(live) { kit_move_path(l.path, live)?; back.push(l.path.clone()) }
+    }
+    for l in left {
+        if name is .Some(n) && n != l.name { continue }
+        if !back.contains(l.path) { let _ = try std.sys.Fs.remove_tree(l.path) }
+    }
+}
+
+priv fn kit_move_path(from: str, to: str) needs { std.sys.Fs } fails { OsFail } {
+    try { std.sys.Fs.rename(from, to)? } catch { std.sys.IoError { kind, .. } => fail OsFail { text: "${os_error(kind)}: ${py_repr(from)} -> ${py_repr(to)}" } }
+}
+
+/// An empty directory beside `live`, to fill and then put in its place.
+pub fn kit_staging_dir(live: str) -> str needs { std.sys.Fs, std.sys.Random } fails { OsFail } {
+    let path = kit_sibling(live, "staging")
+    try { std.sys.Fs.create_dir_mode(path, 0o777)? } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, path) }
+    path
+}
+
+pub fn kit_swap_into_place(staged: str, live: str) needs { std.sys.Fs, std.sys.Random } fails { OsFail } {
+    if !kit_there_itself(live) { kit_move_path(staged, live)?; return }
+    if (try std.sys.Fs.exchange(staged, live)).is_ok() { let _ = try std.sys.Fs.remove_tree(staged); return }
+    // Not every file system can exchange two.
+    let backup = kit_sibling(live, "backup")
+    kit_move_path(live, backup)?
+    try { kit_move_path(staged, live)? } catch { e => { let _ = try kit_move_path(backup, live); fail e } }
+    let trash = kit_sibling(live, "trash")
+    if (try kit_move_path(backup, trash)).is_err() { trash = backup }
+    let _ = try std.sys.Fs.remove_tree(trash)
+}
+
+pub fn kit_remove_dir(live: str) needs { std.sys.Fs, std.sys.Random } fails { OsFail } {
+    let trash = kit_sibling(live, "trash")
+    kit_move_path(live, trash)?
+    let _ = try std.sys.Fs.remove_tree(trash)
+}
+
+/// `input` where nothing gave it the keys of a shell: a line as the terminal hands it over.
+priv fn kit_input() -> str needs { World } fails { Stop } {
+    let watch = (try std.sys.Signals.open([.Int])).ok()
+    let stopped = false
+    if watch is .Some(w) { while !stopped && !typing(100) { stopped = (std.sys.Signals.try_recv(w) ?? .None).is_some() } }
+    if move watch is .Some(s) { let _ = try s.close() }
+    if stopped { fail interrupted() }
+    read_line() ?? fail general(if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { "" } else { "EOF when reading a line" })
+}

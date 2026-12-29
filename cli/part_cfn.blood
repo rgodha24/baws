@@ -1,0 +1,26 @@
+/// The commands of cfn: which there are, and what runs each.
+namespace aws
+
+pub fn cfn_has(command: str) -> bool {
+    match command {
+        "cloudformation deploy" | "cloudformation package" | "cloudfront sign" | "cloudfront sign-cookies" | "codecommit credential-helper get"
+        | "cloudtrail validate-logs" | "cloudtrail verify-query-results" | "codeartifact login" | "ddb select" | "ddb put" => true
+        _ => false
+    }
+}
+
+pub fn cfn_run(root: Table, service: u64, a: Asks, mut top: Top) -> u8 needs { World } fails { Stop } {
+    match a.command {
+        "cloudformation deploy" => cloudformation_deploy(root, service, a, top)?
+        "cloudformation package" => cloudformation_package(root, a, top)?
+        "cloudfront sign" => cloudfront_sign(a)?
+        "cloudfront sign-cookies" => cloudfront_sign_cookies(a, top)?
+        "codecommit credential-helper get" => codecommit_get(root, service, a, top)?
+        "cloudtrail validate-logs" => cloudtrail_validate(root, service, a, top)?
+        "cloudtrail verify-query-results" => cloudtrail_verify(root, service, a, top)?
+        "codeartifact login" => codeartifact_login(root, service, a, top)?
+        "ddb select" => ddb_select(root, a, top)?
+        "ddb put" => ddb_put(root, a, top)?
+        _ => fail unsupported("The command ${a.command}")
+    }
+}

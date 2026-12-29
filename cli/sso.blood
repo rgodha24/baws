@@ -8,6 +8,16 @@ pub struct Portal {
     /// The name of the session; an older profile has none.
     pub session: Option<str> = .None
     pub scopes: Option<Vec<str>> = .None
+    /// Where `url` leads, when that is elsewhere.
+    pub real: Option<str> = .None
+}
+
+/// `validate_redirect_port`.
+pub fn redirect_port(a: Asks) -> u16 fails { Stop } {
+    let .Some(said) = a.text("redirect_port") else { return 0 }
+    let n = std.num.parse_i64(said) ?? 0
+    if n < 1 || n > 65535 { fail bad_params("Invalid value for --redirect-port. Value must be between 1 and 65535.") }
+    n.to_u16()
 }
 
 pub const USUAL_SCOPE: str = "sso:account:access"
@@ -33,6 +43,7 @@ pub fn session_portal(s: Session, name: str) -> Portal fails { Stop } {
 }
 
 pub fn sso_login(a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let port = redirect_port(a)?
     let own = top.s.scoped()?
     let name = a.text("sso_session") ?? own.str_of("sso_session")
     let portal = if name != "" { session_portal(top.s, name)? } else {
@@ -40,17 +51,27 @@ pub fn sso_login(a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
         if gone.len() > 0 { fail bad_config("Missing the following required SSO configuration values: ${std.text.join(gone, ", ")}. To make sure this profile is properly configured to use SSO, please run: aws configure sso") }
         Portal { url: own.str_of("sso_start_url"), place: own.str_of("sso_region") }
     }
-    let _ = log_in(portal, top, !a.is("no_browser"), a.is("use_device_code"), true)?
+    let was = portal.place.clone()
+    let (real, place) = resolve_start(portal.url, was, top.g.times)?
+    portal.real = .Some(real)
+    portal.place = place.clone()
+    let _ = log_in(portal, top, !a.is("no_browser"), a.is("use_device_code"), true, port)?
+    if place != was {
+        let d = Dict.new()
+        d.push("sso_region", text_of(place))
+        update_config(expand_user(config_path()), match portal.session { .Some(n) => "sso-session $n", .None => "profile ${top.s.profile_name()}" }, d)?
+        print("SSO region updated to $place\n")
+    }
     print("Successfully logged into Start URL: ${portal.url}\n")
     0
 }
 
 /// `do_sso_login`: a token, new unless one that is kept will do.
-pub fn log_in(p: Portal, top: Top, opens: bool, by_code: bool, anew: bool) -> V needs { World } fails { Stop } {
+pub fn log_in(p: Portal, top: Top, opens: bool, by_code: bool, anew: bool, port: u16) -> V needs { World } fails { Stop } {
     let key = sha1_hex(p.session ?? p.url)
     let through_browser = p.session.is_some() && !by_code
     // The reference listens before all else, and says so when it can't.
-    let ear: Option<Ear> = if through_browser { .Some(Ear.open()?) } else { .None }
+    let ear: Option<Ear> = if through_browser { .Some(Ear.open(port)?) } else { .None }
     let held = if anew { V.Null } else { cached(TOKENS_DIR, key) }
     if held.get("expiresAt").is_some() && seconds_left(held.copy_of("expiresAt")) >= 900 {
         if move ear is .Some(e) { e.close() }
@@ -89,7 +110,7 @@ priv fn registered(mut c: Client, p: Portal, redirect: Option<str>) -> V needs {
         if !scopes.truthy() { scopes = .List([.Str(USUAL_SCOPE)]) }
         ask.push("grantTypes", grants.clone())
         ask.push("redirectUris", .List([text_of(url)]))
-        ask.push("issuerUrl", text_of(p.url))
+        ask.push("issuerUrl", text_of(p.real ?? p.url))
     }
     if scopes.truthy() { ask.push("scopes", scopes.clone()) }
     let v = c.must(c.op_named("RegisterClient"), .Map(ask), .None)?
@@ -104,7 +125,7 @@ priv fn registered(mut c: Client, p: Portal, redirect: Option<str>) -> V needs {
     .Map(out)
 }
 
-priv fn wanted(v: V, key: str) -> V fails { Stop } { match v.get(key) { .Some(x) => x.to_owned(), .None => fail general("'$key'") } }
+pub fn wanted(v: V, key: str) -> V fails { Stop } { match v.get(key) { .Some(x) => x.to_owned(), .None => fail general("'$key'") } }
 
 /// The token of an answer with what is kept beside it.
 priv fn login_token(v: V, p: Portal, registration: V) -> V needs { World } fails { Stop } {
@@ -134,7 +155,7 @@ priv fn with_code(p: Portal, top: Top, opens: bool) -> V needs { World } fails {
     ask.push("clientId", registration.copy_of("clientId"))
     ask.push("clientSecret", registration.copy_of("clientSecret"))
     let start = ask.clone()
-    start.push("startUrl", text_of(p.url))
+    start.push("startUrl", text_of(p.real ?? p.url))
     let begun = c.must(c.op_named("StartDeviceAuthorization"), .Map(start), .None)?
     for key in ["expiresIn", "deviceCode", "userCode", "verificationUri", "verificationUriComplete"] { let _ = wanted(begun, key)? }
     let pause = match begun.get("interval") { .Some(n) => std.num.parse_i64(py_str(n)) ?? 5, .None => 5 }
@@ -152,19 +173,19 @@ priv fn with_code(p: Portal, top: Top, opens: bool) -> V needs { World } fails {
                 "SlowDownException" => pause += 5
                 "AuthorizationPendingException" => {}
                 "ExpiredTokenException" => fail expired()
-                _ => fail refused_call(f.line("CreateToken"))
+                _ => fail refused_call(f, "CreateToken")
             }
         }
-        if first { first = false; send_person(begun.str_of("verificationUri"), begun.str_of("verificationUriComplete"), begun.str_of("userCode"), opens); continue }
+        if first { first = false; send_person(begun.str_of("verificationUri"), begun.str_of("verificationUriComplete"), begun.str_of("userCode"), "", opens); continue }
         std.sys.Clock.sleep(std.time.millis(1000 * pause))
     }
 }
 
-/// Says where to go, and goes there.
-priv fn send_person(url: str, whole: str, code: str, opens: bool) needs { World } {
+/// Says where to go, and goes there. `other` is the option for who has the browser on another machine.
+pub fn send_person(url: str, whole: str, code: str, other: str, opens: bool) needs { World } {
     if opens {
-        print("Attempting to automatically open the SSO authorization page in your default browser.\nIf the browser does not open or you wish to use a different device to authorize this request, open the following URL:\n\n$url\n")
-        if code != "" { print("\nThen enter the code:\n\n$code\n") }
+        print(if code != "" { "Attempting to open your default browser.\nIf the browser does not open or you wish to use a different device to authorize this request, open the following URL:\n\n$url\n\nThen enter the code:\n\n$code\n" }
+            else { "Attempting to open your default browser. If the browser does not open, open the following URL.\nIf you are unable to open the URL on this device, run this command again with the '$other' option.\n\n$url\n\n" })
         open_browser(whole)
         return
     }
@@ -177,14 +198,8 @@ priv fn send_person(url: str, whole: str, code: str, opens: bool) needs { World 
 priv fn with_redirect(p: Portal, top: Top, opens: bool, ear: view Ear) -> V needs { World } fails { Stop } {
     let c = login_client(p, top)?
     let registration = registered(mut c, p, .Some("http://127.0.0.1/oauth/callback"))?
-    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
-    let verifier: str = ""
-    while verifier.len() < 64 {
-        let some = try { std.sys.Random.bytes(64)? } catch { _ => fail general("No random bytes from the system") }
-        // Those above the last whole multiple would make some letters likelier than others.
-        for b in some { if b < 198 && verifier.len() < 64 { let k = (b % 66).to_u64(); verifier.push(letters[k..k + 1]) } }
-    }
-    let state = match try std.Uuid.v4() { .Ok(u) => u.text(), .Err(_) => fail general("No random bytes from the system") }
+    let verifier = new_verifier()?
+    let state = new_uuid()?
     let back = "http://127.0.0.1:${ear.port}/oauth/callback"
     let ask = Dict.new()
     ask.push("clientName", .Str("temp"))
@@ -195,61 +210,85 @@ priv fn with_redirect(p: Portal, top: Top, opens: bool, ear: view Ear) -> V need
         ("scopes", match p.scopes { .Some(l) => if l.len() > 0 { std.text.join(l, " ") } else { USUAL_SCOPE }, .None => USUAL_SCOPE })]
     let parts: Vec<str> = []
     for q in form { parts.push("${quote(q.0, "")}=${quote(q.1, "")}") }
-    let challenge = to_base64(std.crypto.sha256(verifier).to_vec()).replace("+", "-").replace("/", "_").replace("=", "")
+    let challenge = base64_url(std.crypto.sha256(verifier))
     let url = "${u.scheme}://${u.authority}/authorize?${std.text.join(parts, "&")}&code_challenge=$challenge"
-    send_person(url, url, "", opens)
-    let .Some(came) = ear.wait()? else { fail general("Error loading authorization code: Failed to retrieve an authorization code.") }
-    if came.1 != state { fail general("Error loading authorization code: State parameter does not match expected value.") }
+    send_person(url, url, "", "--use-device-code", opens)
+    let .Some(code) = ear.wait(state)? else { fail general("Error loading authorization code: Failed to retrieve an authorization code.") }
     let last = Dict.new()
     last.push("grantType", .Str("authorization_code"))
     last.push("clientId", registration.copy_of("clientId"))
     last.push("clientSecret", registration.copy_of("clientSecret"))
     last.push("redirectUri", .Str(back))
     last.push("codeVerifier", .Str(verifier))
-    last.push("code", .Str(came.0))
+    last.push("code", .Str(code))
     match c.ask(c.op_named("CreateToken"), .Map(last), .None)? {
         .Ok(v) => login_token(v, p, registration)?
-        .Err(f) => fail if f.code == "ExpiredTokenException" { expired() } else { refused_call(f.line("CreateToken")) }
+        .Err(f) => fail if f.code == "ExpiredTokenException" { expired() } else { refused_call(f, "CreateToken") }
     }
 }
 
-/// Where the browser comes back to. The reference listens on every address of the machine; this one
-/// only on its own, which is all that the browser is sent to.
-priv linear struct Ear { fd: std.os.Fd, port: u16 }
+pub fn base64_url(b: [u8]) -> str { to_base64(b).replace("+", "-").replace("/", "_").replace("=", "") }
 
-priv fn Ear.open() -> Ear needs { World } fails { Stop } {
-    try {
-        let fd = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
-        match try std.sys.Net.local_port(fd) { .Ok(port) => Ear { fd: move fd, port }, .Err(e) => { std.sys.Net.close_quiet(move fd); fail e } }
-    } catch { std.sys.IoError { kind, .. } => fail general("Unable to initialize the OAuth 2.0 authorization callback handler: ${os_error(kind)} \n You may use --use-device-code to fall back to the device code flow which does not require the callback handler.") }
+pub fn new_uuid() -> str needs { std.sys.Random } fails { Stop } { match try std.Uuid.v4() { .Ok(u) => u.text(), .Err(_) => fail general("No random bytes from the system") } }
+
+/// 64 letters that only this command knows, whose hash goes ahead of them.
+pub fn new_verifier() -> str needs { std.sys.Random } fails { Stop } {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+    let out: str = ""
+    while out.len() < 64 {
+        let some = try { std.sys.Random.bytes(64)? } catch { _ => fail general("No random bytes from the system") }
+        // Those above the last whole multiple would make some letters likelier than others.
+        for b in some { if b < 198 && out.len() < 64 { let k = (b % 66).to_u64(); out.push(letters[k..k + 1]) } }
+    }
+    out
 }
 
-priv fn Ear.close(move e: Ear) needs { World } { let Ear { fd, .. } = move e; std.sys.Net.close_quiet(move fd) }
+/// Where the browser comes back to.
+pub linear struct Ear { fd: std.os.Fd, pub port: u16 }
 
-/// The code and the state the browser comes back with, or `None` when it brings an error.
-priv fn Ear.wait(e: view Ear) -> Option<(str, str)> needs { World } fails { Stop } {
+/// Listens on `port`, or on any that is free for 0.
+pub fn Ear.open(port: u16) -> Ear needs { World } fails { Stop } {
+    try {
+        let fd = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, std.sys.ListenOptions {})?
+        match try std.sys.Net.local_port(fd) { .Ok(port) => Ear { fd: move fd, port }, .Err(e) => { std.sys.Net.close_quiet(move fd); fail e } }
+    } catch { std.sys.IoError { kind, .. } => fail general("Unable to initialize the OAuth 2.0 authorization callback handler: ${if kind is .Other { code: 98 } { "[Errno 98] Address already in use" } else { os_error(kind) }} \n You may use --use-device-code to fall back to the device code flow which does not require the callback handler.") }
+}
+
+pub fn Ear.close(move e: Ear) needs { World } { let Ear { fd, .. } = move e; std.sys.Net.close_quiet(move fd) }
+
+/// The code the browser comes back with, or `None` when it brings an error. Whoever doesn't know the state is turned away.
+pub fn Ear.wait(e: view Ear, state: str) -> Option<str> needs { World } fails { Stop } {
+    let watch = (try std.sys.Signals.open([.Int])).ok()
+    let got = try e.listen(state, watch)
+    if move watch is .Some(w) { let _ = try w.close() }
+    got?
+}
+
+priv fn Ear.listen(e: view Ear, state: str, watch: view Option<std.sys.SignalWatcher>) -> Option<str> needs { World } fails { Stop } {
     let until = std.sys.Clock.wall().ns + 600_000_000_000
     loop {
         let left = until - std.sys.Clock.wall().ns
         if left <= 0 { fail expired() }
-        if !readable(e.fd, left.to_u64()) { continue }
+        let came = readable(e.fd, std.num.min(left, 200_000_000).to_u64())
+        if watch is .Some(w) { if (std.sys.Signals.try_recv(w) ?? .None).is_some() { fail interrupted() } }
+        if !came { continue }
         let fd = try { std.sys.Net.accept(e.fd)? } catch { _ => continue }
-        let path = answer_browser(fd)
+        let came = answer_browser(fd, state, std.num.min(left, 10_000_000_000))
         std.sys.Net.close_quiet(move fd)
-        let all = path.split("#")[0]
-        let cut = all.find("?") ?? all.len()
-        let code: Option<str> = .None
-        let state: Option<str> = .None
-        let wrong = false
-        for part in "${all[cut..]}".replace("?", "").split("&") {
-            let mid = part.find("=") ?? part.len()
-            if mid + 1 >= part.len() { continue }
-            let value = unquoted("${part[mid + 1..]}".replace("+", " "))
-            match unquoted("${part[..mid]}".replace("+", " ")) { "error" => wrong = true, "code" => if code.is_none() { code = .Some(value) }, "state" => if state.is_none() { state = .Some(value) }, _ => {} }
-        }
-        if wrong { return .None }
-        if code is .Some(c) { if state is .Some(s) { return .Some((c, s)) } }
+        if came is .Some(code) { return code.clone() }
     }
+}
+
+/// `parse_qs`, of which only the first of each name counts.
+pub fn query_pairs(query: str) -> Dict {
+    let out = Dict.new()
+    for part in query.split("&") {
+        let mid = part.find("=") ?? part.len()
+        if mid + 1 >= part.len() { continue }
+        let key = unquoted("${part[..mid]}".replace("+", " "))
+        if !out.has(key) { out.push(key, .Str(unquoted("${part[mid + 1..]}".replace("+", " ")))) }
+    }
+    out
 }
 
 /// Whether something comes within the time.
@@ -262,20 +301,36 @@ pub fn readable(fd: std.os.Fd, nanos: u64) -> bool needs { std.sys.Poll } {
     found
 }
 
-/// Reads a request, shows the page that says how it went, and returns the path that was asked for.
-priv fn answer_browser(fd: std.os.Fd) -> str needs { World } {
+priv const LISTENER: str = "Server: AWS CLI/2.44.10\r\n"
+
+priv fn turn_away(fd: std.os.Fd, status: str, text: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(fd, "HTTP/1.0 $status\r\n${LISTENER}Content-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len() + 1}\r\n\r\n$text\n")
+    let _ = try std.sys.Net.shutdown_write(fd)
+}
+
+/// Reads a request and answers it. `None` when it isn't the one that is waited for, and else the code or that there is none.
+priv fn answer_browser(fd: std.os.Fd, state: str, nanos: i64) -> Option<Option<str>> needs { World } {
     let got = std.bytes.Bytes.new()
-    while got.len() < 65536 && readable(fd, 10_000_000_000) {
+    let until = std.sys.Clock.wall().ns + nanos
+    let whole = false
+    while !whole && got.len() < 65536 {
+        let left = until - std.sys.Clock.wall().ns
+        if left <= 0 || !readable(fd, left.to_u64()) { return .None }
         if (std.sys.Net.recv_upto(fd, mut got, 8192) ?? 0) == 0 { break }
-        if std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") { break }
+        whole = std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n")
     }
     let line = std.text.from_utf8_lossy(got.view_of()).split("\r\n")[0].split(" ")
-    if line.len() < 2 { return "" }
-    if line[0] != "GET" { let _ = try std.sys.Net.send(fd, "HTTP/1.0 501 Unsupported method\r\nConnection: close\r\n\r\n"); return "" }
-    let _ = try std.sys.Net.send(fd, "HTTP/1.0 200 OK\r\nServer: AWS CLI/2.27.2\r\n\r\n")
+    if line.len() < 2 { return .None }
+    if line[0] != "GET" { let _ = try std.sys.Net.send(fd, "HTTP/1.0 501 Unsupported method ('${line[0]}')\r\n${LISTENER}Connection: close\r\n\r\n"); return .None }
+    let u = split_url(line[1])
+    if u.path != "/oauth/callback" { turn_away(fd, "404 Not Found", "Not found."); return .None }
+    let q = query_pairs(u.query)
+    if q.copy_of("state").text_or("") != state { turn_away(fd, "400 Bad Request", "This request does not belong to the sign-in in progress. Return to the terminal and use the URL it displayed."); return .None }
+    if !q.has("error") && !q.has("code") { turn_away(fd, "400 Bad Request", "The request has neither an authorization code nor an error."); return .None }
+    let _ = try std.sys.Net.send(fd, "HTTP/1.0 200 OK\r\n$LISTENER\r\n")
     let _ = try std.sys.Net.send(fd, SSO_PAGE)
     let _ = try std.sys.Net.shutdown_write(fd)
-    line[1].clone()
+    .Some(if q.has("error") { .None } else { .Some(q.copy_of("code").text_or("")) })
 }
 
 /// `webbrowser.open_new_tab`: what `BROWSER` names, or else what the machine has.

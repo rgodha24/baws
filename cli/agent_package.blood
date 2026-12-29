@@ -1,0 +1,308 @@
+/// The package of a skill as a registry has it: a zip archive whose `SKILL.md` names the skill.
+namespace aws
+
+priv const REG_FILE: str = "SKILL.md"
+priv const REG_MARK: str = ".agent-registry-skill.json"
+priv const REG_NAME_RULE: str = "at most 64 lowercase letters, digits and hyphens, with no hyphen at the start or end and no two hyphens in a row"
+priv const REG_FOLDER_RULE: str = "at most 64 letters, digits, dots, underscores and hyphens, beginning with a letter or digit"
+/// How much of a `SKILL.md` is looked through for its name.
+priv const REG_HEAD: u64 = 102400
+
+// Names.
+
+priv fn reg_spec_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 64 || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return false }
+    for i in 0..n { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || is_digit(b) || b == '-') { return false } }
+    true
+}
+
+fn reg_folder_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 64 { return false }
+    for i in 0..n { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || i > 0 && (b == '.' || b == '_' || b == '-')) { return false } }
+    true
+}
+
+priv fn reg_name_problem() -> str { "a skill's folder name must be a skill name under the Agent Skills specification ($REG_NAME_RULE) or, for an older skill, $REG_FOLDER_RULE" }
+
+fn reg_safe_name(name: str) fails { Stop } { if !reg_folder_name(name) { fail general("Refusing a skill named ${reg_printable(py_repr(name))}: ${reg_name_problem()}.") } }
+
+// The name in SKILL.md.
+
+/// `rstrip()` of bytes.
+priv fn reg_line_end(d: [u8], from: u64, to: u64) -> u64 { let n = to; while n > from && (d[n - 1] == ' ' || d[n - 1] >= 9 && d[n - 1] <= 13) { n -= 1 }; n }
+
+priv fn reg_is_fence(d: [u8], l: (u64, u64)) -> bool { reg_line_end(d, l.0, l.1) == l.0 + 3 && d[l.0] == '-' && d[l.0 + 1] == '-' && d[l.0 + 2] == '-' }
+
+/// Where the quoted text that `s` begins with ends; `None` when that is not in `s`.
+priv fn reg_quote_end(s: str, from: u64, mark: u8) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == '\\' && mark == '"' { i += 2; continue }
+        if s.byte(i) == mark { if mark == '\'' && i + 1 < s.len() && s.byte(i + 1) == mark { i += 2; continue }; return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether good YAML has the same key twice in one of its maps, which `parse_template` lets pass. Maps in braces are not looked into.
+priv fn reg_repeats_key(text: str) -> bool {
+    let maps: Vec<(u64, Vec<str>)> = []
+    let block: Option<u64> = .None
+    let open: u8 = 0
+    for line in text.split("\n") {
+        if open != 0 { if reg_quote_end(line, 0, open) is .Some(_) { open = 0 }; continue }
+        let col: u64 = 0
+        while col < line.len() && line.byte(col) == ' ' { col += 1 }
+        if col == line.len() || line.byte(col) == '#' || line.byte(col) == '\r' { continue }
+        if block is .Some(b) { if col > b { continue }; block = .None }
+        while line[col..].starts_with("- ") {
+            while maps.len() > 0 && maps[maps.len() - 1].0 > col { let _ = try maps.pop() }
+            col += 2
+            while col < line.len() && line.byte(col) == ' ' { col += 1 }
+        }
+        let rest = line[col..]
+        if rest == "" { continue }
+        let first = rest.byte(0)
+        if first == '{' || first == '[' { continue }
+        let key = ""
+        let after: u64 = 0
+        if first == '"' || first == '\'' {
+            let .Some(end) = reg_quote_end(rest, 1, first) else { open = first; continue }
+            key = "${rest[1..end]}"
+            after = end + 1
+            while after < rest.len() && rest.byte(after) == ' ' { after += 1 }
+            if after == rest.len() || rest.byte(after) != ':' { continue }
+        } else {
+            while after < rest.len() && !(rest.byte(after) == ':' && (after + 1 == rest.len() || rest.byte(after + 1) == ' ' || rest.byte(after + 1) == '\r')) { after += 1 }
+            if after == rest.len() { continue }
+            key = "${rest[..after].trim()}"
+        }
+        while maps.len() > 0 && maps[maps.len() - 1].0 > col { let _ = try maps.pop() }
+        if maps.len() == 0 || maps[maps.len() - 1].0 < col { maps.push((col, [])) }
+        let last = maps.len() - 1
+        if maps[last].1.contains(key) { return true }
+        maps[last].1.push(key)
+        let value = rest[after + 1..].trim()
+        if value == "" { continue }
+        let v = value.byte(0)
+        if v == '|' || v == '>' { block = .Some(col) }
+        if (v == '"' || v == '\'') && reg_quote_end(value, 1, v).is_none() { open = v }
+    }
+    false
+}
+
+/// The name in the lines between the two `---` that a `SKILL.md` begins with, or why there is none. `what` is the file.
+fn reg_front_name(data: [u8], what: str) -> Result<str, str> fails { Stop } {
+    let d = data[..std.num.min(data.len, REG_HEAD)]
+    let lines: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 0..d.len { if d[i] == '\n' { lines.push((from, i)); from = i + 1 } }
+    if data.len <= REG_HEAD { lines.push((from, d.len)) }
+    if lines.len() == 0 || !reg_is_fence(d, lines[0]) {
+        if lines.len() > 0 {
+            let (a, b) = lines[0]
+            if b - a >= 3 && d[a] == 0xef && d[a + 1] == 0xbb && d[a + 2] == 0xbf { return .Err("$what begins with a byte order mark, not frontmatter") }
+            for i in a..reg_line_end(d, a, b) { if d[i] == '\r' { return .Err("$what breaks lines with carriage returns alone, so it does not begin with a frontmatter line") } }
+            let i: u64 = 0
+            while i < lines.len() && reg_line_end(d, lines[i].0, lines[i].1) == lines[i].0 { i += 1 }
+            if i > 0 && i < lines.len() && reg_is_fence(d, lines[i]) { return .Err("$what has blank lines before its frontmatter") }
+        }
+        return .Err("$what does not begin with frontmatter")
+    }
+    let end: u64 = 1
+    while end < lines.len() && !reg_is_fence(d, lines[end]) { end += 1 }
+    if end == lines.len() { return .Err("the frontmatter of $what does not end within its first $REG_HEAD bytes") }
+    let inner = if end == 1 { d[0..0] } else { d[lines[1].0..lines[end - 1].1] }
+    let bad: Result<str, str> = .Err("the frontmatter of $what is not valid UTF-8 YAML")
+    let none: Result<str, str> = .Err("the frontmatter of $what has no name")
+    if utf8_fault(inner) is .Some(_) { return bad }
+    let text = std.text.from_utf8_lossy(inner)
+    let (heap, at) = try { parse_template(text)? } catch { YamlFault { lacks, .. } => { if lacks { fail unsupported("YAML such as the frontmatter of $what") }; return bad } }
+    if reg_repeats_key(text) { return bad }
+    let .Some(n) = heap.at(at, "name") else { return none }
+    let .One(v) = heap.all[n] else { return none }
+    // To the reference every scalar is the text it is written as.
+    let name = match v { .Str(s) => s.clone(), _ => reg_as_written(text, v) }
+    if name == "" { none } else { .Ok(name) }
+}
+
+priv fn reg_as_written(text: str, v: V) -> str {
+    for line in text.split("\n") {
+        for key in ["name", "\"name\"", "'name'"] {
+            if !line.starts_with(key) { continue }
+            let rest = line[key.len()..].trim()
+            if !rest.starts_with(":") { continue }
+            rest = "${rest[1..]}"
+            rest = rest[..rest.find(" #") ?? rest.len()].trim()
+            while rest.starts_with("!") || rest.starts_with("&") { rest = rest[rest.find(" ") ?? rest.len()..].trim() }
+            return rest
+        }
+    }
+    if v.is_null() { "" } else { py_str(v) }
+}
+
+/// The name, where a skill can be installed under it. `shown` is what the record is called.
+fn reg_declared(found: Result<str, str>, shown: str) -> str needs { std.sys.Stdio } fails { Stop } {
+    let name = match found { .Ok(n) => n.clone(), .Err(why) => fail general("Refusing to install $shown: $why, so the skill's name, which its folder is named after, can't be read.") }
+    if !reg_folder_name(name) { fail general("Refusing to install $shown: its SKILL.md names the skill ${reg_printable(py_repr(name))}, which cannot name its folder: ${reg_name_problem()}. The publisher must rename the skill in its SKILL.md.") }
+    if !reg_spec_name(name) { warn("Warning: $name is not an Agent Skills name ($REG_NAME_RULE); some agents may not load it.\n") }
+    name
+}
+
+// The archive.
+
+fn reg_damaged(text: str) -> Stop { general("The archive is damaged or uses an unsupported zip feature: ${reg_printable(text)}") }
+
+priv fn reg_fold(s: str) -> str { let out: str = ""; for l in letters(s) { std.text.push_char(mut out, std.text.fold_char(std.text.decode_char(l, 0).c)) }; out }
+
+/// The name that no archive may have in it, where one of `parts` is that on a disk that ignores case.
+priv fn reg_reserved(parts: Vec<str>) -> Option<(str, str)> {
+    for p in parts {
+        if reg_fold(p) == REG_MARK { return .Some((REG_MARK, "the file in which install-skill notes where a skill came from")) }
+        if reg_fold(p) == SKILL_MARK { return .Some((SKILL_MARK, "agent-toolkit's install metadata")) }
+    }
+    .None
+}
+
+priv fn reg_unportable(name: str) -> bool {
+    for i in 0..name.len() { match name.byte(i) { '<' | '>' | ':' | '"' | '|' | '?' | '*' => return true, b => if b < 32 { return true } } }
+    false
+}
+
+priv fn reg_collision(names: Vec<str>) -> Option<str> {
+    let seen: Vec<str> = []
+    for n in names { let key = reg_fold(norm_path(n.replace("\\", "/"))); if seen.contains(key) { return .Some(n.clone()) }; seen.push(key) }
+    .None
+}
+
+/// A name as a path; that of a directory ends with `/`.
+priv fn reg_tidy_name(name: str) -> str {
+    let own = name.replace("\\", "/")
+    let parts: Vec<str> = []
+    for p in own.split("/") { if p != "" && p != "." { parts.push(p.clone()) } }
+    if parts.len() > 0 && own.ends_with("/") { "${std.text.join(parts, "/")}/" } else { std.text.join(parts, "/") }
+}
+
+priv fn reg_no_package(why: str) -> Stop { general("Not a valid skill package: $why") }
+
+/// Refuses an archive in which anything could end up elsewhere, or over something else.
+priv fn reg_check_members(z: Zip) fails { Stop } {
+    if z.members.len() > 10000 { fail general("Archive contains ${z.members.len()} entries, more than the 10000 allowed.") }
+    let total: u64 = 0
+    for m in z.members { total += m.size }
+    if total > 536870912 { fail general("Archive expands to $total bytes, more than the 536870912 allowed.") }
+    let names: Vec<str> = []
+    for m in z.members {
+        let name = py_repr(m.name)
+        if m.name.starts_with("/") { fail general("Refusing absolute path in archive: $name") }
+        let parts = m.name.replace("\\", "/").split("/")
+        if parts.contains("..") { fail general("Refusing path traversal in archive: $name") }
+        if reg_unportable(m.name) { fail general("Refusing entry whose name is not a portable file name: $name") }
+        if reg_reserved(parts) is .Some(r) { fail general("Refusing entry $name: the name ${r.0} is reserved for ${r.1}.") }
+        if m.mode & 0xF000 == 0xA000 { fail general("Refusing symlink in archive: $name") }
+        if m.flags & 1 != 0 { fail general("Refusing encrypted entry in archive: $name") }
+        if names.contains(m.name) { fail general("Refusing duplicate entry in archive: $name") }
+        names.push(m.name.clone())
+    }
+    let spelled: Vec<(str, str)> = []
+    for n in names {
+        let (dir, base) = split_path(reg_tidy_name(n))
+        if std.text.lower(base) == "skill.md" { spelled.push((dir, base)) }
+    }
+    for s in spelled {
+        for o in spelled { if o.0 == s.0 && o.1 != s.1 { fail reg_no_package("The package spells SKILL.md in more than one casing in one directory.") } }
+        if s.1 != "SKILL.md" && s.1 != "skill.md" { fail reg_no_package("The package spells SKILL.md in a casing other than SKILL.md or skill.md.") }
+    }
+    if reg_collision(names) is .Some(n) { fail general("Refusing entry whose path collides with another entry: ${py_repr(n)}") }
+}
+
+/// What each member is installed as; empty for the folder that is around all of them.
+priv fn reg_plan(z: Zip) -> Vec<str> fails { Stop } {
+    let tops: Vec<str> = []
+    let found: Vec<str> = []
+    let enclosed = false
+    for m in z.members {
+        let path = reg_tidy_name(m.name)
+        if path == "" { continue }
+        let parts = kit_no_slash(path).split("/")
+        if !tops.contains(parts[0]) { tops.push(parts[0].clone()) }
+        if path.ends_with("/") || parts.len() > 2 { continue }
+        let last = parts[parts.len() - 1].clone()
+        if last == "SKILL.md" || last == "skill.md" { found.push(path); if parts.len() == 2 { enclosed = true } }
+    }
+    let skill: str = if found.contains("SKILL.md") { "SKILL.md" } else if found.contains("skill.md") { "skill.md" } else { "" }
+    if skill != "" && enclosed { fail reg_no_package("The package has a SKILL.md at its root and another at the top of a directory.") }
+    if skill == "" && tops.len() > 1 { fail reg_no_package("The package has more than one top-level entry and no SKILL.md at its root.") }
+    let around: str = ""
+    if skill == "" && tops.len() == 1 {
+        around = "${tops[0]}/"
+        skill = if found.contains("${around}SKILL.md") { "${around}SKILL.md" } else if found.contains("${around}skill.md") { "${around}skill.md" } else { "" }
+    }
+    if skill == "" { fail reg_no_package("The package has no SKILL.md at its root or at the top of a single top-level directory.") }
+    let out: Vec<str> = []
+    let names: Vec<str> = []
+    for m in z.members {
+        let path = reg_tidy_name(m.name)
+        let own = if path == skill { "SKILL.md" } else if path == "" || around != "" && "${kit_no_slash(path)}/" == around { "" } else { "${path[around.len()..]}" }
+        out.push(own.clone())
+        if own == "" { continue }
+        if names.contains(own) { fail general("Refusing an archive in which two entries install to the same path.") }
+        names.push(own)
+    }
+    if reg_collision(names) is .Some(n) { fail general("Refusing entry whose path collides with another entry: ${py_repr(n)}") }
+    out
+}
+
+/// An archive that has been checked, and where what is in it goes.
+struct RegPackage { z: Zip, plan: Vec<str>, name: Result<str, str> }
+
+fn reg_package(move data: Vec<u8>) -> RegPackage fails { Stop } {
+    let z = try { Zip.open(move data)? } catch { BadZip { text, .. } => fail reg_damaged(text) }
+    reg_check_members(z)?
+    let plan = reg_plan(z)?
+    for m in z.members { if m.method == 12 || m.method == 14 || m.method == 93 { fail unsupported("The compression of this archive") } }
+    let i = index_of(plan, "SKILL.md") ?? 0
+    let front = try { z.read(z.members[i])? } catch { BadZip { text, .. } => fail reg_damaged(text) }
+    let name = reg_front_name(front, "the package's SKILL.md")?
+    RegPackage { z, plan, name }
+}
+
+fn reg_write_new(path: str, data: [u8], mode: u32) needs { std.sys.Fs, std.sys.FsSys } fails { OsFail } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        let wrote = try std.sys.Fs.write_all(fd, data)
+        // Whatever the umask says.
+        let _ = try std.sys.FsSys.fchmod(fd.borrow().raw_fd(), mode)
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, path) }
+}
+
+fn RegPackage.unpack(p: RegPackage, dir: str) needs { std.sys.Fs, std.sys.FsSys } fails { OsFail, Stop } {
+    for i in 0..p.plan.len() {
+        if p.plan[i] == "" { continue }
+        let m = p.z.members[i].clone()
+        let path = join_path(dir, kit_no_slash(p.plan[i]))
+        if m.is_dir() { kit_make_dirs(path)?; continue }
+        kit_make_dirs(split_path(path).0)?
+        let data = try { p.z.read(m)? } catch { BadZip { text, .. } => fail reg_damaged(text) }
+        let mode = m.mode & 0o777
+        reg_write_new(path, data, (if mode == 0 { 0o644 } else { mode }) & 0o755 | 0o600)?
+    }
+    reg_open_dirs(dir)
+}
+
+priv fn reg_open_dirs(dir: str) needs { std.sys.Fs, std.sys.FsSys } {
+    reg_set_mode(dir, 0o755)
+    for e in std.sys.Fs.list(dir) ?? [] { if e.kind == .Dir { reg_open_dirs("$dir/${e.name}") } }
+}
+
+/// `rmtree`: says which folder in it could not be emptied.
+fn reg_remove_tree(dir: str) needs { std.sys.Fs } fails { OsFail } {
+    let all = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, dir) }
+    for e in all { if e.kind != .Dir { let path = "$dir/${e.name}"; try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, dir) } } }
+    for i in 0..all.len() { let e = all[all.len() - 1 - i].clone(); if e.kind == .Dir { reg_remove_tree("$dir/${e.name}")? } }
+    try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, dir) }
+}

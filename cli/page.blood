@@ -196,7 +196,7 @@ pub fn Walk.next(mut w: Walk) -> Option<V> needs { World } fails { Stop } {
             set_at(mut page, main.shown(), if all is .List(_) | .Str(_) { slice(all, skipped, .None) } else { .Null })
             for i in 1..w.results.len() {
                 let sample = look(w.results[i], .Map(page.clone()))?
-                let empty: V = match sample { .List(_) => .List([]), .Str(_) => .Str(""), .Num(_) | .Float(_) | .Bool(_) => .Num("0"), _ => .Null }
+                let empty: V = match sample { .List(_) => .List([]), .Str(_) => .Str(""), .Num(_) | .Float(_) | .Bool(_) => sample.clone(), _ => .Null }
                 set_at(mut page, w.results[i].shown(), move empty)
             }
         }

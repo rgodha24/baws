@@ -7,6 +7,8 @@ pub struct Answer {
     pub body: Vec<u8>
     /// Whether it came before the body of the request was asked for.
     pub refused: bool = false
+    /// What the server says of the status, in its first line.
+    pub reason: str = ""
 }
 
 pub fn Answer.header(a: Answer, name: str) -> Option<str> {
@@ -25,6 +27,11 @@ pub struct Fault {
     pub headers: Vec<(str, str)> = []
     /// How often it was asked again, when that was as often as is allowed.
     pub retried: Option<u64> = .None
+    /// The error itself as it came, in its order.
+    pub own: Dict = Dict.new()
+    /// What it holds by the model, and the names the model has for that, in small letters.
+    pub details: V = .Null
+    pub modeled: Vec<str> = []
 }
 
 /// How times are shown: as ISO 8601 or as they came.
@@ -109,7 +116,7 @@ pub fn read_answer(t: Table, c: Call, a: Answer, reads: Reads) -> V needs { std.
         }
         "json" => json_body(t, at, json_or_message(a.body), reads)?
         "smithy-rpc-v2-cbor" => {
-            if a.body.len() == 0 { return .Map(Dict.new()) }
+            if a.body.len() == 0 { if t.shape(t.at_ref(at).shape).count == 0 { return .Map(Dict.new()) }; fail no_cbor() }
             let cur = Cbor { data: a.body.clone(), reads: Reads { ..reads } }
             json_shape(t, at, cur.item()?, reads, true)?
         }
@@ -117,12 +124,15 @@ pub fn read_answer(t: Table, c: Call, a: Answer, reads: Reads) -> V needs { std.
     }
 }
 
-priv fn dom_of(body: [u8]) -> Dom fails { Stop } {
+/// An empty body is still bytes to the reader of CBOR.
+priv fn no_cbor() -> Stop { general("'bytes' object has no attribute 'get'") }
+
+fn dom_of(body: [u8]) -> Dom fails { Stop } {
     try { parse_dom(body)? } catch { BadXml { message } => fail cannot("Unable to parse response ($message), invalid XML received. Further retries may succeed:\n${py_show(.Bytes(body.to_vec()))}") }
 }
 
 /// JSON, or whatever it is as a message.
-priv fn json_or_message(body: [u8]) -> V {
+fn json_or_message(body: [u8]) -> V {
     if body.len == 0 { return .Map(Dict.new()) }
     let text = std.text.from_utf8_lossy(body)
     try { parse_json(text)? } catch { _ => { let d = Dict.new(); d.push("message", .Str(text)); .Map(d) } }
@@ -429,7 +439,38 @@ priv fn header_shape(t: Table, at: u64, text: str, json: bool, reads: Reads) -> 
 }
 
 // Errors.
-pub fn read_fault(t: Table, c: Call, a: Answer) -> Fault fails { Stop } {
+pub fn read_fault(t: Table, c: Call, a: Answer) -> Fault needs { std.sys.Clock } fails { Stop } {
+    let f = bare_fault(c, a)?
+    if f.own.len() == 0 { f.own.push("Message", .Null); f.own.push("Code", .Null) }
+    let known = t.field(t.field(t.meta_word(0), "errors"), f.code)
+    if known != 0 {
+        let at = t.node(known, 1) - 1
+        let s = t.shape(t.at_ref(at).shape)
+        for i in s.start..s.start + s.count { f.modeled.push(std.text.lower(t.str(t.member(i).name))) }
+        f.details = try { fault_details(t, c, a, at)? } catch { _ => .Null }
+    }
+    f
+}
+
+/// What the model of an error finds in it.
+priv fn fault_details(t: Table, c: Call, a: Answer, at: u64) -> V needs { std.sys.Clock } fails { Stop } {
+    let reads = Reads {}
+    match c.protocol {
+        "json" | "smithy-rpc-v2-cbor" => if c.protocol == "json" { json_body(t, at, json_or_message(a.body), reads)? } else {
+            let cur = Cbor { data: a.body.clone(), reads: Reads {} }
+            json_shape(t, at, cur.item()?, reads, true)?
+        }
+        "query" | "ec2" => {
+            let d = dom_of(a.body)?
+            let found = d.named(0, "Error")
+            let x = XmlReader { reads: Reads {} }
+            x.structure(t, d, at, [if found.len() > 0 { found[0] } else { 0 }])?
+        }
+        _ => rest_answer(t, c, at, a, reads)?
+    }
+}
+
+priv fn bare_fault(c: Call, a: Answer) -> Fault fails { Stop } {
     if a.status >= 500 {
         let text = std.text.from_utf8_lossy(a.body).trim()
         if text == "" || text.starts_with("<html>") { return Fault { code: "${a.status}", message: reason(a.status) } }
@@ -438,7 +479,8 @@ pub fn read_fault(t: Table, c: Call, a: Answer) -> Fault fails { Stop } {
         "query" | "ec2" | "rest-xml" => xml_fault(c, a)?
         "smithy-rpc-v2-cbor" => {
             let cur = Cbor { data: a.body.clone(), reads: Reads { wire_times: true } }
-            let v: V = if a.body.len() == 0 { .Map(Dict.new()) } else { provide { std.sys.Clock.Fixed } { cur.item()? } }
+            if a.body.len() == 0 { fail no_cbor() }
+            let v: V = provide { std.sys.Clock.Fixed } { cur.item()? }
             let code = match v.get("__type") { .Some(x) => py_str(x), .None => "${a.status}" }
             let f = Fault { code: short_code(code), message: said(v), more: v }
             query_code(a, mut f)
@@ -500,7 +542,20 @@ priv fn xml_fault(c: Call, a: Answer) -> Fault fails { Stop } {
 
 priv fn known(e: V, key: str) -> str { match e.get(key) { .Some(v) => py_str(v), .None => "Unknown" } }
 
-priv fn fault_of(e: V) -> Fault { Fault { code: known(e, "Code"), message: known(e, "Message"), more: e.clone() } }
+priv fn fault_of(e: V) -> Fault { Fault { code: known(e, "Code"), message: known(e, "Message"), more: e.clone(), own: match e { .Map(d) => d.clone(), _ => Dict.new() } } }
+
+/// What an error holds, for the formats that show all of it: `Code`, `Message` and what the model has.
+pub fn Fault.about(f: Fault) -> Dict {
+    let out = Dict.new()
+    for i in 0..f.own.len() {
+        let low = std.text.lower(f.own.keys[i])
+        if low == "code" { out.push(f.own.keys[i], .Str(f.code.clone())) }
+        else if low == "message" { out.push(f.own.keys[i], .Str(f.message.clone())) }
+        else if f.modeled.contains(low) { out.push(f.own.keys[i], f.own.values[i].clone()) }
+    }
+    if f.details is .Map(d) { for i in 0..d.len() { if d.keys[i] != "Code" && d.keys[i] != "Message" && !out.has(d.keys[i]) { out.push(d.keys[i], d.values[i].clone()) } } }
+    out
+}
 
 /// What a client error says.
 pub fn Fault.line(f: Fault, operation: str) -> str {

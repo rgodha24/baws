@@ -1,0 +1,140 @@
+/// Reading zip archives, as Python's `zipfile` does and with its words for what is wrong.
+namespace aws
+
+/// `lacks` for what Python can read and baws can't.
+pub struct BadZip { pub text: str, pub lacks: bool = false }
+
+pub struct ZipMember {
+    pub name: str
+    pub size: u64
+    pub mode: u32
+    pub flags: u64
+    pub method: u64
+    sum: u64
+    packed: u64
+    at: u64
+    /// Where the next member begins, or the directory.
+    end: u64
+    /// The name as it came.
+    raw: Vec<u8>
+}
+
+pub struct Zip { data: Vec<u8>, pub members: Vec<ZipMember> }
+
+priv const CP437: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"
+
+priv fn zip_le(d: [u8], at: u64, n: u64) -> u64 { let out: u64 = 0; for i in 0..n { out |= d[at + i].to_u64() << (8 * i) }; out }
+
+priv fn zip_name(raw: [u8], utf8: bool) -> str fails { BadZip } {
+    let end = raw.len
+    for i in 0..raw.len { if raw[i] == 0 { end = i; break } }
+    if utf8 { return match move try std.text.from_utf8(raw[..end].to_vec()) { .Ok(s) => s, .Err(_) => fail BadZip { text: "'utf-8' codec can't decode the name of a file" } } }
+    let high = letters(CP437)
+    let out: str = ""
+    for i in 0..end { if raw[i] < 128 { std.text.push_byte(mut out, raw[i]) } else { out.push(high[(raw[i] - 128).to_u64()]) } }
+    out
+}
+
+pub fn Zip.open(move data: Vec<u8>) -> Zip fails { BadZip } {
+    let n = data.len()
+    let none = BadZip { text: "File is not a zip file" }
+    if n < 22 { fail none }
+    let end = n - 22
+    loop {
+        if zip_le(data, end, 4) == 0x06054b50 { break }
+        if end == 0 || n - end > 65557 { fail none }
+        end -= 1
+    }
+    let (size, offset) = (zip_le(data, end + 12, 4), zip_le(data, end + 16, 4))
+    if size > end || offset > end - size { fail BadZip { text: "Bad offset for central directory" } }
+    // What is in front of the archive moves all of it.
+    let before = end - size - offset
+    let members: Vec<ZipMember> = []
+    let at = end - size
+    while at < end {
+        if at + 46 > end { fail BadZip { text: "Truncated central directory" } }
+        if zip_le(data, at, 4) != 0x02014b50 { fail BadZip { text: "Bad magic number for central directory" } }
+        let (name_len, more, said) = (zip_le(data, at + 28, 2), zip_le(data, at + 30, 2), zip_le(data, at + 32, 2))
+        if at + 46 + name_len > n { fail BadZip { text: "Truncated central directory" } }
+        let flags = zip_le(data, at + 8, 2)
+        members.push(ZipMember {
+            name: zip_name(data.view_range(at + 46, at + 46 + name_len), flags & 0x800 != 0)?,
+            size: zip_le(data, at + 24, 4), mode: (zip_le(data, at + 38, 4) >> 16).to_u32(), flags, method: zip_le(data, at + 10, 2),
+            sum: zip_le(data, at + 16, 4), packed: zip_le(data, at + 20, 4), at: zip_le(data, at + 42, 4) + before, end: end - size,
+            raw: data.view_range(at + 46, at + 46 + name_len).to_vec(),
+        })
+        at += 46 + name_len + more + said
+    }
+    for i in 0..members.len() { for k in 0..members.len() { if members[k].at > members[i].at && members[k].at < members[i].end { members[i].end = members[k].at } } }
+    Zip { data, members }
+}
+
+pub fn ZipMember.is_dir(m: ZipMember) -> bool { m.name.ends_with("/") }
+
+priv fn zip_method(n: u64) -> str {
+    match n { 1 => "shrink", 2 | 3 | 4 | 5 => "reduce", 6 => "implode", 7 => "tokenize", 9 => "deflate64", 10 => "implode", 12 => "bzip2", 14 => "lzma", 18 => "terse", 19 => "lz77", 93 => "zstd", 97 => "wavpack", 98 => "ppmd", _ => "" }
+}
+
+/// What is in a file of the archive.
+pub fn Zip.read(z: Zip, m: ZipMember) -> Vec<u8> fails { BadZip } {
+    let d = z.data.view_of()
+    if m.at + 30 > d.len || zip_le(d, m.at, 4) != 0x04034b50 { fail BadZip { text: "Bad magic number for file header" } }
+    let from = m.at + 30 + zip_le(d, m.at + 26, 2) + zip_le(d, m.at + 28, 2)
+    if m.flags & 0x20 != 0 { fail BadZip { text: "compressed patched data (flag bit 5)" } }
+    if m.flags & 0x40 != 0 { fail BadZip { text: "strong encryption (flag bit 6)" } }
+    let own = d[m.at + 30..std.num.min(m.at + 30 + zip_le(d, m.at + 26, 2), d.len)].to_vec()
+    if own != m.raw && zip_name(own, zip_le(d, m.at + 6, 2) & 0x800 != 0)? != zip_name(m.raw, m.flags & 0x800 != 0)? { fail BadZip { text: "File name in directory ${py_repr(m.name)} and header ${py_bytes(std.text.from_utf8_lossy(own))} differ." } }
+    if from + m.packed > m.end { fail BadZip { text: "Overlapped entries: ${py_repr(m.name)} (possible zip bomb)" } }
+    if m.flags & 1 != 0 { fail BadZip { text: "File ${py_repr(m.name)} is encrypted, password required for extraction" } }
+    if from + m.packed > d.len { fail BadZip { text: "" } }
+    let raw = d[from..from + m.packed]
+    let out: Vec<u8> = match m.method {
+        0 => raw[..std.num.min(m.size, raw.len)].to_vec()
+        8 => {
+            let got = try { std.compress.deflate.inflate_raw(raw, std.num.max(m.size, 1)) ? } catch { e => match e {
+                .Truncated => fail BadZip { text: "" }
+                .OutputTooLarge => fail BadZip { text: "Bad CRC-32 for file ${py_repr(m.name)}" }
+                _ => fail BadZip { text: "Error -3 while decompressing data: invalid data" }
+            } }
+            got
+        }
+        12 | 14 | 93 => fail BadZip { text: "compressed with ${zip_method(m.method)}, which baws can't read", lacks: true }
+        k => { let name = zip_method(k); fail BadZip { text: if name == "" { "compression type $k" } else { "compression type $k ($name)" } } }
+    }
+    if std.hash.crc32(out).to_u64() != m.sum { fail BadZip { text: "Bad CRC-32 for file ${py_repr(m.name)}" } }
+    out
+}
+
+/// Where a member goes below the directory it is put in: nothing leads out of that.
+pub fn ZipMember.place(m: ZipMember) -> str {
+    let kept: Vec<str> = []
+    for part in m.name.split("/") { if part != "" && part != "." && part != ".." { kept.push(part.clone()) } }
+    std.text.join(kept, "/")
+}
+
+/// `extractall(dir)`.
+pub fn Zip.unpack(z: Zip, dir: str) needs { std.sys.Fs } fails { BadZip, OsFail } {
+    for m in z.members {
+        let path = join_path(dir, m.place())
+        if m.is_dir() { kit_make_dirs(path)?; continue }
+        kit_make_dirs(split_path(path).0)?
+        let data = z.read(m)?
+        kit_write_new(path, data)?
+    }
+}
+
+priv fn kit_write_new(path: str, data: [u8]) needs { std.sys.Fs } fails { OsFail } {
+    try {
+        let fd = create(path)?
+        let wrote = try std.sys.Fs.write_all(fd, data)
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, path) }
+}
+
+test "an archive of ours reads back" {
+    let long = std.text.repeat("again and again ", 500)
+    let z = try { Zip.open(zip_of([ZipEntry { name: "a/b.txt", data: std.bytes.of_str(long), mode: 0o100644 }, ZipEntry { name: "d/", data: [], mode: 0o40755 }], true))? } catch { _ => { assert false; return } }
+    assert(z.members.len() == 2 && z.members[0].name == "a/b.txt" && z.members[1].is_dir())
+    assert((try z.read(z.members[0])).ok() == .Some(std.bytes.of_str(long)))
+}

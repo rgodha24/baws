@@ -1,0 +1,18 @@
+/// The commands of live: which there are, and what runs each.
+namespace aws
+
+pub fn live_has(command: str) -> bool {
+    match command {
+        "logs start-live-tail" | "ec2-instance-connect ssh" | "ec2-instance-connect open-tunnel" => true
+        _ => false
+    }
+}
+
+pub fn live_run(root: Table, service: u64, a: Asks, mut top: Top) -> u8 needs { World } fails { Stop } {
+    match a.command {
+        "logs start-live-tail" => start_live_tail(root, service, a, top)?
+        "ec2-instance-connect ssh" => connect_ssh(root, a, top)?
+        "ec2-instance-connect open-tunnel" => open_tunnel(root, a, top)?
+        _ => fail unsupported("The command ${a.command}")
+    }
+}

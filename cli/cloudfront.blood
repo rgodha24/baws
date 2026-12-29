@@ -1,0 +1,240 @@
+/// `aws cloudfront sign` and `sign-cookies`.
+namespace aws
+
+priv const SIGN_DATES: str = "Supported formats include:\n        YYYY-MM-DD (which means 0AM UTC of that day),\n        YYYY-MM-DDThh:mm:ss (with default timezone as UTC),\n        YYYY-MM-DDThh:mm:ss+hh:mm or YYYY-MM-DDThh:mm:ss-hh:mm (with offset),\n        or EpochTime (which always means UTC).\n        Do NOT use YYYYMMDD, because it will be treated as EpochTime."
+
+/// Whether `text` can't be a date: it has no number, and no name of a day or a month.
+priv fn names_no_date(text: str) -> bool {
+    for i in 0..text.len() { let b = text.byte(i); if is_digit(b) || b >= 128 { return false } }
+    let low = std.text.lower(text)
+    for x in ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "sun", "mon", "tue", "wed", "thu", "fri", "sat"] { if low.contains(x) { return false } }
+    true
+}
+
+/// Whether nothing `dateutil` knows is in `text`.
+priv fn is_no_date(text: str) -> bool {
+    for i in 0..text.len() { let b = text.byte(i); if is_digit(b) || b >= 128 { return false } }
+    for w in std.text.lower(text).split(" ") {
+        if w.len() < 4 { continue }
+        let known = false
+        for x in ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "sun", "mon", "tue", "wed", "thu", "fri", "sat", "hour", "minu", "seco"] { if w.starts_with(x) { known = true } }
+        for i in 0..w.len() { let b = w.byte(i); if b < 'a' || b > 'z' { known = true } }
+        if !known { return true }
+    }
+    false
+}
+
+priv fn date_to_sign(text: str, name: str, cookies: bool) -> i64 needs { std.sys.Clock } fails { Stop } {
+    if when_of(text_of(text)) is .Some(w) { return w.epoch() + (if w.epoch() < 0 && w.micros > 0 { 1 } else { 0 }) }
+    if text != "" && !is_no_date(text) && !(cookies && names_no_date(text)) { fail unsupported("The date ${py_repr(text)}") }
+    if cookies { fail bad_params("Invalid value for --$name: \"$text\" is not a valid date. $SIGN_DATES") }
+    fail general("Invalid value for --$name: Invalid timestamp \"$text\": ${if text == "" { "String does not contain a date: " } else { "Unknown string format: $text" }}. $SIGN_DATES")
+}
+
+/// Whether `ipaddress` takes it for an IPv6 address, or for a network of them where `wide`.
+priv fn is_ipv6(text: str, wide: bool) -> bool {
+    let cut = text.find("/") ?? text.len()
+    if cut < text.len() {
+        let bits = "${text[cut + 1..]}"
+        if !wide || !all_digits(bits) || (std.num.parse_u64(bits) ?? 999) > 128 { return false }
+    }
+    let own = "${text[..cut]}"
+    if (try own.find("%")).ok() is .Some(p) { let zone = "${own[p + 1..]}"; if zone == "" || zone.contains("%") { return false }; own = "${own[..p]}" }
+    let parts = own.split(":")
+    if parts.len() < 3 { return false }
+    let last = parts[parts.len() - 1].clone()
+    let count = parts.len()
+    if last.contains(".") { if !is_ipv4_strict(last) { return false }; count += 1 }
+    if count > 9 { return false }
+    let gap: Option<u64> = .None
+    for i in 1..parts.len() - 1 { if parts[i] == "" { if gap.is_some() { return false }; gap = .Some(i) } }
+    if gap is .Some(g) {
+        if parts[0] == "" && g != 1 || last == "" && g != parts.len() - 2 { return false }
+        let before = if parts[0] == "" { 0 } else { g }
+        let after = if last == "" { 0 } else { count - g - 1 }
+        if before + after >= 8 { return false }
+    } else if count != 8 || parts[0] == "" || last == "" { return false }
+    for p in parts {
+        if p == last && p.contains(".") { continue }
+        if p.len() > 4 { return false }
+        for i in 0..p.len() { if !is_hex(p.byte(i).to_u32()) { return false } }
+    }
+    true
+}
+
+priv fn all_digits(s: str) -> bool { for i in 0..s.len() { if !is_digit(s.byte(i)) { return false } }; s.len() > 0 }
+
+/// Four numbers up to 255, none with a zero before it.
+priv fn is_ipv4_strict(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts { if !all_digits(p) || p.len() > 3 || p.len() > 1 && p.starts_with("0") || (std.num.parse_u64(p) ?? 999) > 255 { return false } }
+    true
+}
+
+priv fn ip_to_sign(text: str) fails { Stop } {
+    if is_ipv6(text, true) { fail bad_params("Invalid value for --ip-address: \"$text\" is an IPv6 address. CloudFront only supports IPv4 addresses and ranges.") }
+    let cut = text.find("/") ?? text.len()
+    let bits = if cut < text.len() { "${text[cut + 1..]}" } else { "32" }
+    if !is_ipv4_strict(text[..cut]) || !all_digits(bits) || bits.len() > 2 || (std.num.parse_u64(bits) ?? 99) > 32 {
+        fail bad_params("Invalid value for --ip-address: \"$text\" is not a valid IPv4 address or CIDR range. Format: x.x.x.x/x or x.x.x.x")
+    }
+}
+
+/// `_is_http_url`.
+priv fn is_http_url(url: str) -> bool {
+    let lower = std.text.lower(url)
+    let at: u64 = if lower.starts_with("http://") { 7 } else if lower.starts_with("https://") { 8 } else { return false }
+    let end = at
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' { end += 1 }
+    let place = "${url[at..end]}"
+    let open = place.contains("[")
+    if open != place.contains("]") { return false }
+    if (try place.rfind("@")).ok() is .Some(p) { place = "${place[p + 1..]}" }
+    let (host, port): (str, str) = ("", "")
+    if (try place.find("[")).ok() is .Some(p) {
+        let close = place.find("]") ?? { return false }
+        if p != 0 || close < p { return false }
+        host = "${place[1..close]}"
+        port = "${place[close + 1..]}"
+        if port != "" { if !port.starts_with(":") { return false }; port = "${port[1..]}" }
+        if !is_ipv6(host, false) && !is_future_ip(host) { return false }
+    } else {
+        // Brackets of who asks are no host.
+        if open { return false }
+        let cut = place.find(":") ?? place.len()
+        host = "${place[..cut]}"
+        if cut < place.len() { port = "${place[cut + 1..]}" }
+    }
+    host != "" && (port == "" || all_digits(port) && port.len() < 12 && (std.num.parse_u64(port) ?? 99999) < 65536)
+}
+
+/// `v1.x`, which no address is yet.
+priv fn is_future_ip(host: str) -> bool {
+    let dot = host.find(".") ?? { return false }
+    if !host.starts_with("v") || dot < 2 || dot + 1 >= host.len() { return false }
+    for i in 1..dot { if !is_hex(host.byte(i).to_u32()) { return false } }
+    true
+}
+
+priv fn resource_to_sign(text: str, name: str, stars: bool) fails { Stop } {
+    let (unsafe_one, outside, spaced) = (false, false, false)
+    for i in 0..text.len() { let b = text.byte(i); if b == '"' || b == '\\' || b < 32 || b == 127 { unsafe_one = true }; if b >= 128 { outside = true }; if b == ' ' { spaced = true } }
+    let why = if text == "" { "the resource must not be empty." }
+        else if unsafe_one { "the resource must not contain double quotes, backslashes, or control characters." }
+        else if outside || spaced { "the resource must only contain ASCII characters without spaces. Percent-encode other characters in the path and use the punycode (xn--) form of internationalized domain names." }
+        else if text.contains("#") { "the resource must not contain a URL fragment (\"#\"), which is never sent to CloudFront." }
+        else if stars && text.contains("*") || is_http_url(text) { return }
+        else { "\"$text\" is not a valid URL. The URL must be an absolute http:// or https:// URL, for example https://d111111abcdef8.cloudfront.net/image.jpg" }
+    fail bad_params("Invalid value for --$name: $why")
+}
+
+/// Whether `text` is one that `pattern` stands for: `*` is any characters, `?` is one.
+priv fn stands_for(pattern: str, text: str) -> bool {
+    let (p, t): (u64, u64) = (0, 0)
+    let star: Option<(u64, u64)> = .None
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' { star = .Some((p, t)); p += 1; continue }
+        if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == text.byte(t)) { p += 1; t += 1; continue }
+        let .Some(s) = star else { return false }
+        star = .Some((s.0, s.1 + 1))
+        p = s.0 + 1
+        t = s.1 + 1
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv enum SignKey { Rsa(RsaKey), Ec(EcKey) }
+
+priv fn key_to_sign(v: V, how: Option<str>) -> SignKey fails { Stop } {
+    let text = match v {
+        .Bytes(b) => match try std.text.from_utf8(b) { .Ok(s) => s, .Err(_) => fail general("Unsupported private key. The private key must be an RSA or ECDSA (P-256) private key in PEM format.") }
+        _ => py_str(v)
+    }
+    if text.contains("BEGIN ENCRYPTED PRIVATE KEY") || text.contains("Proc-Type: 4,ENCRYPTED") { fail general("Encrypted private keys are not supported. Provide an unencrypted RSA or ECDSA (P-256) private key in PEM format.") }
+    let (rsa, ec) = (text.contains("BEGIN RSA PRIVATE KEY"), text.contains("BEGIN EC PRIVATE KEY"))
+    let either = !rsa && !ec && text.contains("BEGIN PRIVATE KEY")
+    if rsa || either {
+        let block = pem_block(text, "RSA PRIVATE KEY")
+        let wrapped = block.is_none()
+        if wrapped { block = pem_block(text, "PRIVATE KEY") }
+        if block is .Some(b) { if pem_bytes(b) is .Some(der) { if RsaKey.read(der, wrapped) is .Some(k) { return .Rsa(k) } } }
+    }
+    if !rsa && (ec || either) {
+        let block = pem_block(text, "EC PRIVATE KEY")
+        if block.is_none() { block = pem_block(text, "PRIVATE KEY") }
+        if block is .Some(b) { if pem_bytes(b) is .Some(der) { if EcKey.read(der) is .Some(k) {
+            if !k.shown { fail general("The EC private key does not include its public key, which is required for signing. Export the key again with its public key included.") }
+            if k.d.len() != 32 { fail general("Only P-256 EC keys are supported for CloudFront signing. The provided key appears to use a different curve.") }
+            if how == .Some("SHA1") { fail bad_params("The SHA1 hash algorithm cannot be used with ECDSA keys, which only support SHA256. Remove --hash-algorithm or set it to SHA256.") }
+            return .Ec(k)
+        } } }
+    }
+    fail general("Unsupported key type or invalid private key. CloudFront signing supports RSA and ECDSA (P-256) private keys in PEM format (PKCS#1, PKCS#8, or SEC1).")
+}
+
+priv fn cloudfront_base64(b: [u8]) -> str { to_base64(b).replace("+", "-").replace("=", "_").replace("/", "~") }
+
+/// What is added to a URL, or put in cookies, in order.
+priv fn signed_pairs(a: Asks, resource: str, plain: bool, cookies: bool) -> Vec<(str, str)> needs { std.sys.Clock } fails { Stop } {
+    let end = date_to_sign(a.text("date_less_than") ?? "", "date-less-than", cookies)?
+    let start: Option<i64> = .None
+    if a.text("date_greater_than") is .Some(t) {
+        let n = date_to_sign(t, "date-greater-than", cookies)?
+        if n >= end { fail bad_params("Invalid date range: --date-greater-than (the active date) must be before --date-less-than (the expiration date).") }
+        start = .Some(n)
+    }
+    let ip = a.text("ip_address")
+    if ip is .Some(t) { ip_to_sign(t)? }
+    let how = a.text("hash_algorithm")
+    let key = key_to_sign(a.values.copy_of("private_key"), how)?
+    let own = plain && start.is_none() && ip.is_none() && !resource.contains("*")
+    let policy = "{\"Statement\":[{\"Resource\":\"$resource\",\"Condition\":{\"DateLessThan\":{\"AWS:EpochTime\":$end}"
+    if ip is .Some(t) { policy.push(",\"IpAddress\":{\"AWS:SourceIp\":\"$t${if t.contains("/") { "" } else { "/32" }}\"}") }
+    if start is .Some(n) { policy.push(",\"DateGreaterThan\":{\"AWS:EpochTime\":$n}") }
+    policy.push("}}]}")
+    let long = how == .Some("SHA256") || key is .Ec(_)
+    let sum = if long { std.crypto.sha256(policy).to_vec() } else { std.crypto.sha1(std.bytes.of_str(policy)).to_vec() }
+    let made: Vec<u8> = match key {
+        .Rsa(k) => k.sign(sum) ?? { fail unsupported("This private key") }
+        .Ec(k) => {
+            let d: [u8; 32] = [0; 32]
+            for i in 0..32u64 { d[i] = k.d[i] }
+            if !tls.p256_scalar_valid(d) { fail unsupported("This private key") }
+            tls.ecdsa_p256_sign(d, sum)
+        }
+    }
+    let out: Vec<(str, str)> = [if own { ("Expires", "$end") } else { ("Policy", cloudfront_base64(std.bytes.of_str(policy))) }, ("Signature", cloudfront_base64(made)), ("Key-Pair-Id", a.text("key_pair_id") ?? "")]
+    if long { out.push(("Hash-Algorithm", "SHA256")) }
+    out
+}
+
+pub fn cloudfront_sign(a: Asks) -> u8 needs { World } fails { Stop } {
+    let url = a.text("url") ?? ""
+    resource_to_sign(url, "url", false)?
+    let taken: Vec<str> = []
+    let mark = url.find("?") ?? url.len()
+    if mark < url.len() { for p in form_pairs(url[mark + 1..]) { if !taken.contains(p.0) { taken.push(p.0.clone()) } } }
+    let mine: Vec<str> = []
+    for name in ["Expires", "Hash-Algorithm", "Key-Pair-Id", "Policy", "Signature"] { if taken.contains(name) { mine.push(name.clone()) } }
+    if mine.len() > 0 { fail bad_params("Invalid value for --url: the URL already contains the CloudFront signing parameters ${std.text.join(mine, ", ")}. Remove them before signing the URL.") }
+    let resource = a.text("policy_resource") ?? url
+    if a.text("policy_resource").is_some() {
+        resource_to_sign(resource, "policy-resource", true)?
+        if !stands_for(resource, url) { fail bad_params("Invalid value for --url: \"$url\" does not match --policy-resource \"$resource\", so CloudFront would reject the signature.") }
+    }
+    let out = "$url${if mark < url.len() { "&" } else { "?" }}"
+    let pairs = signed_pairs(a, resource, resource == url, false)?
+    for i in 0..pairs.len() { out.push("${if i > 0 { "&" } else { "" }}${pairs[i].0}=${pairs[i].1}") }
+    print(out)
+    0
+}
+
+pub fn cloudfront_sign_cookies(a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let resource = a.text("resource") ?? ""
+    resource_to_sign(resource, "resource", true)?
+    let d = Dict.new()
+    for p in signed_pairs(a, resource, true, true)? { d.push("CloudFront-${p.0}", text_of(p.1)) }
+    show("sign-cookies", .Map(d), top)?
+}

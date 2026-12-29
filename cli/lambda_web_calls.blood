@@ -1,0 +1,396 @@
+/// The calls of `aws lambda-web deploy`: the bucket, the role, the requests, and the waiting.
+namespace aws
+
+fn web_policy(move statements: Vec<V>) -> str { json_text(.Map(dict_of([("Version", .Str("2012-10-17")), ("Statement", .List(statements))])), Style { indent: 0, tight: true }) }
+
+priv fn web_strs(all: Vec<str>) -> V { let out: Vec<V> = []; for s in all { out.push(text_of(s)) }; .List(out) }
+
+priv fn web_bucket_policy(partition: str, bucket: str, account: str) -> str {
+    let arn = "arn:$partition:s3:::$bucket"
+    web_policy([
+        .Map(dict_of([("Sid", .Str("HttpsOnly")), ("Effect", .Str("Deny")), ("Principal", .Str("*")), ("Action", .Str("s3:*")), ("Resource", web_strs([arn.clone(), "$arn/*"])), ("Condition", .Map(dict_of([("Bool", .Map(dict_of([("aws:SecureTransport", .Str("false"))])))])))])),
+        .Map(dict_of([("Sid", .Str("AllowLambdaServiceAccess")), ("Effect", .Str("Allow")), ("Principal", .Map(dict_of([("Service", .Str(WEB_PRINCIPAL))]))), ("Action", web_strs(["s3:GetObject", "s3:GetObjectVersion"])), ("Resource", .Str("$arn/*")), ("Condition", .Map(dict_of([("StringEquals", .Map(dict_of([("aws:SourceAccount", text_of(account))])))])))])),
+    ])
+}
+
+priv const WEB_PRINCIPAL: str = "lambda.amazonaws.com"
+
+/// Whether a bucket has to be made. One that can't be reached is an error.
+priv fn web_no_bucket(mut s3: Client, name: str, may_make: bool) -> bool needs { World } fails { Stop } {
+    match move s3.ask(s3.op_named("HeadBucket"), .Map(dict_of([("Bucket", text_of(name))])), .None)? {
+        .Ok(_) => false
+        .Err(f) => {
+            if f.status != 400 && f.status != 403 && f.status != 404 { fail refused_call(f, "HeadBucket") }
+            if may_make && f.status != 403 { return true }
+            fail web_fail(if may_make { "Amazon S3 bucket '$name' isn't accessible. Verify your permissions, or specify a different bucket with --bucket-name." } else { "Amazon S3 bucket '$name' isn't accessible. Verify the bucket name and AWS Region, and confirm that your credentials allow s3:ListBucket. You can also omit --bucket-name to use a managed bucket." })
+        }
+    }
+}
+
+/// The bucket for packages: the one that was asked for, or that of the account, which is made when it isn't there.
+fn web_bucket(mut s3: Client, account: str, zone: str, partition: str, given: Option<str>) -> str needs { World } fails { Stop } {
+    if given is .Some(own) { let _ = web_no_bucket(mut s3, own, false)?; return own.clone() }
+    let name = "awscli-lambdaweb-$account-$zone-an"
+    if !web_no_bucket(mut s3, name, true)? { return name }
+    let ask = dict_of([("Bucket", text_of(name)), ("BucketNamespace", .Str("account-regional"))])
+    if zone != "us-east-1" { ask.push("CreateBucketConfiguration", .Map(dict_of([("LocationConstraint", text_of(zone))]))) }
+    if move s3.ask(s3.op_named("CreateBucket"), .Map(ask), .None)? is .Err(f) {
+        if f.code != "BucketAlreadyOwnedByYou" {
+            let hint = match f.code { "AccessDenied" => "Verify that your credentials allow s3:CreateBucket.", "TooManyBuckets" => "Delete an unused bucket or request an Amazon S3 bucket quota increase.", _ => "Retry the command." }
+            fail web_fail("Unable to create managed Amazon S3 bucket '$name' in AWS Region '$zone'. AWS returned ${f.code}. $hint")
+        }
+    }
+    let steps: Vec<(str, str, Dict)> = [
+        ("PutBucketPolicy", "apply the required bucket policy to", dict_of([("Bucket", text_of(name)), ("Policy", .Str(web_bucket_policy(partition, name, account)))])),
+        ("PutBucketVersioning", "enable S3 Versioning on", dict_of([("Bucket", text_of(name)), ("VersioningConfiguration", .Map(dict_of([("Status", .Str("Enabled"))])))])),
+    ]
+    for t in steps {
+        if move s3.ask(s3.op_named(t.0), .Map(t.2.clone()), .None)? is .Err(f) { fail web_fail("Unable to ${t.1} managed Amazon S3 bucket '$name' (AWS error: ${f.code}). The bucket was retained. Resolve the Amazon S3 error. If the bucket is empty, you can delete it and rerun the command, or specify another bucket with --bucket-name.") }
+    }
+    name
+}
+
+priv fn web_send(mut s3: Client, own: Dict, data: Vec<u8>) -> bool needs { World } fails { Stop } {
+    let kind: V = .Str("application/zip")
+    if data.len() < BIG {
+        let ask = own.clone()
+        ask.push("Body", .Bytes(data.clone()))
+        ask.push("ContentType", kind)
+        return s3.ask(s3.op_named("PutObject"), .Map(ask), .None)?.is_ok()
+    }
+    let ask = own.clone()
+    ask.push("ContentType", kind)
+    let .Ok(begun) = s3.ask(s3.op_named("CreateMultipartUpload"), .Map(ask), .None)? else { return false }
+    let parts = own.clone()
+    parts.push("UploadId", begun.need_key("UploadId")?)
+    match move put_parts(mut s3, parts, Dict.new(), data, mut Bar { head: "", all: 0 }, SENT_AT_ONCE, true) {
+        .Ok(rows) => { let all = parts.clone(); all.push("MultipartUpload", .Map(dict_of([("Parts", .List(rows))]))); s3.ask(s3.op_named("CompleteMultipartUpload"), .Map(all), .None)?.is_ok() }
+        .Err(_) => { let _ = s3.ask(s3.op_named("AbortMultipartUpload"), .Map(parts), .None)?; false }
+    }
+}
+
+/// Uploads a package, and says where it is.
+fn web_upload(mut s3: Client, bucket: str, name: str, data: Vec<u8>) -> Dict needs { World } fails { Stop } {
+    let now = When { wall: std.sys.Clock.wall().ns / 1_000_000_000 }.zulu().replace("-", "").replace(":", "")
+    let key = "lambda-web/$name/${now[..15]}Z-${kit_token_hex(4)}.zip"
+    let own = dict_of([("Bucket", text_of(bucket)), ("Key", text_of(key))])
+    if !((try web_send(mut s3, own, data)).ok() ?? false) { fail web_fail("Unable to upload the deployment package to Amazon S3 bucket '$bucket'. Verify the bucket name and AWS Region, and confirm that your credentials allow s3:PutObject.") }
+    let out = dict_of([("bucket", text_of(bucket)), ("key", text_of(key))])
+    match move try s3.ask(s3.op_named("HeadObject"), .Map(own), .None) {
+        .Ok(.Ok(v)) => out.push("versionId", v.copy_of("VersionId"))
+        _ => warn("Warning: The command couldn't retrieve an Amazon S3 version ID for the uploaded deployment package. The deployment request will omit the version ID.\n")
+    }
+    out
+}
+
+// The role.
+
+priv fn web_role_named(mut iam: Client, name: str) -> Option<V> needs { World } fails { Stop } {
+    match move iam.ask(iam.op_named("GetRole"), .Map(dict_of([("RoleName", text_of(name))])), .None)? {
+        .Ok(v) => .Some(v.need_key("Role")?)
+        .Err(f) => if f.code == "NoSuchEntity" { .None } else { fail refused_call(f, "GetRole") }
+    }
+}
+
+/// A role has to let the service have it.
+priv fn web_check_trust(name: str, role: V) needs {} fails { Stop } {
+    let doc = role.need_key("AssumeRolePolicyDocument")?
+    if doc is .Str(s) { doc = try { parse_json(unquoted(s))? } catch { BadJson { message } => fail general(message) } }
+    if !(doc is .Map(_)) { fail general("'${type_name(doc)}' object has no attribute 'get'") }
+    let rows: Vec<V> = match doc.copy_of("Statement") { .List(l) => l.clone(), .Null => [], one => [one.clone()] }
+    let found: Vec<V> = []
+    for r in rows {
+        if r.copy_of("Effect").text_or("") != "Allow" { continue }
+        let who = r.copy_of("Principal")
+        match who.copy_of("Service") {
+            .Str(s) => if s == WEB_PRINCIPAL { return }
+            .List(l) => for x in l { if x is .Str(s) && s == WEB_PRINCIPAL { return } }
+            _ => {}
+        }
+        found.push(who)
+    }
+    fail web_fail("AWS IAM role '$name' doesn't trust the Lambda service principal '$WEB_PRINCIPAL'. The current principals are ${py_show(.List(found))}. Update the trust policy, specify a different role with --execution-role-arn, or delete the role so the command can create it again.")
+}
+
+/// The role a function runs as: the one that was asked for, or its own, which is made when it isn't there.
+fn web_role(mut iam: Client, name: str, partition: str, account: str, given: str) -> str needs { World } fails { Stop } {
+    if given != "" {
+        let own = split_last(given)
+        if move iam.ask(iam.op_named("GetRole"), .Map(dict_of([("RoleName", text_of(own))])), .None)? is .Err(f) {
+            if f.code == "NoSuchEntity" { fail web_fail("AWS IAM role '$given' wasn't found or isn't accessible. Verify the ARN and your permissions.") }
+            // Who may not look at a role may still use it. The reference has a warning for that, but in a log that nobody sees.
+            if f.code != "AccessDenied" { fail refused_call(f, "GetRole") }
+        }
+        return given.clone()
+    }
+    let own = "awscli-lambdaweb-$name"
+    if own.len() > 64 { own = "${own[..55]}-${hex_sha256(std.bytes.of_str(name))[..8]}" }
+    if web_role_named(mut iam, own)? is .Some(r) { web_check_trust(own, r)?; return py_str(r.need_key("Arn")?) }
+    let trust = web_policy([.Map(dict_of([("Effect", .Str("Allow")), ("Principal", .Map(dict_of([("Service", .Str(WEB_PRINCIPAL))]))), ("Action", .Str("sts:AssumeRole"))]))])
+    match move iam.ask(iam.op_named("CreateRole"), .Map(dict_of([("RoleName", text_of(own)), ("AssumeRolePolicyDocument", .Str(trust))])), .None)? {
+        .Ok(v) => {
+            let logs = "arn:$partition:logs:*:$account:log-group:/aws/lambda/web/$name"
+            let policy = web_policy([.Map(dict_of([("Effect", .Str("Allow")), ("Action", web_strs(["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"])), ("Resource", web_strs(["$logs:*", "$logs.local:*"]))]))])
+            let arn = v.need_key("Role")?
+            if move iam.ask(iam.op_named("PutRolePolicy"), .Map(dict_of([("RoleName", text_of(own)), ("PolicyName", .Str("awscli-lambdaweb-logs")), ("PolicyDocument", .Str(policy))])), .None)? is .Err(f) {
+                fail web_fail("Unable to add Amazon CloudWatch Logs permissions to the newly created AWS IAM role '$own' (AWS error: ${f.code}). No Web Function was created, and the role was retained. To continue without changing the role's permissions, rerun the command. To retry adding the permissions, delete the role if it isn't in use and rerun the command. You can also specify another role with --execution-role-arn.")
+            }
+            py_str(arn.need_key("Arn")?)
+        }
+        .Err(f) => {
+            if f.code != "EntityAlreadyExists" { fail refused_call(f, "CreateRole") }
+            let .Some(r) = web_role_named(mut iam, own)? else { fail web_fail("AWS IAM reported that role '$own' already exists, but the command could not retrieve it. Verify your permissions and retry.") }
+            web_check_trust(own, r)?
+            py_str(r.need_key("Arn")?)
+        }
+    }
+}
+
+/// Makes the function. A role that is new can't be used at once, which is no reason to give up.
+fn web_create(mut c: Client, ask: V) -> V needs { World } fails { Stop } {
+    let op = c.op_named("CreateWebFunction")
+    for i in 0..6 {
+        if i > 0 { std.sys.Clock.sleep(std.time.seconds(5)) }
+        match move c.ask(op, ask, .None)? {
+            .Ok(v) => return v
+            .Err(f) => if f.code != "ValidationException" || !f.message.contains("cannot be assumed") { fail refused_call(f, "CreateWebFunction") }
+        }
+    }
+    fail web_fail("AWS Lambda couldn't assume the AWS IAM role after 25 seconds. Verify the role's trust policy, or retry if the role was recently created.")
+}
+
+// What there is of a function.
+
+/// The newest revision that is active, or the newest of all.
+fn web_revision(mut c: Client, name: str) -> V needs { World } fails { Stop } {
+    let all: Vec<V> = match c.must(c.op_named("ListWebFunctionRevisions"), .Map(dict_of([("functionName", text_of(name))])), .None)?.copy_of("revisions") { .List(l) => l.clone(), _ => [] }
+    if all.len() == 0 { fail web_fail("Web Function '$name' has no revisions to inherit from. Pass --runtime and --execution-role-arn explicitly, or use --create to create a new Web Function.") }
+    let best: Option<(bool, i64, u64)> = .None
+    for i in 0..all.len() {
+        let at = match when_of(all[i].copy_of("createdAt")) { .Some(w) => w.epoch() * 1_000_000 + w.micros.to_i64(), .None => -9_000_000_000_000_000_000 }
+        let active = all[i].copy_of("state").text_or("") == "Active"
+        let better = match best { .Some(b) => active && !b.0 || active == b.0 && at > b.1, .None => true }
+        if better { best = .Some((active, at, i)) }
+    }
+    let which = match best { .Some(b) => b.2, .None => 0 }
+    c.must(c.op_named("GetWebFunctionRevision"), .Map(dict_of([("functionName", text_of(name)), ("revisionId", all[which].need_key("revisionId")?)])), .None)?
+}
+
+fn web_endpoints(mut c: Client, name: str) -> Vec<V> needs { World } fails { Stop } {
+    let out: Vec<V> = []
+    let ask = dict_of([("functionName", text_of(name))])
+    loop {
+        let v = c.must(c.op_named("ListWebFunctionEndpoints"), .Map(ask.clone()), .None)?
+        if v.copy_of("endpoints") is .List(l) { for e in l { out.push(e.clone()) } }
+        let next = v.copy_of("nextToken")
+        if !next.truthy() { return out }
+        ask.set("nextToken", next)
+    }
+}
+
+// Requests.
+
+/// Without what is null or empty. Zero and false stay.
+fn web_stripped(v: V) -> V {
+    match v {
+        .Map(d) => { let out = Dict.new(); for i in 0..d.len() { let x = web_stripped(d.values[i]); if !web_is_nothing(x) { out.push(d.keys[i], x) } }; .Map(out) }
+        .List(l) => { let out: Vec<V> = []; for y in l { let x = web_stripped(y); if !web_is_nothing(x) { out.push(x) } }; .List(out) }
+        _ => v.clone()
+    }
+}
+
+priv fn web_is_nothing(v: V) -> bool { match v { .Null => true, .Str(s) => s == "", .List(l) => l.len() == 0, .Map(d) => d.len() == 0, _ => false } }
+
+priv fn web_pinned(revision: str) -> V { .List([.Map(dict_of([("revisionId", text_of(revision)), ("weight", whole(100))]))]) }
+
+priv fn web_put(mut d: Dict, key: str, a: Asks, from: str) { d.push(key, a.values.copy_of(from)) }
+
+/// What a new endpoint is to be.
+priv fn web_endpoint_shape(mut d: Dict, a: Asks, regions: Vec<str>, zone: str) {
+    let kind = a.text("endpoint_type") ?? "HomeRegion"
+    d.push("endpointType", text_of(kind))
+    d.push("authType", text_of(a.text("auth_type") ?? "ApplicationManaged"))
+    d.push("autoDeploymentMode", text_of(a.text("auto_deployment_mode") ?? if kind == "HomeRegion" { "LatestRevision" } else { "Disabled" }))
+    d.push("regions", web_strs(if (a.text("regions") ?? "") != "" { regions.clone() } else { [zone.clone()] }))
+    web_put(mut d, "description", a, "description")
+    d.push("scalingConfig", .Map(dict_of([("maxEnvironments", a.values.copy_of("max_environments"))])))
+    d.push("throttleConfig", .Map(dict_of([("rateLimit", a.values.copy_of("rate_limit"))])))
+}
+
+fn web_create_ask(a: Asks, given: WebGiven, tags: Dict, role: str, object: Dict, zone: str, runtime: str) -> V {
+    let service = dict_of([("executionRoleArn", text_of(role))])
+    web_put(mut service, "timeoutSeconds", a, "timeout_seconds")
+    web_put(mut service, "maxConcurrencyPerEnvironment", a, "max_concurrency_per_environment")
+    service.push("environmentVariables", .Map(given.env.clone()))
+    let logging = Dict.new()
+    web_put(mut logging, "applicationLogLevel", a, "application_log_level")
+    web_put(mut logging, "systemLogLevel", a, "system_log_level")
+    service.push("telemetryConfig", .Map(dict_of([("loggingConfig", .Map(logging))])))
+    let revision = Dict.new()
+    web_put(mut revision, "description", a, "revision_description")
+    web_put(mut revision, "kmsKeyArn", a, "kms_key_arn")
+    revision.push("buildConfig", .Map(dict_of([("codeConfig", .Map(dict_of([("s3Object", .Map(object.clone()))]))), ("runtimeConfig", .Map(dict_of([("runtime", text_of(runtime))])))])))
+    revision.push("serviceConfig", .Map(service))
+    let endpoint = dict_of([("endpointName", text_of(web_text(a, "endpoint_name", "dev")))])
+    web_endpoint_shape(mut endpoint, a, given.regions, zone)
+    let out = web_stripped(.Map(dict_of([("functionName", text_of(a.text("name") ?? "")), ("revisionConfig", .Map(revision)), ("endpointConfig", .Map(endpoint))])))
+    // The value of a tag may be empty.
+    if tags.len() > 0 && out is .Map(d) { let all = d.clone(); all.push("tags", .Map(tags.clone())); return .Map(all) }
+    out
+}
+
+priv fn web_map(v: V) -> Dict { match v { .Map(d) => d.clone(), _ => Dict.new() } }
+
+/// The next revision: all of the last one, but for what is asked for.
+fn web_revision_ask(a: Asks, given: WebGiven, role: str, object: Dict, old: V, runtime: str) -> V {
+    let out = Dict.new()
+    for key in ["kmsKeyArn", "buildConfig", "serviceConfig"] { if old.get(key).is_some() { out.push(key, old.copy_of(key)) } }
+    out.set("functionName", text_of(a.text("name") ?? ""))
+    if web_text(a, "revision_description", "") != "" { web_put(mut out, "description", a, "revision_description") }
+    if web_text(a, "kms_key_arn", "") != "" { out.set("kmsKeyArn", a.values.copy_of("kms_key_arn")) }
+    let build = web_map(out.copy_of("buildConfig"))
+    let code = web_map(build.copy_of("codeConfig"))
+    let place = web_map(code.copy_of("s3Object"))
+    place.set("bucket", object.copy_of("bucket"))
+    place.set("key", object.copy_of("key"))
+    if object.copy_of("versionId").truthy() { place.set("versionId", object.copy_of("versionId")) } else { let _ = place.take("versionId") }
+    code.set("s3Object", .Map(place))
+    build.set("codeConfig", .Map(code))
+    let runs = web_map(build.copy_of("runtimeConfig"))
+    runs.set("runtime", text_of(runtime))
+    build.set("runtimeConfig", .Map(runs))
+    out.set("buildConfig", .Map(build))
+    let service = web_map(out.copy_of("serviceConfig"))
+    service.set("executionRoleArn", text_of(role))
+    for p in [("timeoutSeconds", "timeout_seconds"), ("maxConcurrencyPerEnvironment", "max_concurrency_per_environment")] { let v = a.values.copy_of(p.1); if !v.is_null() { service.set(p.0, v) } }
+    if given.env.len() > 0 || given.unset.len() > 0 {
+        let env = web_map(service.copy_of("environmentVariables"))
+        for i in 0..given.env.len() { env.set(given.env.keys[i], given.env.values[i].clone()) }
+        for key in given.unset { let _ = env.take(key) }
+        service.set("environmentVariables", .Map(env))
+    }
+    let (app, system) = (a.values.copy_of("application_log_level"), a.values.copy_of("system_log_level"))
+    if !app.is_null() || !system.is_null() {
+        let telemetry = web_map(service.copy_of("telemetryConfig"))
+        let logging = web_map(telemetry.copy_of("loggingConfig"))
+        if !app.is_null() { logging.set("applicationLogLevel", app) }
+        if !system.is_null() { logging.set("systemLogLevel", system) }
+        telemetry.set("loggingConfig", .Map(logging))
+        service.set("telemetryConfig", .Map(telemetry))
+    }
+    out.set("serviceConfig", .Map(service))
+    .Map(out)
+}
+
+fn web_new_endpoint_ask(a: Asks, given: WebGiven, zone: str, revision: str) -> V {
+    let out = dict_of([("functionName", text_of(a.text("name") ?? "")), ("endpointName", text_of(a.text("endpoint_name") ?? ""))])
+    web_endpoint_shape(mut out, a, given.regions, zone)
+    if out.copy_of("autoDeploymentMode").text_or("") == "Disabled" { out.push("revisionWeights", web_pinned(revision)) }
+    web_stripped(.Map(out))
+}
+
+/// What to change of an endpoint for a new revision, if anything, and what to say of it.
+fn web_endpoint_ask(a: Asks, target: V, revision: str) -> (Option<V>, str) needs {} fails { Stop } {
+    let name = target.need_key("endpointName")?
+    let out = dict_of([("functionName", text_of(a.text("name") ?? "")), ("endpointName", name.clone())])
+    let bare = out.len()
+    let note: str = ""
+    let auth = web_text(a, "auth_type", "")
+    if auth != "" && auth != target.str_of("authType") { out.push("authType", .Str(auth)) }
+    if a.text("description") is .Some(d) { if d != target.str_of("description") { out.push("description", text_of(d)) } }
+    let mode = target.str_of("autoDeploymentMode")
+    let wanted = a.text("auto_deployment_mode") ?? mode
+    if wanted != mode { out.push("autoDeploymentMode", text_of(wanted)) }
+    for p in [("max_environments", "scalingConfig", "maxEnvironments"), ("rate_limit", "throttleConfig", "rateLimit")] {
+        let v = a.values.copy_of(p.0)
+        if !v.is_null() && !same_value(v, target.copy_of(p.1).copy_of(p.2)) { out.push(p.1, .Map(dict_of([(p.2.clone(), v)]))) }
+    }
+    if wanted == "Disabled" {
+        let had: Vec<V> = match target.copy_of("revisionWeights") { .List(l) => l.clone(), _ => [] }
+        if wanted != mode { out.push("revisionWeights", web_pinned(revision)) }
+        else if had.len() > 1 { note = "The command preserved endpoint '${py_str(name)}' because it splits traffic across ${had.len()} revisions. To replace the traffic split, point the endpoint at revision $revision with 'aws lambda-web update-web-function-endpoint'." }
+        else if had.len() == 0 || had[0].str_of("revisionId") != revision || had[0].copy_of("weight").text_or(py_str(had[0].copy_of("weight"))) != "100" { out.push("revisionWeights", web_pinned(revision)) }
+    }
+    (if out.len() == bare { .None } else { .Some(.Map(out)) }, note)
+}
+
+// Waiting.
+
+/// What is waited for, and how that is told.
+struct WebWait {
+    op: str
+    name: str
+    /// `endpoint` or `revision`, and which.
+    kind: str
+    id: str
+    /// Whether it is the update of an endpoint.
+    update: bool = false
+    timeout: i64
+    every: Option<i64>
+}
+
+/// Waits so long, or until a person stops it.
+priv fn web_rest(watch: view Option<std.sys.SignalWatcher>, ns: i64) -> bool needs { World } {
+    if ns <= 0 { return false }
+    match watch {
+        .Some(w) => (std.sys.Signals.wait(w, .Some(ns.to_u64())) ?? .None).is_some()
+        .None => { std.sys.Clock.sleep(std.time.millis(ns / 1_000_000)); false }
+    }
+}
+
+/// The last answer, once it is as it has to be. Too long a wait, and an end that is not a good one, are errors: the second says which.
+fn web_wait(mut c: Client, w: WebWait) -> Result<V, (str, bool)> needs { World } fails { Stop } {
+    let watch = (try std.sys.Signals.open([.Int])).ok()
+    let r = try web_wait_or_stop(mut c, w, watch)
+    if move watch is .Some(s) { let _ = try s.close() }
+    match move r { .Ok(v) => v, .Err(s) => fail s }
+}
+
+priv fn web_wait_or_stop(mut c: Client, w: WebWait, watch: view Option<std.sys.SignalWatcher>) -> Result<V, (str, bool)> needs { World } fails { Stop } {
+    let title = if w.kind == "endpoint" { "Endpoint '${w.id}'" } else { "Revision '${w.id}'" }
+    let again = "aws lambda-web get-web-function-${w.kind} --function-name ${w.name} --${if w.kind == "endpoint" { "endpoint-name" } else { "revision-id" }} ${w.id}"
+    let late: Result<V, (str, bool)> = .Err(("$title for function '${w.name}' did not ${if w.update { "finish updating" } else { "become active" }} within ${w.timeout} seconds. Resume with: $again", true))
+    let (key, good, why): (str, str, str) = if w.update { ("updateStatus", "Successful", "updateStatusReason") } else { ("state", "Active", "stateReason") }
+    let ask = dict_of([("functionName", text_of(w.name)), (if w.kind == "endpoint" { "endpointName" } else { "revisionId" }, text_of(w.id))])
+    let op = c.op_named(w.op)
+    let second: i64 = 1_000_000_000
+    let from = std.sys.Clock.now()
+    let limit = w.timeout * second
+    let slow: u64 = 1
+    let last: Option<i64> = .None
+    let halted = false
+    loop {
+        if (std.sys.Clock.now() - from).to_i64() >= limit { return late }
+        let v = match move c.ask(op, .Map(ask.clone()), .None)? {
+            .Ok(v) => v
+            .Err(f) => {
+                match f.code { "ThrottlingException" | "TooManyRequestsException" | "Throttling" | "ThrottledException" | "RequestThrottled" => {}, _ => fail refused_call(f, w.op) }
+                let left = limit - (std.sys.Clock.now() - from).to_i64()
+                if left <= 0 { return late }
+                if web_rest(watch, std.num.min(left, second * std.num.min(60u64, 1u64 << std.num.min(slow, 6u64)).to_i64())) { halted = true; break }
+                slow += 1
+                continue
+            }
+        }
+        slow = 1
+        let state = v.copy_of(key)
+        if state is .Str(s) && s == good { return .Ok(v) }
+        if state is .Str(s) && s == "Failed" { return .Err(("$title${if w.update { " update" } else { "" }} failed: ${match v.copy_of(why) { .Null => "unknown", x => py_str(x) }}", false)) }
+        let spent = (std.sys.Clock.now() - from).to_i64()
+        let left = 5 * second
+        // Says so at once, and then as often as asked, between the calls too.
+        loop {
+            let due = match (last, w.every) { (.Some(at), .Some(n)) => at + n * second - spent, _ => 0 }
+            if due <= 0 { warn("Waiting for ${w.kind}${if w.update { " update" } else { "" }} to ${if w.update { "complete" } else { "become active" }} (${if w.update { "status" } else { "state" }} ${py_str(state)}, ${spent / second}s elapsed, timeout ${w.timeout}s) ...\n"); last = .Some(spent) }
+            let next = match (last, w.every) { (.Some(at), .Some(n)) => at + n * second - spent, _ => left }
+            if next >= left || next <= 0 { next = left }
+            if web_rest(watch, next) { halted = true; break }
+            left -= next
+            spent += next
+            if left <= 0 { break }
+        }
+        if halted { break }
+    }
+    warn("Interrupted. Resume with: $again\n")
+    fail silent(130, "")
+}

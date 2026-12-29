@@ -1,0 +1,645 @@
+/// Signing in to a registry that has an identity provider of its own, in a person's browser, and what is kept of that.
+namespace aws
+
+priv const REG_TOKEN: str = "AWS_BEARER_TOKEN_AGENT_REGISTRY"
+priv const REG_PORT: str = "AWS_AGENT_REGISTRY_CALLBACK_PORT"
+priv const REG_CACHE: str = "~/.aws/agent-registry/cache"
+/// How much is read of an answer that isn't an archive.
+priv const REG_MOST: u64 = 1048576
+
+// Words and addresses.
+
+/// What somebody else wrote, safe to print: nothing in it moves the cursor, and it ends after `most` letters.
+fn reg_printable(text: str, most: u64 = 300) -> str {
+    let out: str = ""
+    let gap = false
+    for l in letters(text) {
+        let c: u32 = std.text.decode_char(l, 0).c
+        let odd = c < 32 || c >= 127 && c < 160 || c == 0x200e || c == 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2066 && c <= 0x2069
+        if !odd { out.push(l) } else if !gap { out.push(" ") }
+        gap = odd
+    }
+    let all = letters(out.trim())
+    if all.len() <= most { return std.text.join(all, "") }
+    "${std.text.join(all[..most].to_vec(), "")}..."
+}
+
+/// The same of any value, of which nothing is left where it says nothing.
+fn reg_shown(v: V) -> str { if v.truthy() { reg_printable(py_str(v)) } else { "" } }
+
+priv fn reg_has_control(text: str) -> bool { for l in letters(text) { if reg_printable("a${l}a", 9) == "a a" && l != " " { return true } }; false }
+
+/// A URL without its path: a port that isn't one isn't shown.
+fn reg_origin(url: str) -> str {
+    let u = split_url(url)
+    let (host, port) = reg_host(u.authority)
+    if port is .Some(n) && n != 0 { host.push(":$n") }
+    if u.scheme == "" { host } else { "${u.scheme}://$host" }
+}
+
+priv fn reg_host(authority: str) -> (str, Option<u64>) {
+    let at = authority.clone()
+    if (try at.rfind("@")).ok() is .Some(i) { at = "${at[i + 1..]}" }
+    let port = ""
+    if at.starts_with("[") {
+        let end = at.find("]") ?? at.len() - 1
+        if end + 2 <= at.len() && at.byte(end + 1) == ':' { port = "${at[end + 2..]}" }
+        at = "${at[1..end]}"
+    } else if (try at.find(":")).ok() is .Some(i) { port = "${at[i + 1..]}"; at = "${at[..i]}" }
+    let n: Option<u64> = if port == "" { .None } else { for i in 0..port.len() { if !is_digit(port.byte(i)) { return (std.text.lower(at), .None) } }; { let n = std.num.parse_u64(port) ?? 65536; if n > 65535 { .None } else { .Some(n) } } }
+    (std.text.lower(at), n)
+}
+
+/// An endpoint in the one way that all ways to write it have in common.
+fn reg_same_place(url: str) -> str {
+    let u = split_url(url)
+    let (host, port) = reg_host(u.authority)
+    if port is .Some(n) && !(u.scheme == "https" && n == 443 || u.scheme == "http" && n == 80) { host.push(":$n") }
+    "${u.scheme} $host ${kit_no_slash(u.path)}"
+}
+
+/// A URL as a message may show it: what is after `?` can be a credential.
+priv fn reg_plain_url(url: str) -> str { if split_url(url).query != "" { reg_origin(url) } else { url.clone() } }
+
+/// All that is asked here carries a secret, or brings one or a program.
+fn reg_https(url: str, purpose: str) fails { Stop } {
+    let u = split_url(url)
+    if u.scheme != "https" || reg_host(u.authority).0 == "" || reg_has_control(url) { fail general("Refusing to use $purpose ${py_repr(reg_plain_url(url))}: only https URLs are allowed.") }
+}
+
+// Requests that aren't to AWS.
+
+enum RegSnag {
+    /// An answer that is an error.
+    Status { code: u64, reason: str, body: Vec<u8> }
+    /// No answer.
+    Unreached { reason: str }
+    Other { text: str }
+    /// Refused here.
+    Own { stop: Stop }
+}
+
+fn RegSnag.text(e: RegSnag) -> str {
+    match e {
+        .Status { code, reason, .. } => "HTTP Error $code: $reason"
+        .Unreached { reason } => "<urlopen error $reason>"
+        .Other { text } => text.clone()
+        .Own { stop } => stop.text.clone()
+    }
+}
+
+/// What there is of an error's body that can be read.
+fn RegSnag.body(e: RegSnag, most: u64) -> str { match e { .Status { body, .. } => std.text.from_utf8_lossy(body[..std.num.min(most, body.len())]), _ => "" } }
+
+/// Gets a URL, or sends it a form. No redirect is followed, and who is there is always checked.
+fn reg_fetch(url: str, ask: Option<str>, purpose: str, asked: str) -> Vec<u8> needs { Work } fails { RegSnag } {
+    let bundle = if std.text.trim(asked) == "" { "" } else { asked.clone() }
+    if (try reg_https(url, purpose)) is .Err(stop) { fail .Own { stop } }
+    if bundle != "" { if (try std.sys.Fs.read(bundle)) is .Err(std.sys.IoError { kind, .. }) { fail .Own { stop: general("Could not load the CA bundle $bundle: ${os_error(kind)}") } } }
+    let w = Wire { method: "GET", url: "${url[..url.find("#") ?? url.len()]}", headers: [("User-Agent", AGENT), ("Connection", "close")], body: [] }
+    if ask is .Some(form) { w.method = "POST"; w.headers.push(("Content-Type", "application/x-www-form-urlencoded")); w.body = std.bytes.of_str(form) }
+    let a = try { send_or_barred(w, Times { connect: 15_000, read: 15_000, bundle: bundle.clone() })? } catch { Unsent { message } => fail reg_unsent(message, w.url), Barred { reason, .. } => fail if reason == "" { RegSnag.Other { text: "Remote end closed connection without response" } } else { RegSnag.Unreached { reason: "Tunnel connection failed: $reason" } } }
+    if a.status >= 200 && a.status < 300 { return move a.body }
+    match a.status {
+        301 | 302 | 303 | 307 | 308 => {
+            let to = a.header("location") ?? (a.header("uri") ?? "")
+            let scheme = split_url(to).scheme
+            if to != "" && (scheme == "" || scheme == "http" || scheme == "https" || scheme == "ftp") { fail .Own { stop: general("Refusing to follow a redirect (HTTP ${a.status}) from ${reg_plain_url(url)}.") } }
+            if to != "" { a.reason = "${a.reason} - Redirection to url '$to' is not allowed" }
+        }
+        _ => {}
+    }
+    fail .Status { code: a.status, reason: a.reason.clone(), body: a.body.clone() }
+}
+
+/// Why nothing came, as `urllib` says it.
+priv fn reg_unsent(message: str, url: str) -> RegSnag needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let host = reg_host(split_url(url).authority).0
+    let tls = "SSL validation failed for $url "
+    if message.starts_with(tls) {
+        let why = "${message[tls.len()..]}"
+        return .Unreached { reason: if why.contains("doesn't match the certificate") { "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch, certificate is not valid for '$host'. (_ssl.c:1087)" } else { why } }
+    }
+    if message.starts_with("Connect timeout") { return .Unreached { reason: "timed out" } }
+    if message.starts_with("Read timeout") { return .Other { text: "The read operation timed out" } }
+    if message.starts_with("Connection was closed") { return .Other { text: "Remote end closed connection without response" } }
+    let known = message.starts_with("Failed to connect to proxy") || addresses_of(host).is_some()
+    if known { .Unreached { reason: "[Errno 111] Connection refused" } } else { .Unreached { reason: "[Errno -2] Name or service not known" } }
+}
+
+priv fn reg_json(url: str, data: Vec<u8>) -> V fails { RegSnag } {
+    if data.len() > REG_MOST { fail .Own { stop: general("The response from ${reg_plain_url(url)} is too large: more than $REG_MOST bytes, so it was not read.") } }
+    if utf8_fault(data) is .Some(why) { fail .Other { text: why } }
+    try { parse_json(std.text.from_utf8_lossy(data))? } catch { BadJson { message, .. } => fail .Other { text: message } }
+}
+
+// Who a registry trusts.
+
+struct RegTrust { issuer: str, scopes: Vec<str> }
+
+priv fn reg_is_scope(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b < 0x21 || b > 0x7e || b == '"' || b == '\\' { return false } }
+    s.len() > 0 && s.len() <= 255
+}
+
+priv fn reg_once(all: Vec<str>) -> Vec<str> { let out: Vec<str> = []; for x in all { if !out.contains(x) { out.push(x.clone()) } }; out }
+
+fn reg_trust(endpoint: str, id: str, bundle: str) -> RegTrust needs { Work } fails { Stop } {
+    let url = "$endpoint/.well-known/oauth-protected-resource/registry/${quote(id)}/mcp"
+    let got: Result<V, RegSnag> = try { .Ok(reg_json(url, reg_fetch(url, .None, "endpoint", bundle)?)?) } catch { e => .Err(e) }
+    let v = match got {
+        .Ok(v) => v
+        .Err(e) => match e {
+            .Status { code, .. } => fail general("Could not read protected resource metadata for registry $id (HTTP $code). Confirm the registry id and that the registry uses a CUSTOM_JWT authorizer.")
+            .Own { stop } => fail stop.clone()
+            _ => fail general("Could not read protected resource metadata from $url: ${reg_printable(e.text())}")
+        }
+    }
+    if !(v is .Map(_)) { fail general("The protected resource metadata at $url is not a JSON object.") }
+    let servers = v.copy_of("authorization_servers")
+    if !servers.truthy() { servers = .List([]) }
+    let .List(all) = servers else { fail general("The protected resource metadata at $url lists its authorization_servers in something other than a JSON array.") }
+    if all.len() == 0 { fail general("Registry $id published no authorization servers, so it is not configured for JWT authorization.") }
+    let .Str(issuer) = all[0] else { fail general("The protected resource metadata at $url names an authorization server that is not a URL string.") }
+    reg_https(issuer, "authorization server")?
+    let scopes: Vec<str> = []
+    if v.copy_of("scopes_supported") is .List(l) && l.len() <= 50 {
+        for x in l { if x is .Str(s) && reg_is_scope(s) { scopes.push(s.clone()) } else { scopes = []; break } }
+    }
+    RegTrust { issuer: issuer.clone(), scopes: reg_once(scopes) }
+}
+
+priv fn reg_bare_issuer(s: str) -> str { if s.ends_with("/") { "${s[..s.len() - 1]}" } else { s.clone() } }
+
+fn reg_same_issuer(a: str, b: str) -> bool { reg_bare_issuer(a) == reg_bare_issuer(b) }
+
+/// What an issuer says of itself; an empty map where it says nothing.
+priv fn reg_provider(issuer: str, bundle: str) -> V needs { Work } fails { Stop } {
+    reg_https(issuer, "issuer")?
+    let url = "${kit_no_slash(issuer)}/.well-known/openid-configuration"
+    let got: Result<V, RegSnag> = try { .Ok(reg_json(url, reg_fetch(url, .None, "endpoint", bundle)?)?) } catch { e => .Err(e) }
+    let v = match got {
+        .Ok(v) => v
+        .Err(e) => match e {
+            .Status { code, .. } => { if code == 404 { return .Map(Dict.new()) }; fail general("Could not read the OIDC discovery document of issuer $issuer: ${reg_printable(e.text())}") }
+            .Unreached { reason } => {
+                let hint = if reason.contains("CERTIFICATE_VERIFY_FAILED") { " Use --ca-bundle to trust a custom certificate authority, such as one that inspects TLS traffic on a corporate network." } else { "" }
+                fail general("Could not reach the OIDC discovery document of issuer $issuer: ${reg_printable(reason)}.$hint")
+            }
+            .Own { stop } => fail stop.clone()
+            .Other { text } => fail general("Could not read the OIDC discovery document of issuer $issuer: ${reg_printable(text)}")
+        }
+    }
+    if !(v is .Map(_)) { fail general("The OIDC discovery document at $url is not a JSON object.") }
+    for key in ["authorization_endpoint", "token_endpoint"] { match v.copy_of(key) { .Null | .Str(_) => {}, _ => fail general("The OIDC discovery document at $url has a $key that is not a URL string.") } }
+    let named: str = match v.copy_of("issuer") { .Str(own) => { if reg_same_issuer(own, issuer) { return v }; "the issuer ${py_repr(reg_printable(own))}" }, _ => "no issuer" }
+    fail general("The OIDC discovery document at $url names $named, not $issuer, which the registry trusts. Refusing to sign in with endpoints published for another issuer.")
+}
+
+/// The region of the user pool that an issuer is, and its id.
+priv fn reg_pool(issuer: str) -> Option<(str, str)> {
+    let rest = kit_no_slash(issuer)
+    if !rest.starts_with("https://cognito-idp.") { return .None }
+    rest = "${rest[20..]}"
+    let slash = rest.find("/") ?? return .None
+    let (host, id) = ("${rest[..slash]}", "${rest[slash + 1..]}")
+    let place = if host.ends_with(".amazonaws.com.cn") { "${host[..host.len() - 17]}" } else if host.ends_with(".amazonaws.com") { "${host[..host.len() - 14]}" } else { return .None }
+    let bar = id.find("_") ?? return .None
+    for part in [place.clone(), "${id[..bar]}"] {
+        if part == "" { return .None }
+        for i in 0..part.len() { let b = part.byte(i); if !(b >= 'a' && b <= 'z' || is_digit(b) || b == '-') { return .None } }
+    }
+    if bar + 1 == id.len() { return .None }
+    for i in bar + 1..id.len() { let b = id.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b)) { return .None } }
+    .Some((place, id))
+}
+
+// Tokens.
+
+priv fn reg_is_jwt(v: V) -> bool { v is .Str(s) && s.split(".").len() == 3 }
+
+/// The token that a registry can check, of an answer that may have several.
+priv fn reg_pick(v: V) -> str needs { std.sys.Stdio } fails { Stop } {
+    if !(v is .Map(_)) { fail general("The identity provider returned a token response that is not a JSON object.") }
+    let access = v.copy_of("access_token")
+    if reg_is_jwt(access) { return py_str(access) }
+    let own = v.copy_of("id_token")
+    if reg_is_jwt(own) { warn("Note: the provider returned an opaque or encrypted access token, so the signed id_token is being used instead.\n"); return py_str(own) }
+    if access is .Str(s) && s != "" { fail general("The provider returned an access token that is not a signed JWT (${s.split(".").len()} segments) and no usable id_token, so the registry cannot validate it. The registry owner can configure the identity provider to issue signed JWT access tokens for this client.") }
+    fail general("The identity provider returned no access token.")
+}
+
+/// `int(v)`.
+priv fn reg_int(v: V) -> Option<i64> {
+    match v {
+        .Str(s) => match py_int(s) { .Some(n) => { let whole: Option<i64> = try std.num.parse_i64(n); whole }, .None => .None }
+        .Num(_) | .Float(_) => {
+            let whole: Option<i64> = try std.num.parse_i64(py_str(v))
+            if whole.is_some() { return whole }
+            match py_parse_float(py_str(v)) { .Some(f) => if f > -9e18 && f < 9e18 { .Some(f.to_i64()) } else { .None }, .None => .None }
+        }
+        _ => .None
+    }
+}
+
+/// When a token says that it ends.
+priv fn reg_token_end(token: str) -> Option<i64> {
+    let parts = token.split(".")
+    if parts.len() < 2 { return .None }
+    let data = lenient_base64("${parts[1].replace("-", "+").replace("_", "/")}${std.text.repeat("=", (4 - parts[1].len() % 4) % 4)}") ?? return .None
+    if utf8_fault(data) is .Some(_) { return .None }
+    let v = match try parse_json(std.text.from_utf8_lossy(data)) { .Ok(v) => v, .Err(_) => return .None }
+    reg_int(v.copy_of("exp"))
+}
+
+priv fn reg_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+// What is kept.
+
+fn reg_entry_name(endpoint: str, id: str) -> str { "${hex_sha256(std.bytes.of_str("$endpoint|$id"))}.json" }
+
+fn reg_cache_dir() -> str needs { Vars } { expand_user(REG_CACHE) }
+
+fn reg_pending_dir() -> str needs { Vars } { "${reg_cache_dir()}/pending-revocation" }
+
+fn reg_is_bare_id(id: str) -> bool {
+    for i in 0..id.len() { let b = id.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b)) { return false } }
+    id.len() >= 12 && id.len() <= 16
+}
+
+fn reg_is_entry_name(name: str) -> bool {
+    if name.len() != 69 || !name.ends_with(".json") { return false }
+    for i in 0..64 { let b = name.byte(i); if !(is_digit(b) || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+fn reg_is_temp_name(name: str) -> bool { name.starts_with(".tmp-") && name.ends_with(".json") && name.len() >= 10 }
+
+priv fn reg_make_own_dir(path: str) needs { Work, std.sys.FsSys } fails { OsFail } {
+    if !is_dir(path) {
+        let up = split_path(path).0
+        if !kit_there(up) { kit_make_dirs(up)? }
+        try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch { std.sys.IoError { kind, .. } => if !is_dir(path) { fail os_fail(kind, path) } }
+    }
+    reg_set_mode(path, 0o700)
+}
+
+fn reg_set_mode(path: str, mode: u32) needs { std.sys.Fs, std.sys.FsSys } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return }
+    let _ = try std.sys.FsSys.fchmod(fd.borrow().raw_fd(), mode)
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+fn reg_write_entry(path: str, entry: Dict) needs { World } fails { OsFail } {
+    let dir = split_path(path).0
+    reg_make_own_dir(reg_cache_dir())?
+    if dir != reg_cache_dir() { reg_make_own_dir(dir)? }
+    // One that somebody else didn't finish can have a token in it.
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !reg_is_temp_name(e.name) { continue }
+        let old = match try std.sys.Fs.lstat("$dir/${e.name}") { .Ok(s) => s.modified.ns < std.sys.Clock.wall().ns - 300_000_000_000, .Err(_) => false }
+        if old { let _ = try kit_unlink("$dir/${e.name}") }
+    }
+    kit_write_whole(path, json_text(.Map(entry.clone()), Style { indent: 2 }), ".tmp-", .None, ".json")?
+}
+
+fn reg_read_object(path: str) -> V needs { std.sys.Fs } {
+    let text = match try kit_read_words(path) { .Ok(t) => t ?? return .Null, .Err(_) => return .Null }
+    match try parse_json(text) { .Ok(v) => if v is .Map(_) { v } else { .Null }, .Err(_) => .Null }
+}
+
+/// What is kept for a registry; `Null` for nothing.
+priv fn reg_entry(endpoint: str, id: str) -> V needs { Vars, std.sys.Fs } {
+    let v = reg_read_object("${reg_cache_dir()}/${reg_entry_name(endpoint, id)}")
+    if v.copy_of("endpoint").text_or("") == endpoint && v.copy_of("registryId").text_or("") == id { v } else { .Null }
+}
+
+/// Keeps a token with all that it takes to get the next: `more` has those facts by name.
+priv fn reg_keep(endpoint: str, id: str, token: str, lasts: V, refresh: V, more: Dict) needs { World } {
+    let seconds = reg_int(lasts) ?? 0
+    if seconds < 0 { seconds = 0 }
+    let ends = reg_now() + seconds
+    if reg_token_end(token) is .Some(own) && own != 0 { ends = if seconds > 0 { std.num.min(ends, own) } else { own } }
+    let all = more.clone()
+    all.set("registryId", text_of(id))
+    all.set("endpoint", text_of(endpoint))
+    all.set("accessToken", text_of(token))
+    all.set("expiresAt", .Num("$ends"))
+    all.set("refreshToken", refresh.clone())
+    let entry = Dict.new()
+    for key in ["registryId", "endpoint", "clientId", "issuer", "accessToken", "expiresAt", "refreshToken", "revocationEndpoint", "poolRegion", "tokenEndpoint", "scopes"] {
+        let v = all.copy_of(key)
+        if v.truthy() { entry.push(key, v) }
+    }
+    if (try reg_write_entry("${reg_cache_dir()}/${reg_entry_name(endpoint, id)}", entry)) is .Err(OsFail { text }) {
+        warn("Warning: could not save the sign-in for registry $id to the token cache (${reg_printable(text)}). A fresh sign-in will be needed next time.\n")
+    }
+}
+
+priv fn reg_ends_at(v: V) -> f64 { match v.copy_of("expiresAt") { .Num(n) => py_parse_float(n) ?? 0.0, .Float(f) => f, _ => 0.0 } }
+
+priv fn reg_scopes(v: V) -> Vec<str> { let out: Vec<str> = []; if v.copy_of("scopes") is .List(l) { for x in l { if x is .Str(s) { out.push(s.clone()) } } }; out }
+
+/// Whether what is kept is of this client, where one is asked for, and has all of these scopes.
+priv fn reg_fits(v: V, client: str, scopes: Vec<str>) -> bool {
+    if client != "" && v.copy_of("clientId").text_or("") != client { return false }
+    let own = reg_scopes(v)
+    for s in scopes { if !own.contains(s) { return false } }
+    true
+}
+
+/// Its token, unless that is about to end.
+priv fn reg_fresh(v: V) -> Option<str> needs { std.sys.Clock } {
+    if reg_is_jwt(v.copy_of("accessToken")) && reg_ends_at(v) - 120.0 > std.sys.Clock.wall().ns.to_f64() / 1e9 { .Some(v.str_of("accessToken")) } else { .None }
+}
+
+priv fn reg_renewed(old: V, new: V) -> bool { !same_value(old.copy_of("refreshToken"), new.copy_of("refreshToken")) || reg_ends_at(new) > reg_ends_at(old) }
+
+/// A token that is kept, or one got with what is kept. `None` when a person has to sign in.
+priv fn reg_kept_token(root: Table, top: Top, endpoint: str, id: str, client: str) -> Option<str> needs { World } fails { Stop } {
+    let entry = reg_entry(endpoint, id)
+    if entry.is_null() || !reg_fits(entry, client, []) { return .None }
+    if reg_fresh(entry) is .Some(t) { return .Some(t) }
+    if entry.copy_of("refreshToken").text_or("") == "" { return .None }
+    // An issuer that the registry no longer trusts gets nothing.
+    let scopes: Vec<str> = []
+    if (try reg_trust(endpoint, id, top.g.times.bundle)) is .Ok(now) {
+        scopes = now.scopes.clone()
+        let was = entry.copy_of("issuer").text_or("")
+        let why: str = if was != "" && !reg_same_issuer(now.issuer, was) { "The registry now trusts ${reg_printable(now.issuer)}, not ${reg_printable(was)}" }
+            else if !reg_fits(entry, "", scopes) { "The registry now asks for scopes the cached sign-in doesn't have" } else { "" }
+        if why != "" { warn("$why; signing in again.\n"); return .None }
+    }
+    // Somebody else may have been here meanwhile, and a token is good for one time only.
+    let last = reg_entry(endpoint, id)
+    if last.is_null() || !reg_fits(last, client, scopes) || !same_value(last.copy_of("issuer"), entry.copy_of("issuer")) { return .None }
+    if reg_renewed(entry, last) { if reg_fresh(last) is .Some(t) { return .Some(t) } }
+    entry = last
+    let old = entry.copy_of("refreshToken").text_or("")
+    if old == "" { return .None }
+    let got = try { reg_refresh(root, top, entry)? } catch { RegRefused { rejected, why } => {
+        let now = reg_entry(endpoint, id)
+        if !now.is_null() && reg_fits(now, client, scopes) && reg_renewed(entry, now) { if reg_fresh(now) is .Some(t) { return .Some(t) } }
+        if rejected { warn("The identity provider no longer accepts the cached sign-in for registry $id (${reg_printable(why)}); signing in again.\n"); return .None }
+        fail general("Could not refresh the cached sign-in for registry $id (${reg_printable(why)}). Try again; to sign in from scratch instead, run aws agent-registry sign-out --registry-id $id first.")
+    } }
+    let .Some(new) = got else { return .None }
+    let next = if new.refresh.text_or("") == "" { V.Str(old) } else { new.refresh.clone() }
+    let more = Dict.new()
+    for key in ["clientId", "issuer", "revocationEndpoint", "poolRegion", "tokenEndpoint"] { more.push(key, entry.copy_of(key)) }
+    let own: Vec<V> = []
+    for s in reg_scopes(entry) { own.push(text_of(s)) }
+    more.push("scopes", .List(own))
+    reg_keep(endpoint, id, new.token, if new.lasts.truthy() { new.lasts.clone() } else { .Num("3600") }, next, more)
+    .Some(new.token)
+}
+
+priv struct RegNew { token: str, lasts: V, refresh: V }
+
+/// `rejected` when the identity provider won't have the token itself, which a new sign-in mends.
+priv struct RegRefused { rejected: bool, why: str }
+
+priv fn reg_refresh(root: Table, top: Top, entry: V) -> Option<RegNew> needs { World } fails { RegRefused } {
+    let place = entry.copy_of("poolRegion")
+    if place.truthy() {
+        let issuer = entry.copy_of("issuer").text_or("")
+        // The file could have been edited.
+        if (match reg_pool(issuer) { .Some(p) => p.0, .None => "" }) != place.text_or("") { return .None }
+        if entry.get("clientId").is_none() { fail RegRefused { rejected: false, why: "'clientId'" } }
+        let ask = Dict.new()
+        ask.push("ClientId", entry.copy_of("clientId"))
+        ask.push("RefreshToken", entry.copy_of("refreshToken"))
+        let said: Result<Result<V, Fault>, Stop> = try {
+            let g = Globals { sign: false, endpoint: .Some(reg_origin(issuer)), times: top.g.times.clone() }
+            let c = Client.open(root, service_number(root, "cognito-idp") ?? 0, top.s, g, .Some(place.text_or("")), Lender.none())?
+            .Ok(c.ask(c.op_named("GetTokensFromRefreshToken"), .Map(ask), .None)?)
+        } catch { s => .Err(s) }
+        let v = match move said {
+            .Err(s) => fail RegRefused { rejected: false, why: s.text.clone() }
+            .Ok(.Err(f)) => fail RegRefused { rejected: f.code == "NotAuthorizedException" || f.code == "RefreshTokenReuseException" || f.code == "UserNotFoundException", why: f.line("GetTokensFromRefreshToken") }
+            .Ok(.Ok(v)) => v.copy_of("AuthenticationResult")
+        }
+        let token = try { reg_pick(two_of("access_token", v.copy_of("AccessToken"), "id_token", v.copy_of("IdToken")))? } catch { s => fail RegRefused { rejected: false, why: s.text.clone() } }
+        return .Some(RegNew { token, lasts: v.copy_of("ExpiresIn"), refresh: v.copy_of("RefreshToken") })
+    }
+    if !entry.copy_of("tokenEndpoint").truthy() { return .None }
+    let url = py_str(entry.copy_of("tokenEndpoint"))
+    let ask = form([("grant_type", "refresh_token"), ("refresh_token", entry.str_of("refreshToken")), ("client_id", entry.str_of("clientId"))])
+    let v = try { reg_json(url, reg_fetch(url, .Some(ask), "endpoint", top.g.times.bundle)?)? } catch { e => match e {
+        .Status { code, .. } => {
+            let body = e.body(65536)
+            let own = match try parse_json(body) { .Ok(v) => v.copy_of("error").text_or(""), .Err(_) => "" }
+            fail RegRefused { rejected: code >= 400 && code < 500 && own == "invalid_grant", why: "HTTP $code from the token endpoint${if body.trim() == "" { "" } else { ": $body" }}" }
+        }
+        .Unreached { reason } => fail RegRefused { rejected: false, why: reason.clone() }
+        _ => fail RegRefused { rejected: false, why: e.text() }
+    } }
+    let token = try { reg_pick(v)? } catch { s => fail RegRefused { rejected: false, why: s.text.clone() } }
+    .Some(RegNew { token, lasts: v.copy_of("expires_in"), refresh: v.copy_of("refresh_token") })
+}
+
+// The browser.
+
+priv fn reg_port() -> u16 needs { Vars } fails { Stop } {
+    let own = Vars.var(REG_PORT) ?? ""
+    if own == "" { return 8484 }
+    let digits = own.len() <= 5
+    for i in 0..own.len() { if !is_digit(own.byte(i)) { digits = false } }
+    let n = if digits { std.num.parse_u64(own) ?? 0 } else { 0 }
+    if n < 1 || n > 65535 { fail general("$REG_PORT must be a port number from 1 to 65535, got ${py_repr(reg_printable(own))}.") }
+    n.to_u16()
+}
+
+/// What the owner of the registry has to change, by the code of an error.
+priv fn reg_hint(code: str, scopes: Vec<str>) -> str {
+    match code {
+        "invalid_client" => " The registry owner must configure the app client as a public client with no client secret."
+        "unauthorized_client" | "unsupported_response_type" => " The app client does not allow the authorization-code grant; the registry owner must allow it."
+        "invalid_scope" => " The app client does not allow the requested scopes (${if scopes.len() == 0 { "none" } else { std.text.join(scopes, " ") }}); the registry owner must allow them."
+        _ => ""
+    }
+}
+
+/// The page to sign in on. What it asks for already stays, but for what would change where the code goes.
+priv fn reg_link(page: str, query: Vec<(str, str)>) -> str {
+    let u = split_url(page)
+    let all: Vec<(str, str)> = []
+    let dropped: Vec<str> = ["scope", "request", "request_uri", "response_mode"]
+    for q in query { dropped.push(q.0.clone()) }
+    for p in form_pairs(u.query) { if !dropped.contains(p.0) { all.push(p.clone()) } }
+    for q in query { all.push(q.clone()) }
+    "${u.scheme}://${u.authority}${u.path}?${form(all)}"
+}
+
+priv fn reg_random(n: u64) -> str needs { std.sys.Random } fails { Stop } { base64_url(try { std.sys.Random.bytes(n)? } catch { _ => fail general("No random bytes from the system") }) }
+
+/// Has a person sign in, and gets the tokens for that.
+priv fn reg_browser(page: str, tokens: str, client: str, scopes: Vec<str>, opens: bool, bundle: str) -> V needs { World } fails { Stop } {
+    reg_https(page, "authorization endpoint")?
+    reg_https(tokens, "token endpoint")?
+    let verifier = reg_random(32)?
+    let state = reg_random(24)?
+    let port = reg_port()?
+    let back = "http://127.0.0.1:$port/oauth/callback"
+    let ear = try { std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, std.sys.ListenOptions {})? } catch { std.sys.IoError { kind, .. } =>
+        fail general("Could not listen on 127.0.0.1:$port for the sign-in redirect (${if kind is .Other { code: 98 } { "[Errno 98] Address already in use" } else { os_error(kind) }}). Free the port, or set $REG_PORT to another port that is also registered as a callback URL with the identity provider.")
+    }
+    let query: Vec<(str, str)> = [("response_type", "code"), ("client_id", client.clone()), ("redirect_uri", back.clone()), ("state", state.clone()), ("code_challenge", base64_url(std.crypto.sha256(verifier))), ("code_challenge_method", "S256")]
+    if scopes.len() > 0 { query.push(("scope", std.text.join(scopes, " "))) }
+    let link = reg_link(page, query)
+    warn(if opens { "Attempting to open your default browser. If the browser does not open, open the following URL.\n\n$link\n\n" } else { "Browser will not be automatically opened.\nPlease visit the following URL:\n\n$link\n" })
+    if opens { open_browser(link) }
+    warn("Waiting for sign-in to complete (up to 10 minutes)...\n")
+    let came = try reg_wait(ear, state)
+    std.sys.Net.close_quiet(move ear)
+    let .Some(q) = came? else { fail general("Timed out after 10 minutes waiting for the sign-in redirect to $back. Either:\n  - The browser is not running on this machine. Over SSH, forward the port first (ssh -L $port:127.0.0.1:$port <host>) and run the command again with --no-browser to open the printed link yourself, or export a token as $REG_TOKEN, which --authorizer JWT then sends as is.\n  - The sign-in page showed an error, for example a redirect mismatch or \"not allowed to access this app\". The registry owner must check the app client: the callback URL $back is registered, the authorization-code flow is allowed, and you are permitted to use it.") }
+    if q.has("error") { let code = q.copy_of("error").text_or(""); fail general("${"Sign-in failed: ${reg_printable(code)} ${reg_printable(q.copy_of("error_description").text_or(""))}".trim()}${reg_hint(code, scopes)}") }
+    let ask = form([("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", q.copy_of("code").text_or("")), ("redirect_uri", back), ("code_verifier", verifier)])
+    let got: Result<V, RegSnag> = try { .Ok(reg_json(tokens, reg_fetch(tokens, .Some(ask), "token endpoint", bundle)?)?) } catch { e => .Err(e) }
+    let v = match got {
+        .Ok(v) => v
+        .Err(e) => match e {
+            .Status { code, .. } => {
+                let body = e.body(1200)
+                let own = match try parse_json(body) { .Ok(v) => v.copy_of("error").text_or(""), .Err(_) => "" }
+                fail general("Code exchange failed at ${reg_plain_url(tokens)} (HTTP $code): ${reg_printable(body)}${reg_hint(own, scopes)}")
+            }
+            .Own { stop } => fail stop.clone()
+            _ => fail general("Code exchange failed at ${reg_plain_url(tokens)}: ${reg_printable(e.text())}")
+        }
+    }
+    let token = reg_pick(v)?
+    let .Map(all) = v else { fail general("") }
+    let out = all.clone()
+    out.set("access_token", .Str(token))
+    warn("Signed in.\n\n")
+    .Map(out)
+}
+
+/// What the browser comes back with. Whoever doesn't know the state is turned away.
+priv fn reg_wait(ear: std.os.Fd, state: str) -> Option<Dict> needs { World } fails { Stop } {
+    let watch = (try std.sys.Signals.open([.Int])).ok()
+    let got = try reg_listen(ear, state, watch)
+    if move watch is .Some(s) { let _ = try s.close() }
+    got?
+}
+
+priv fn reg_listen(ear: std.os.Fd, state: str, watch: view Option<std.sys.SignalWatcher>) -> Option<Dict> needs { World } fails { Stop } {
+    let until = std.sys.Clock.wall().ns + 600_000_000_000
+    loop {
+        let left = until - std.sys.Clock.wall().ns
+        if left <= 0 { return .None }
+        let came = readable(ear, std.num.min(left, 200_000_000).to_u64())
+        if watch is .Some(w) { if (std.sys.Signals.try_recv(w) ?? .None).is_some() { fail interrupted() } }
+        if !came { continue }
+        let fd = try { std.sys.Net.accept(ear)? } catch { _ => continue }
+        let came = answer_query(fd, state, std.num.min(left, 10_000_000_000))
+        std.sys.Net.close_quiet(move fd)
+        if came is .Some(q) { return .Some(q.clone()) }
+    }
+}
+
+/// Reads a request and answers it: what was asked for, where it is the one that is waited for.
+priv fn answer_query(fd: std.os.Fd, state: str, nanos: i64) -> Option<Dict> needs { World } {
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.wall().ns + nanos
+    let whole = false
+    while !whole && got.len() < 65536 {
+        let left = until - std.sys.Clock.wall().ns
+        if left <= 0 || !readable(fd, left.to_u64()) { return .None }
+        if (std.sys.Net.recv_upto(fd, mut got, 8192) ?? 0) == 0 { break }
+        whole = std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n")
+    }
+    let line = std.text.from_utf8_lossy(got.view_of()).split("\r\n")[0].split(" ")
+    if line.len() < 2 { return .None }
+    if line[0] != "GET" { let _ = try std.sys.Net.send(fd, "HTTP/1.0 501 Unsupported method ('${line[0]}')\r\n${LISTENER}Connection: close\r\n\r\n"); return .None }
+    let u = split_url(line[1])
+    if u.path != "/oauth/callback" { turn_away(fd, "404 Not Found", "Not found."); return .None }
+    let q = query_pairs(u.query)
+    if q.copy_of("state").text_or("") != state { turn_away(fd, "400 Bad Request", "This request does not belong to the sign-in in progress. Return to the terminal and use the URL it displayed."); return .None }
+    if !q.has("error") && !q.has("code") { turn_away(fd, "400 Bad Request", "The request has neither an authorization code nor an error."); return .None }
+    let _ = try std.sys.Net.send(fd, "HTTP/1.0 200 OK\r\n$LISTENER\r\n")
+    let _ = try std.sys.Net.send(fd, SSO_PAGE)
+    let _ = try std.sys.Net.shutdown_write(fd)
+    .Some(q)
+}
+
+/// `input`, for the id that no document tells.
+priv fn reg_client_id(given: str, label: str) -> str needs { World } fails { Stop } {
+    if given != "" { return given.clone() }
+    if !std.sys.Stdio.is_tty(0) { fail general("An OAuth client id is required, and standard input is not a terminal to prompt for it. Pass --client-id with the id the registry owner provides.") }
+    print("$label (from the registry owner): ")
+    let own = kit_input()?.trim()
+    if own == "" { fail general("An OAuth client id is required. Protected Resource Metadata does not publish it, so the registry owner must provide it.") }
+    own
+}
+
+priv fn reg_sign_in(top: Top, endpoint: str, id: str, given: str, opens: bool) -> str needs { World } fails { Stop } {
+    let bundle = top.g.times.bundle.clone()
+    let trust = reg_trust(endpoint, id, bundle)?
+    let pool = reg_pool(trust.issuer)
+    warn("\nRegistry $id trusts: ${trust.issuer}\nDetected identity provider: ${if pool.is_some() { "Amazon Cognito" } else { "generic OIDC provider" }}\n")
+    let client = given.clone()
+    if client == "" {
+        let old = reg_entry(endpoint, id)
+        let own = old.copy_of("clientId").text_or("")
+        if own != "" && old.copy_of("issuer") is .Str(was) && reg_same_issuer(was, trust.issuer) { client = own; warn("Using client id ${reg_printable(client)} from the previous sign-in.\n") }
+    }
+    if pool is .Some(p) { warn("User pool: ${p.1}\n"); client = reg_client_id(client, "Cognito app client id")? }
+    let about = reg_provider(trust.issuer, bundle)?
+    let (page, tokens) = (about.copy_of("authorization_endpoint").text_or(""), about.copy_of("token_endpoint").text_or(""))
+    if page == "" || tokens == "" {
+        fail general(match pool {
+            .Some(p) => "Pool ${p.1} has no domain, so OIDC discovery advertises no sign-in endpoint. The registry owner must add a domain to the user pool (in the Amazon Cognito console: Branding, then Domain)."
+            .None => "${trust.issuer} does not advertise both an authorization_endpoint and a token_endpoint, so a sign-in link cannot be built."
+        })
+    }
+    let scopes: Vec<str> = []
+    if pool.is_none() {
+        client = reg_client_id(client, "OAuth client id")?
+        if about.copy_of("scopes_supported") is .List(l) { for s in ["openid", "profile", "email", "offline_access"] { for x in l { if x is .Str(own) && own == s && !scopes.contains(s) { scopes.push(s.clone()) } } } }
+    }
+    if scopes.len() == 0 { scopes.push("openid") }
+    for s in trust.scopes { if !scopes.contains(s) { scopes.push(s.clone()) } }
+    let v = reg_browser(page, tokens, client, scopes, opens, bundle)?
+    for s in py_words(v.copy_of("scope").text_or("")) { if !scopes.contains(s) { scopes.push(s.clone()) } }
+    let own: Vec<V> = []
+    for s in scopes { own.push(text_of(s)) }
+    let more = Dict.new()
+    more.push("clientId", text_of(client))
+    more.push("issuer", text_of(trust.issuer))
+    more.push("revocationEndpoint", text_of(about.copy_of("revocation_endpoint").text_or("")))
+    match pool { .Some(p) => more.push("poolRegion", text_of(p.0)), .None => more.push("tokenEndpoint", text_of(tokens)) }
+    more.push("scopes", .List(own))
+    let token = v.str_of("access_token")
+    reg_keep(endpoint, id, token, v.copy_of("expires_in"), v.copy_of("refresh_token"), more)
+    token
+}
+
+/// `split()`.
+priv fn py_words(s: str) -> Vec<str> { let out: Vec<str> = []; for w in s.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") { if w != "" { out.push(w.clone()) } }; out }
+
+/// The token to send, and whose sign-in it is when that is kept here.
+fn reg_token(root: Table, top: Top, endpoint: str, registry: str, client: str, opens: bool) -> (str, Option<str>) needs { World } fails { Stop } {
+    let own = Vars.var(REG_TOKEN) ?? ""
+    if own != "" { warn("Using the token in $REG_TOKEN; the cached sign-in, --client-id and --no-browser are not used.\n"); return (own, .None) }
+    let id = reg_bare_id(registry)?
+    let token = match reg_kept_token(root, top, endpoint, id, client)? { .Some(t) => t, .None => reg_sign_in(top, endpoint, id, client, opens)? }
+    (token, .Some(id))
+}
+
+/// The id in the ARN of a registry, or alone.
+fn reg_bare_id(given: str) -> str fails { Stop } {
+    let parts = given.split(":")
+    if parts.len() == 6 && parts[0] == "arn" && parts[2] == "agent-registry" && parts[5].starts_with("registry/") {
+        let p = parts[1].clone()
+        let account = parts[4].len() == 12
+        for i in 0..parts[4].len() { if !is_digit(parts[4].byte(i)) { account = false } }
+        let place = parts[3] != ""
+        for i in 0..parts[3].len() { let b = parts[3].byte(i); if !(b >= 'a' && b <= 'z' || is_digit(b) || b == '-') { place = false } }
+        let own = "${parts[5][9..]}"
+        if (p == "aws" || p.starts_with("aws-") && p.len() > 4) && account && place && reg_is_bare_id(own) { return own }
+    }
+    if reg_is_bare_id(given) { return given.clone() }
+    fail general("Refusing registry identifier ${py_repr(given)}: expected a registry id of 12 to 16 letters and digits, or a registry ARN (arn:<partition>:agent-registry:<region>:<account>:registry/<id>).")
+}

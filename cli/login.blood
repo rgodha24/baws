@@ -1,0 +1,220 @@
+/// `aws login` and `aws signup`: gets keys by way of the console in a person's browser, and names them in a profile.
+namespace aws
+
+/// What the two commands and all that they ask share.
+priv struct SignIn { profile: str, typist: Typist, signs_up: bool, asked_region: bool = false }
+
+priv fn code_error(why: str) -> Stop { general("Error loading or redeeming a login authorization code: $why ") }
+
+/// `yes_no_choice`.
+pub fn Typist.yes(mut t: Typist, prompt: str) -> bool needs { World } fails { Stop } {
+    loop {
+        match std.text.lower(t.line(prompt)?) { "y" | "yes" => { return true }, "n" | "no" => { return false }, _ => print("Invalid response. Please enter \"y\" or \"n\"\n") }
+    }
+}
+
+/// What a token says of whose it is.
+priv fn claims_of(token: str) -> V fails { Stop } {
+    let parts = token.split(".")
+    if parts.len() != 3 { fail general("Invalid JWT token - cannot extract payload") }
+    let bytes = lenient_base64("${parts[1].replace("-", "+").replace("_", "/")}==="[..(parts[1].len() + 3) / 4 * 4]) ?? fail general("Incorrect padding")
+    try { parse_json(std.text.from_utf8_lossy(bytes))? } catch { BadJson { message } => fail general(message) }
+}
+
+/// Why a profile can't take a session: it has keys of another kind, which would come first.
+priv fn other_keys(own: V) -> str {
+    if own.get("web_identity_token_file").is_some() { "Web Identity" } else if own.get("sso_role_name").is_some() || own.get("sso_account_id").is_some() { "SSO" }
+        else if own.get("aws_access_key_id").is_some() { "Access Key" } else if own.get("role_arn").is_some() { "Assume Role" } else if own.get("credential_process").is_some() { "Credential Process" } else { "" }
+}
+
+priv fn region_question(root: Table, usual: str) -> Question { Question { prompt: "AWS Region [$usual]: ", words: bare_words(all_regions(root)), check: .Needed, usual: true } }
+
+priv fn SignIn.ask_region(mut f: SignIn, root: Table, usual: str) -> str needs { World } fails { Stop } {
+    let said = f.typist.ask(region_question(root, usual))?
+    if said == "" { usual.clone() } else { said }
+}
+
+/// The region to sign in at.
+priv fn SignIn.start_region(mut f: SignIn, root: Table, top: Top) -> str needs { World } fails { Stop } {
+    if top.values.copy_of("region") is .Str(r) && r != "" { return r.clone() }
+    if f.signs_up { return "us-east-1" }
+    // A profile that isn't there yet has none.
+    let own: Option<str> = try { top.s.region_or_own()? } catch { _ => .None }
+    if own is .Some(r) && r != "" { return r.clone() }
+    f.asked_region = true
+    print("No AWS region has been configured. The AWS region is the geographic location of your AWS resources.\n\nIf you have used AWS before and already have resources in your account, specify which region they were created in. If you have not created resources in your account before, you can pick the region closest to you: https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions.html.\n\nYou are able to change the region in the CLI at any time with the command \"aws configure set region NEW_REGION\".\n")
+    f.ask_region(root, "us-east-1")?
+}
+
+priv fn said_home(home: str) needs { std.sys.Stdio } { print("\nSet region to $home, the home region for this account.\n") }
+
+/// Whether the profile moves to the region the account is at home in. Who breaks off says no.
+priv fn SignIn.moves_home(mut f: SignIn, now: str, home: str) -> bool needs { World } {
+    if home == "" || home == now || !std.sys.Stdio.is_tty(0) { return false }
+    f.typist.calm = true
+    let yes = try { f.typist.yes("\nProfile ${f.profile} is configured for region $now, but the home region for this account is $home. Regional services outside the home region are denied. Do you want to set the region to $home? (y/n): ")? } catch { _ => false }
+    if yes { said_home(home) }
+    yes
+}
+
+/// The region that goes into the profile, if one does.
+priv fn SignIn.kept_region(mut f: SignIn, root: Table, own: V, place: str, home: str) -> Option<str> needs { World } {
+    let now = own.str_of("region")
+    if f.signs_up && home == "" {
+        if now == "" { print("\nCould not determine the home region for this account. To set the region for this profile, run \"aws configure set region REGION --profile ${f.profile}\".\n") }
+        return .None
+    }
+    if f.asked_region { return .Some(if f.moves_home(place, home) { home.clone() } else { place.clone() }) }
+    if now != "" { return if f.moves_home(now, home) { .Some(home.clone()) } else { .None } }
+    if f.signs_up { said_home(home); return .Some(home.clone()) }
+    // The region this was called with needn't be the one the profile is to have.
+    if !std.sys.Stdio.is_tty(0) { return .None }
+    f.typist.calm = true
+    print("\nNo region is set for profile ${f.profile}.\n")
+    try { .Some(f.ask_region(root, if home == "" { place } else { home })?) } catch { _ => .None }
+}
+
+/// What a person pastes from the browser: the code and the state.
+priv fn pasted(text: str) -> (str, str) fails { Stop } {
+    if text == "" { fail general("argument should be a bytes-like object or ASCII string, not 'NoneType'") }
+    for i in 0..text.len() { if text.byte(i) >= 0x80 { fail general("string argument should contain only ASCII characters") } }
+    let bad: str = "Failed to decode the verification code."
+    let bytes = lenient_base64(text) ?? fail general(bad)
+    let query = try { std.text.from_utf8(bytes)? } catch { _ => fail general(bad) }
+    let code: Option<str> = .None
+    let state: Option<str> = .None
+    for part in query.split("&") {
+        // The last of a name counts.
+        let q = query_pairs(part)
+        if q.has("code") { code = .Some(q.copy_of("code").text_or("")) }
+        if q.has("state") { state = .Some(q.copy_of("state").text_or("")) }
+    }
+    if code is .Some(c) && state is .Some(s) { return (c.clone(), s.clone()) }
+    fail general("Failed to retrieve an auth_code or state from the verification code")
+}
+
+/// Sends a person to sign in, and exchanges the code that comes back. The token as it is kept, and whose it is.
+priv fn SignIn.token(mut f: SignIn, mut c: Client, here: Option<view Ear>) -> (Dict, str, V) needs { World } fails { Stop } {
+    let key = ProofKey.new()?
+    let verifier = new_verifier()?
+    let state = new_uuid()?
+    let op = c.op_named("CreateOAuth2Token")
+    let hollow = Dict.new()
+    let empty = Dict.new()
+    empty.push("clientId", .Str(" ")); empty.push("grantType", .Str(" "))
+    hollow.push("tokenInput", .Map(empty))
+    let u = split_url(c.home(op, hollow)?)
+    let base = "${u.scheme}://${u.authority}"
+    let client: str = if here.is_some() { "arn:aws:signin:::devtools/same-device" } else { "arn:aws:signin:::devtools/cross-device" }
+    let back = match here { .Some(e) => "http://127.0.0.1:${e.port}/oauth/callback", .None => "$base/v1/sessions/confirmation" }
+    let form: Vec<(str, str)> = [("response_type", "code"), ("client_id", client.clone()), ("state", state.clone()), ("code_challenge_method", "SHA-256"), ("scope", "openid"), ("redirect_uri", back.clone())]
+    if f.signs_up { form.push(("prompt", "create")) }
+    let parts: Vec<str> = []
+    for q in form { parts.push("${quote(q.0, "")}=${quote(q.1, "")}") }
+    let url = "$base/v1/authorize?${std.text.join(parts, "&")}&code_challenge=${base64_url(std.crypto.sha256(verifier))}"
+    send_person(url, url, "", "--remote", here.is_some())
+    let code = match here {
+        .Some(e) => e.wait(state)? ?? fail code_error("Failed to retrieve an authorization code.")
+        .None => {
+            let (code, said) = pasted(f.typist.line("\nEnter the authorization code displayed in your browser: ")?)?
+            if said != state { fail code_error("State parameter $said does not match expected value $state.") }
+            code
+        }
+    }
+    let ask = Dict.new()
+    ask.push("clientId", text_of(client)); ask.push("grantType", .Str("authorization_code")); ask.push("code", .Str(code)); ask.push("codeVerifier", .Str(verifier)); ask.push("redirectUri", .Str(back))
+    let all = Dict.new()
+    all.push("tokenInput", .Map(ask))
+    c.proof = .Some(key.clone())
+    let output = match move c.ask(op, .Map(all), .None)? {
+        .Ok(v) => match v.get("tokenOutput") { .Some(o) => o.to_owned(), .None => fail code_error("Failed to retrieve an access token.") }
+        .Err(e) => {
+            if e.code == "AccessDeniedException" {
+                match e.about().copy_of("error").text_or("") {
+                    "AUTHCODE_EXPIRED" => fail code_error("Unable to complete the login process due to an expired authorization code. Please reauthenticate using 'aws login'.")
+                    "INSUFFICIENT_PERMISSIONS" => fail no_login_permission()
+                    _ => {}
+                }
+            }
+            fail refused_call(e, "CreateOAuth2Token")
+        }
+    }
+    let _ = wanted(output, "expiresIn")?
+    let id = py_str(wanted(output, "idToken")?)
+    let claims = claims_of(id)?
+    let whose = claims.str_of("sub")
+    if claims.get("sub").is_none() { fail general("Invalid JWT token - missing sub") }
+    let arn = whose.splitn(":", 6)
+    if arn.len() < 6 { fail general("Provided ARN: $whose must be of the format: arn:partition:service:region:account:resource") }
+    let own = wanted(output, "accessToken")?
+    for name in ["accessKeyId", "secretAccessKey", "sessionToken"] { let _ = wanted(own, name)? }
+    let out = Dict.new()
+    out.push("accessToken", login_access(output, text_of(arn[4])))
+    out.push("tokenType", wanted(output, "tokenType")?)
+    out.push("clientId", text_of(client))
+    out.push("refreshToken", wanted(output, "refreshToken")?)
+    out.push("idToken", .Str(id))
+    out.push("dpopKey", .Str(key.pem()))
+    (out, whose, claims)
+}
+
+pub fn console_login(root: Table, a: Asks, signs_up: bool, mut top: Top) -> u8 needs { World } fails { Stop } {
+    let port = redirect_port(a)?
+    let f = SignIn { profile: top.s.asked_profile() ?? "default", typist: Typist {}, signs_up }
+    let place = f.start_region(root, top)?
+    let profile = f.profile.clone()
+    let new = !top.s.profiles.has(profile)
+    if new { top.s.profiles.push(profile, .Map(Dict.new())) }
+    let own = top.s.profiles.copy_of(profile)
+    let other = other_keys(own)
+    if other != "" { fail bad_config("Profile '$profile' is already configured with $other credentials.\n\nYou may run 'aws ${a.command} --profile new-profile-name' to create a new profile with the specified name. Otherwise you must first manually remove the existing credentials from '$profile'.\n") }
+    let g = Globals { sign: false, endpoint: top.g.endpoint.clone(), times: top.g.times.clone() }
+    let c = Client.open(root, service_number(root, "signin") ?? 0, top.s, g, .Some(place.clone()), Lender.none())?
+    let (token, whose, claims) = if a.is("remote") { f.token(mut c, .None)? } else {
+        let ear = Ear.open(port)?
+        let got = try f.token(mut c, .Some(ear))
+        ear.close()
+        got?
+    }
+    if own.get("login_session").is_some() && own.str_of("login_session") != whose {
+        if !f.typist.yes("\nProfile $profile is already configured to use session ${own.str_of("login_session")}. Do you want to overwrite it to use $whose instead? (y/n): ")? { return 0 }
+    }
+    // A token is renewed where it is from, unless that is an address of its own.
+    if c.endpoint.is_none() { token.push("signInRegion", text_of(place)) }
+    keep(login_dir(), login_file(whose), .Map(token))
+    let values = Dict.new()
+    values.push("login_session", text_of(whose))
+    if f.kept_region(root, own, place, claims.str_of("aws_home_region")) is .Some(r) { if r != "" { values.push("region", text_of(r)) } }
+    update_config(expand_user(config_path()), if profile == "default" { "default" } else { "profile $profile" }, values)?
+    print("\nUpdated profile $profile to use $whose credentials.\n")
+    if profile != "default" { print("Use \"--profile $profile\" to use the new credentials, such as \"aws sts get-caller-identity --profile $profile\"\n") }
+    if new { toolkit_hint(root, .Some(place), top)? }
+    0
+}
+
+/// `aws logout`: forgets the keys of a profile's session, or of all of them.
+pub fn console_logout(a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let dir = login_dir()
+    if a.is("all") {
+        let gone: u64 = 0
+        for e in std.sys.Fs.list(dir) ?? [] {
+            let path = "$dir/${e.name}"
+            let v = try { parse_json(std.sys.Fs.read_text(path)?)? } catch { _ => continue }
+            if !(v is .Map(_) | .Null) { fail general("'${bare_type(v)}' object has no attribute 'get'") }
+            if v.copy_of("accessToken").get("accessKeyId").is_none() { continue }
+            try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, .. } => fail file_error(kind, path) }
+            gone += 1
+        }
+        print(if gone == 0 { "No cached login session tokens found.\n" } else { "Removed $gone cached login credential${if gone == 1 { "" } else { "s" }}. Note, any local developer tools that have already loaded access tokens may continue to use them until their expiration. Access tokens expire in 15 minutes.\n" })
+        return 0
+    }
+    if top.s.broken is .Some(why) { fail general(why) }
+    if top.s.credentials_broken is .Some(why) { fail general(why) }
+    let profile = top.s.asked_profile() ?? "default"
+    let own = top.s.profiles.copy_of(profile)
+    if own.get("login_session").is_none() { warn("warning: no login session found for profile '$profile'\n"); return 0 }
+    let path = "$dir/${login_file(own.str_of("login_session"))}.json"
+    if std.sys.Fs.exists(path) ?? false { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, .. } => fail file_error(kind, path) } }
+    print("Removed cached login credentials for profile '$profile'. Note, any local developer tools that have already loaded the access token may continue to use it until its expiration. Access tokens expire in 15 minutes.\n")
+    0
+}

@@ -3,23 +3,37 @@ namespace aws
 
 /// `base64.b64decode(text)`, which skips what is not base64. `None` when the padding is wrong.
 pub fn lenient_base64(text: str) -> Option<Vec<u8>> {
-    let kept: str = ""
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    let count: u64 = 0
     let pads: u64 = 0
     for i in 0..text.len() {
         let b = text.byte(i)
         if b == '=' {
+            // What comes after the padding still counts, since Python 3.14.
             pads += 1
-            if kept.len() % 4 >= 2 && kept.len() % 4 + pads >= 4 { break }
             continue
         }
         if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '+' || b == '/') { continue }
         pads = 0
-        std.text.push_byte(mut kept, b)
+        count += 1
+        held = (held << 6 | (if b >= 'a' { b - 'a' + 26 } else if b >= 'A' { b - 'A' } else if b == '+' { 62 } else if b == '/' { 63 } else { b - '0' + 52 }).to_u32()) & 0xFFFFFF
+        if count % 4 == 0 { out.push((held >> 16).to_u8()); out.push((held >> 8 & 255).to_u8()); out.push((held & 255).to_u8()) }
     }
-    let over = kept.len() % 4
+    let over = count % 4
     if over == 1 || over != 0 && over + pads < 4 { return .None }
-    if over != 0 { for _ in over..4 { kept.push("=") } }
-    (try std.enc.base64_decode_vec(kept, .Standard)).ok()
+    // Bits that are left over in the last character don't matter.
+    if over == 2 { out.push((held >> 4 & 255).to_u8()) }
+    if over == 3 { out.push((held >> 10 & 255).to_u8()); out.push((held >> 2 & 255).to_u8()) }
+    .Some(out)
+}
+
+/// `base64.b64decode`: the bytes, or why not.
+pub fn python_base64(text: str) -> Result<Vec<u8>, str> {
+    if lenient_base64(text) is .Some(b) { return .Ok(b) }
+    let n: u64 = 0
+    for i in 0..text.len() { let b = text.byte(i); if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '+' || b == '/' { n += 1 } }
+    .Err(if n % 4 == 1 { "Invalid base64-encoded string: number of data characters ($n) cannot be 1 more than a multiple of 4" } else { "Incorrect padding" })
 }
 
 /// Blobs that came as text, out of their base64.
@@ -327,7 +341,7 @@ priv const REGION_HELP: str = "You can fix this issue by explicitly providing th
 
 /// S3's errors, with what to do of them.
 pub fn helpful(mut f: Fault) fails { Stop } {
-    if f.more.get("Message") is .Some(m) && m.is_null() { fail general("argument of type 'NoneType' is not iterable") }
+    if f.more.get("Message") is .Some(m) && m.is_null() { fail general("argument of type 'NoneType' is not a container or iterable") }
     if f.message.contains("Please use AWS4-HMAC-SHA256") {
         f.message = "You are attempting to operate on a bucket in a region that requires Signature Version 4.  $REGION_HELP"
     } else if f.code == "PermanentRedirect" {

@@ -1,0 +1,30 @@
+/// The commands of agents: which there are, and what runs each.
+namespace aws
+
+pub fn agents_has(command: str) -> bool {
+    match command {
+        "agent-toolkit add-skill" | "agent-toolkit list-installed-skills" | "agent-toolkit remove-skill" | "agent-toolkit update-skill"
+        | "agent-toolkit check-skill-updates" | "agent-toolkit get-skill-file" | "configure agent-toolkit"
+        | "agent-registry list-skills" | "agent-registry install-skill" | "agent-registry uninstall-skill" | "agent-registry sign-out"
+        | "lambda-web deploy" => true
+        _ => false
+    }
+}
+
+pub fn agents_run(root: Table, service: u64, a: Asks, mut top: Top) -> u8 needs { World } fails { Stop } {
+    match a.command {
+        "agent-toolkit add-skill" => add_skill(root, a, top)?
+        "agent-toolkit list-installed-skills" => list_installed_skills(a, top)?
+        "agent-toolkit remove-skill" => remove_skill(a)?
+        "agent-toolkit update-skill" => update_skill(root, a, top)?
+        "agent-toolkit check-skill-updates" => check_skill_updates(root, a, top)?
+        "agent-toolkit get-skill-file" => get_skill_file(root, a, top)?
+        "configure agent-toolkit" => configure_toolkit(root, a.is("yes"), a.is("no_auto_update"), .None, top, mut Typist {})?
+        "agent-registry list-skills" => registry_list(root, service, a, top)?
+        "agent-registry install-skill" => registry_install(root, service, a, top)?
+        "agent-registry uninstall-skill" => registry_uninstall(a)?
+        "agent-registry sign-out" => registry_sign_out(root, service, a, top)?
+        "lambda-web deploy" => lambda_web_deploy(root, service, a, top)?
+        _ => fail unsupported("The command ${a.command}")
+    }
+}

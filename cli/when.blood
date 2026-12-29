@@ -13,6 +13,9 @@ pub struct When {
 /// Seconds since 1970; a time of no known place is UTC.
 pub fn When.epoch(w: When) -> i64 { w.wall - (w.offset ?? 0) }
 
+/// Seconds since 1970, in digits, with the part of a second where there is one.
+pub fn When.stamp(w: When) -> str { if w.micros == 0 { "${w.epoch()}" } else { py_float((w.epoch() * 1_000_000 + w.micros.to_i64()).to_f64() / 1_000_000.0) } }
+
 @derive(Copy)
 priv struct Civil { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, weekday: i64 }
 

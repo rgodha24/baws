@@ -1,0 +1,367 @@
+/// `aws codeartifact login`: sets a tool up to use a repository.
+namespace aws
+
+priv struct ToolLogin { tool: str, token: str, ends: When, url: str, domain: str, repository: str, space: Option<str>, dry: bool }
+
+/// The URL of a repository in parts, `//host/path` and what is before it.
+priv fn ToolLogin.place(t: ToolLogin) -> str { let u = split_url(t.url); "//${u.authority}${u.path}" }
+
+/// Runs a program and takes what it says; `None` where there is no such program.
+priv fn run_tool(words: Vec<str>) -> Option<std.sys.Output> needs { World } fails { Stop } {
+    let c = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut c, words[i]) }
+    match move try std.sys.Process.run_status(c) {
+        .Ok(o) => .Some(o)
+        .Err(e) => if e.kind == .NotFound { .None } else { fail general("${os_error(e.kind)}: ${py_repr(words[0])}") }
+    }
+}
+
+priv const SIGNALS: [str; 31] = ["HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS"]
+
+/// `str(CalledProcessError)`, or nothing when the program went well.
+priv fn tool_failure(words: Vec<str>, o: std.sys.Output) -> Option<str> {
+    let how = match o.status {
+        .Code { code } => if code == 0 { return .None } else { "returned non-zero exit status $code." }
+        .Signal { number } => if number >= 1 && number <= 31 { "died with <Signals.SIG${SIGNALS[number.to_u64() - 1]}: $number>." } else { "died with unknown signal $number." }
+        .Unknown => "returned non-zero exit status 1."
+    }
+    let all: Vec<V> = []
+    for w in words { all.push(text_of(w)) }
+    .Some("Command '${py_show(.List(all))}' $how")
+}
+
+/// Runs a command that sets something, and fails as it does, the token left out.
+priv fn ToolLogin.set(t: ToolLogin, words: Vec<str>, forgive: bool) needs { World } fails { Stop } {
+    let o = run_tool(words)? ?? { fail general("${t.tool} was not found. Please verify installation.") }
+    if tool_failure(words, o) is .Some(why) {
+        if forgive { return }
+        fail general("${if t.token == "" { why } else { why.replace(t.token, "******") }} Stderr from command:\n${o.stderr}")
+    }
+}
+
+/// How long there is from now to `ends`, the two greatest units that follow each other.
+priv fn time_left(ends: When, now: When) -> str {
+    let (a, b) = (civil(ends.epoch()), civil(now.epoch()))
+    let months = (a.year - b.year) * 12 + a.month - b.month
+    let target = ends.epoch() * 1_000_000 + ends.micros.to_i64()
+    let start = now.epoch() * 1_000_000 + now.micros.to_i64()
+    if target < start { while months_after(start, months) < target && months < 0 { months += 1 }; while months_after(start, months) < target { months += 1 } }
+    else { while months_after(start, months) > target { months -= 1 } }
+    if target < start { return "" }
+    let rest = (target - months_after(start, months)) / 1_000_000
+    // Half a minute more, so that what is cut off doesn't show.
+    let minutes = rest / 60 % 60 + (if rest % 60 + 30 > 59 { 1 } else { 0 })
+    let hours = rest / 3600 % 24 + minutes / 60
+    let days = rest / 86400 + hours / 24
+    let parts: [i64; 5] = [months / 12, months % 12, days, hours % 24, minutes % 60]
+    let names: [str; 5] = ["year", "month", "day", "hour", "minute"]
+    let out: Vec<str> = []
+    let before = false
+    for i in 0..5u64 {
+        if parts[i] > 0 {
+            if before { out.push("and") }
+            out.push("${parts[i]}")
+            out.push(if parts[i] == 1 { names[i].clone() } else { "${names[i]}s" })
+        }
+        if before { break }
+        before = parts[i] > 0
+    }
+    std.text.join(out, " ")
+}
+
+/// The same time of the day `months` later, in microseconds; the last day of a month that is too short.
+priv fn months_after(at: i64, months: i64) -> i64 {
+    let seconds = floor_div(at, 1_000_000)
+    let c = civil(seconds)
+    let n = c.year * 12 + c.month - 1 + months
+    let (year, month) = (floor_div(n, 12), n - floor_div(n, 12) * 12 + 1)
+    let day = std.num.min(c.day, last_day(year, month))
+    (days_of(year, month, day) * 86400 + c.hour * 3600 + c.minute * 60 + c.second) * 1_000_000 + at - seconds * 1_000_000
+}
+
+priv fn ToolLogin.done(t: ToolLogin, tool: str) needs { World } {
+    let now = std.sys.Clock.wall().ns
+    let left = time_left(t.ends, When { wall: now / 1_000_000_000, micros: (now % 1_000_000_000 / 1000).to_u32() })
+    print("Successfully configured $tool to use AWS CodeArtifact repository ${t.url} \nLogin expires in $left at ${t.ends.iso().replace("T", " ")}\n")
+}
+
+/// Runs the commands, or only says them.
+priv fn ToolLogin.run(t: ToolLogin, commands: Vec<Vec<str>>) needs { World } fails { Stop } {
+    if t.dry { for c in commands { print("${std.text.join(c, " ")}\n\n") }; return }
+    for c in commands {
+        let forgive = false
+        if t.tool == "npm" { for w in c { if w.contains("always-auth") { forgive = true } } }
+        t.set(c, forgive)?
+    }
+    t.done(t.tool)
+}
+
+/// Makes a file that only its owner can read.
+priv fn write_new_owned(path: str, text: str, how: std.sys.OpenHow) needs { World } fails { Stop } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+}
+
+priv fn with_line(text: str, line: str) -> str { "$text${if text.ends_with("\n") { "" } else { "\n" }}$line\n" }
+
+/// Goes over the blanks at `at`; `None` where there is none.
+priv fn netrc_blanks(s: str, at: u64) -> Option<u64> { let i = at; while i < s.len() && is_blank_byte(s.byte(i)) { i += 1 }; if i > at { .Some(i) } else { .None } }
+
+priv fn past_word(s: str, at: u64) -> Option<u64> { let i = at; while i < s.len() && !is_blank_byte(s.byte(i)) { i += 1 }; if i > at { .Some(i) } else { .None } }
+
+priv fn is_blank_byte(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 || b >= 28 && b <= 31 }
+
+/// Where the password begins and ends of the entry of `host` that is at `at`.
+priv fn netrc_entry(s: str, at: u64, host: str) -> Option<(u64, u64)> {
+    if !s[at..].starts_with("machine") || at > 0 && (is_word(s.byte(at - 1).to_u32()) || s.byte(at - 1) == '_' || s.byte(at - 1) >= 128) { return .None }
+    let i = netrc_blanks(s, at + 7)?
+    for word in [host.clone(), "login", "", "password"] {
+        if word == "" { i = past_word(s, i)? } else { if !s[i..].starts_with(word) { return .None }; i += word.len() }
+        i = netrc_blanks(s, i)?
+    }
+    .Some((i, past_word(s, i)?))
+}
+
+priv fn ToolLogin.swift(t: ToolLogin) needs { World } fails { Stop } {
+    let set: Vec<str> = ["swift", "package-registry", "set", t.url.clone()]
+    if t.space is .Some(n) {
+        let good = n.len() > 0 && n.len() < 40 && is_word(n.byte(0).to_u32())
+        for i in 0..n.len() { let b = n.byte(i); if !(is_word(b.to_u32()) || b == '-' && i + 1 < n.len() && is_word(n.byte(i + 1).to_u32())) { good = false } }
+        if !good { fail general("Invalid scope name, scope must contain URL-safe characters, no leading dots or underscores and no more than 39 characters") }
+        set.push("--scope")
+        set.push(n.clone())
+    }
+    let enter: Vec<str> = ["swift", "package-registry", "login", "${t.url}login"]
+    if std.os.linux() {
+        let host = std.text.lower(split_url(t.url).authority)
+        if (try host.rfind("@")).ok() is .Some(p) { host = "${host[p + 1..]}" }
+        host = "${host[..host.find(":") ?? host.len()]}"
+        let entry = "machine $host login token password ${t.token}"
+        let path = join_path(expand_user("~"), ".netrc")
+        if t.dry { print("Dryrun mode is enabled, not writing to netrc.\nThe following line would have been written to $path:\n\n$entry\n\nAnd would have run the following commands:\n\n") }
+        else if !is_file(path) {
+            let dir = split_path(path).0
+            if !is_dir(dir) { let _ = try std.sys.Fs.make_dir_all(dir) }
+            write_new_owned(path, "$entry\n", .Truncate)?
+        } else {
+            let text = read_text_file(path)?
+            let made: str = ""
+            let (at, kept): (u64, u64) = (0, 0)
+            while at < text.len() {
+                if text.byte(at) == 'm' { if netrc_entry(text, at, host) is .Some(e) { made.push(text[kept..e.0]); made.push(t.token); at = e.1; kept = at; continue } }
+                at += 1
+            }
+            made.push(text[kept..])
+            write_owned(path, std.bytes.of_str(if made == text { with_line(made, entry) } else { made }))?
+        }
+    } else { enter.push("--token"); enter.push(t.token.clone()) }
+    t.run([set, enter])?
+}
+
+priv fn ToolLogin.npm(t: ToolLogin) needs { World } fails { Stop } {
+    let registry: str = "registry"
+    if t.space is .Some(n) {
+        let scope = if n.starts_with("@") { n.clone() } else { "@$n" }
+        let b: u8 = if scope.len() > 1 { scope.byte(1) } else { 0 }
+        if !(b >= 'a' && b <= 'z' || is_digit(b) || b == '-' || b == '~') { fail general("Invalid scope name, scope must contain URL-safe characters, no leading dots or underscores") }
+        registry = "$scope:registry"
+    }
+    let place = t.place()
+    if !t.dry {
+        let own = Vars.var("NPM_CONFIG_USERCONFIG") ?? ""
+        let path = if own != "" { expand_user(own) } else { join_path(expand_user("~"), ".npmrc") }
+        let key = "$place:_authToken="
+        let entry = "$key${t.token}"
+        let dir = split_path(path).0
+        if !is_file(path) {
+            if dir != "" { try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(dir)}") } }
+            write_new_owned(path, "$entry\n", .Truncate)?
+        } else {
+            let text = read_text_file(path)?
+            let lines: Vec<str> = []
+            let found = false
+            for l in text.split("\n") { if l.starts_with(key) { found = true; lines.push(entry.clone()) } else { lines.push(l.clone()) } }
+            let some = std.sys.Random.bytes(8) ?? []
+            let part = join_path(if dir == "" { "." } else { dir }, ".npmrc.tmp.${std.enc.hex_str(some)}")
+            write_new_owned(part, if found { std.text.join(lines, "\n") } else { with_line(text, entry) }, .CreateNew)?
+            try { std.sys.Fs.rename(part, path)? } catch { std.sys.IoError { kind, .. } => { let _ = try std.sys.Fs.remove(part); fail general("${os_error(kind)}: ${py_repr(part)} -> ${py_repr(path)}") } }
+        }
+    }
+    t.run([["npm", "config", "set", registry, t.url.clone()], ["npm", "config", "set", "$place:always-auth", "true"]])?
+}
+
+/// `s.strip()`.
+priv fn stripped(s: str) -> str {
+    let (from, end): (u64, u64) = (0, s.len())
+    while from < end && is_blank_byte(s.byte(from)) { from += 1 }
+    while end > from && is_blank_byte(s.byte(end - 1)) { end -= 1 }
+    "${s[from..end]}"
+}
+
+/// The name of a source in a line like `1.  nuget.org [Enabled]`.
+priv fn nuget_source(line: str) -> Option<str> {
+    let i: u64 = 0
+    while i < line.len() && is_digit(line.byte(i)) { i += 1 }
+    if i == 0 || i + 2 > line.len() || line.byte(i) != '.' || !is_blank_byte(line.byte(i + 1)) { return .None }
+    let from = i + 2
+    let at = line.len()
+    while at > from + 1 {
+        at -= 1
+        if line.byte(at) == '[' && is_blank_byte(line.byte(at - 1)) && at - 1 > from && line[at..].contains("]") { return .Some(stripped("${line[from..at - 1]}")) }
+    }
+    .None
+}
+
+priv fn ToolLogin.nuget(t: ToolLogin) needs { World } fails { Stop } {
+    let list: Vec<str> = if t.tool == "nuget" { ["nuget", "sources", "list", "-format", "detailed"] } else { ["dotnet", "nuget", "list", "source", "--format", "detailed"] }
+    let o = run_tool(list)? ?? { fail general("${t.tool} was not found. Please verify installation.") }
+    if tool_failure(list, o) is .Some(why) { fail general(why) }
+    let lines: Vec<str> = []
+    for l in o.stdout.replace("\r\n", "\n").replace("\r", "\n").split("\n") { let own = stripped(l); if own != "" { lines.push(own) } }
+    let known = Dict.new()
+    for i in 0..lines.len() {
+        if nuget_source(lines[i]) is .Some(name) { if i + 1 >= lines.len() { fail general("list index out of range") }; known.set(name, text_of(lines[i + 1])) }
+    }
+    let url = "${t.url}v3/index.json"
+    let name = "${t.domain}/${t.repository}"
+    let there = known.has(name)
+    for i in 0..known.len() { if py_str(known.values[i]) == url { name = known.keys[i].clone(); there = true; break } }
+    let what: str = if there { "update" } else { "add" }
+    let c: Vec<str> = if t.tool == "nuget" { ["nuget", "sources", what, "-name", name.clone(), "-source", url, "-username", "aws", "-password", t.token.clone()] }
+        else if there { ["dotnet", "nuget", what, "source", name.clone(), "--source", url, "--username", "aws", "--password", t.token.clone(), "--store-password-in-clear-text"] }
+        else { ["dotnet", "nuget", what, "source", url, "--name", name.clone(), "--username", "aws", "--password", t.token.clone(), "--store-password-in-clear-text"] }
+    if t.dry { print("${std.text.join(c, " ")}\n"); return }
+    match try t.set(c, false) { .Ok(_) => {}, .Err(e) => { if e.text.contains(" Stderr from command:\n") { print("Failed to update the NuGet.Config\n") }; fail e } }
+    print(if there { "Updated source $name in the NuGet.Config\n" } else { "Added source $name to the user level NuGet.Config\n" })
+    t.done("nuget")
+}
+
+/// What Python's `RawConfigParser` has of a file.
+priv struct IniFile { names: Vec<str>, parts: Vec<Dict> }
+
+priv fn IniFile.at(i: IniFile, name: str) -> Option<u64> { for k in 0..i.names.len() { if i.names[k] == name { return .Some(k) } }; .None }
+
+priv fn python_ini(text: str, path: str) -> IniFile fails { Stop } {
+    // The first is what the others fall back on.
+    let out = IniFile { names: ["DEFAULT"], parts: [Dict.new()] }
+    let part: Option<u64> = .None
+    let option: Option<str> = .None
+    let given: Vec<str> = []
+    let wrong: str = ""
+    let deep: u64 = 0
+    let lines = text.split("\n")
+    for n in 1..lines.len() + 1 {
+        let raw = lines[n - 1].clone()
+        if n == lines.len() && raw == "" { break }
+        if n < lines.len() { raw.push("\n") }
+        let own = stripped(raw)
+        if own == "" || own.starts_with("#") || own.starts_with(";") {
+            if own == "" && part is .Some(p) && option is .Some(o) && o != "" { out.parts[p].set(o, .Str("${py_str(out.parts[p].copy_of(o))}\n")) }
+            continue
+        }
+        let indent: u64 = 0
+        while is_blank_byte(raw.byte(indent)) { indent += 1 }
+        if part is .Some(p) && option is .Some(o) && o != "" && indent > deep { out.parts[p].set(o, .Str("${py_str(out.parts[p].copy_of(o))}\n$own")); continue }
+        deep = indent
+        let close = own.rfind("]") ?? 0
+        if own.starts_with("[") && close > 1 {
+            let name = "${own[1..close]}"
+            option = .None
+            if name == "DEFAULT" { part = .Some(0); continue }
+            if out.at(name) is .Some(_) { fail general("While reading from ${py_repr(path)} [line ${if n < 10 { " " } else { "" }}$n]: section ${py_repr(name)} already exists") }
+            out.names.push(name)
+            out.parts.push(Dict.new())
+            part = .Some(out.names.len() - 1)
+            continue
+        }
+        let p = part ?? { fail general("File contains no section headers.\nfile: ${py_repr(path)}, line: $n\n${py_repr(raw)}") }
+        let cut = own.len()
+        for i in 0..own.len() { if own.byte(i) == '=' || own.byte(i) == ':' { cut = i; break } }
+        if cut == own.len() || cut == 0 { wrong.push("\n\t[line ${if n < 10 { " " } else { "" }}$n]: ${py_repr(raw)}") }
+        if cut == own.len() { continue }
+        let key = std.text.lower(stripped("${own[..cut]}"))
+        let mark = "${out.names[p]}\n$key"
+        if given.contains(mark) { fail general("While reading from ${py_repr(path)} [line ${if n < 10 { " " } else { "" }}$n]: option ${py_repr(key)} in section ${py_repr(out.names[p])} already exists") }
+        given.push(mark)
+        out.parts[p].set(key, .Str(stripped("${own[cut + 1..]}")))
+        option = .Some(key)
+    }
+    if wrong != "" { fail general("Source contains parsing errors: ${py_repr(path)}$wrong") }
+    for p in 0..out.parts.len() { for i in 0..out.parts[p].len() { let v = py_str(out.parts[p].values[i]); let end = v.len(); while end > 0 && is_blank_byte(v.byte(end - 1)) { end -= 1 }; out.parts[p].values[i] = .Str("${v[..end]}") } }
+    out
+}
+
+priv fn IniFile.text(f: IniFile) -> str {
+    let out: str = ""
+    for p in 0..f.names.len() {
+        if p == 0 && f.parts[0].len() == 0 { continue }
+        out.push("[${f.names[p]}]\n")
+        for i in 0..f.parts[p].len() { out.push("${f.parts[p].keys[i]} = ${py_str(f.parts[p].values[i]).replace("\n", "\n\t")}\n") }
+        out.push("\n")
+    }
+    out
+}
+
+/// What `.pypirc` is to be, from what it is.
+priv fn ToolLogin.pypirc(t: ToolLogin, path: str) -> str needs { World } fails { Stop } {
+    let usual = "[distutils]\nindex-servers=\n    pypi\n    codeartifact\n\n[codeartifact]\nrepository: ${t.url}\nusername: aws\npassword: ${t.token}"
+    if !is_file(path) && !is_dir(path) { return python_ini(usual, "<string>")?.text() }
+    let f = python_ini(if is_file(path) { read_text_file(path)? } else { "" }, path)?
+    let d = f.at("distutils") ?? { fail general("No section: 'distutils'") }
+    if !f.parts[d].has("index-servers") && !f.parts[0].has("index-servers") { fail general("No option 'index-servers' in section: 'distutils'") }
+    let said = py_str(if f.parts[d].has("index-servers") { f.parts[d].copy_of("index-servers") } else { f.parts[0].copy_of("index-servers") })
+    let servers: Vec<str> = []
+    for s in said.split("\n") { if stripped(s) != "" { servers.push(stripped(s)) } }
+    if !servers.contains("codeartifact") { servers.push("codeartifact"); f.parts[d].set("index-servers", .Str("\n${std.text.join(servers, "\n")}")) }
+    if f.at("codeartifact").is_none() { f.names.push("codeartifact"); f.parts.push(Dict.new()) }
+    let c = f.at("codeartifact") ?? 0
+    f.parts[c].set("repository", text_of(t.url))
+    f.parts[c].set("username", .Str("aws"))
+    f.parts[c].set("password", text_of(t.token))
+    f.text()
+}
+
+priv fn ToolLogin.twine(t: ToolLogin) needs { World } fails { Stop } {
+    // The reference takes the namespace for the path, and only one that is empty gets this far.
+    let path = if t.space.is_some() { "" } else { join_path(expand_user("~"), ".pypirc") }
+    let text = match try t.pypirc(path) { .Ok(s) => s, .Err(e) => { print("$path is in an invalid state.\n"); fail e } }
+    if t.dry { print("Dryrun mode is enabled, not writing to pypirc.\n$path would have been set to the following:\n\n$text\n"); return }
+    write_owned(path, std.bytes.of_str(text))?
+    t.done("twine")
+}
+
+pub fn codeartifact_login(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let tool = std.text.lower(a.text("tool") ?? "")
+    let c = client_for(root, service, top)?
+    let own = Dict.new()
+    own.push("domain", a.values.copy_of("domain"))
+    if a.is("domain_owner") { own.push("domainOwner", a.values.copy_of("domain_owner")) }
+    let ask = own.clone()
+    if a.is("duration_seconds") { ask.push("durationSeconds", a.values.copy_of("duration_seconds")) }
+    let got = c.must(c.op_named("GetAuthorizationToken"), .Map(ask), .None)?
+    let more = Dict.new()
+    more.push("domain", a.values.copy_of("domain"))
+    more.push("repository", a.values.copy_of("repository"))
+    more.push("format", .Str(match tool { "dotnet" => "nuget", "pip" | "twine" => "pypi", _ => tool.clone() }))
+    if a.is("endpoint_type") { more.push("endpointType", a.values.copy_of("endpoint_type")) }
+    if a.is("domain_owner") { more.push("domainOwner", a.values.copy_of("domain_owner")) }
+    let place = c.must(c.op_named("GetRepositoryEndpoint"), .Map(more), .None)?
+    if place.get("repositoryEndpoint").is_none() { fail general("'repositoryEndpoint'") }
+    let space = a.text("namespace")
+    if tool != "swift" && tool != "npm" && a.is("namespace") { fail general("Argument --namespace is not supported for $tool") }
+    for k in ["authorizationToken", "expiration"] { if got.get(k).is_none() { fail general("'$k'") } }
+    let ends = when_of(got.copy_of("expiration")) ?? { fail general("Invalid timestamp \"${got.str_of("expiration")}\": Unknown string format: ${got.str_of("expiration")}") }
+    let t = ToolLogin { tool: tool.clone(), token: got.str_of("authorizationToken"), ends, url: place.str_of("repositoryEndpoint"), domain: a.text("domain") ?? "", repository: a.text("repository") ?? "", space, dry: a.is("dry_run") }
+    match tool {
+        "swift" => t.swift()?
+        "npm" => t.npm()?
+        "pip" => { let u = split_url(t.url); t.run([["pip", "config", "set", "global.index-url", "${u.scheme}://aws:${t.token}@${u.authority}${u.path}simple/"]])? }
+        "twine" => t.twine()?
+        _ => t.nuget()?
+    }
+    0
+}

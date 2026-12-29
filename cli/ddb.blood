@@ -1,0 +1,220 @@
+/// `aws ddb select` and `put`.
+namespace aws
+
+/// Adds an expression to a call, and says how many placeholders it took.
+priv fn add_expression(mut d: Dict, name: str, words: V, from: u64, mut bad: Vec<str>) -> u64 fails { Stop } {
+    let all: Vec<str> = []
+    if words is .List(l) { for w in l { all.push(py_str(w)) } } else { all.push(py_str(words)) }
+    let e = ddb_expression(std.text.join(all, " "), from)?
+    bad.append_cloned(e.bad)
+    d.push(name, text_of(e.text))
+    for (key, more) in [("ExpressionAttributeNames", e.names), ("ExpressionAttributeValues", e.values)] {
+        if more.len() == 0 { continue }
+        let own = match d.copy_of(key) { .Map(m) => m.clone(), _ => Dict.new() }
+        for i in 0..more.len() { own.set(more.keys[i], more.values[i].clone()) }
+        d.set(key, .Map(own))
+    }
+    e.count
+}
+
+priv fn ddb_bytes(v: V) -> Vec<u8> { match v { .Bytes(b) => b.clone(), _ => lenient_base64(py_str(v)) ?? [] } }
+
+priv fn kept_number(v: V) -> Decimal fails { Stop } { let d = Decimal.read(py_str(v)) ?? { fail general("[<class 'decimal.ConversionSyntax'>]") }; d.kept()? }
+
+/// `TypeDeserializer.deserialize`, as [[yaml_of_items]] writes it: a map that is ordered is a set, whose numbers and bytes are marked.
+priv fn from_wire(v: V) -> V fails { Stop } {
+    let d = match v { .Map(m) => m.clone(), .Null => Dict.new(), _ => fail general("'${type_name(v)}' object has no attribute 'keys'") }
+    if d.len() == 0 { fail general("Value must be a nonempty dictionary whose key is a valid dynamodb type.") }
+    let own = d.values[0].clone()
+    match d.keys[0] {
+        "NULL" => .Null
+        "BOOL" | "S" => own
+        "N" => if Decimal.read(py_str(own)).is_none() { .Num("NaN") } else { .Num(kept_number(own)?.text()) }
+        "B" => .Bytes(ddb_bytes(own))
+        "L" => { let out: Vec<V> = []; if own is .List(l) { for x in l { out.push(from_wire(x)?) } }; .List(out) }
+        "M" => { let out = Dict.new(); if own is .Map(m) { for i in 0..m.len() { out.push(m.keys[i], from_wire(m.values[i])?) } }; .Map(out) }
+        kind => {
+            let l: Vec<V> = match own { .List(l) => l.clone(), _ => [] }
+            let out = Dict.new()
+            out.ordered = true
+            if kind == "NS" {
+                let all: Vec<Decimal> = []
+                for x in l {
+                    let n = kept_number(x)?
+                    let (at, known) = (all.len(), false)
+                    for i in 0..all.len() { if all[i].same(n) { known = true }; if at == all.len() && n.less(all[i]) { at = i } }
+                    if !known { let _ = try all.insert(at, n) }
+                }
+                for n in all { out.push(n.text(), .Num("")) }
+            } else {
+                let all: Vec<str> = []
+                for x in l { let s = if kind == "BS" { to_base64(ddb_bytes(x)) } else { py_str(x) }; if !all.contains(s) { all.push(s) } }
+                if kind == "SS" { all.sort_by { a, b => a.cmp(b) } }
+                for s in all { out.push(s, if kind == "BS" { .Bytes([]) } else { .Null }) }
+            }
+            .Map(out)
+        }
+    }
+}
+
+priv fn items_from_wire(v: V) -> V fails { Stop } {
+    let .Map(d) = v else { return v.clone() }
+    let out = Dict.new()
+    for i in 0..d.len() { out.push(d.keys[i], from_wire(d.values[i])?) }
+    .Map(out)
+}
+
+pub fn ddb_select(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service_number(root, "dynamodb") ?? 0, top)?
+    if asked(top.values, "output") is .Some(o) { if o != "yaml" { fail bad_params("$o output format is not supported for ddb commands") } }
+    let query = a.is("key_condition")
+    let paging = Dict.new()
+    let used: Vec<str> = []
+    for (name, key) in [("starting_token", "StartingToken"), ("page_size", "PageSize"), ("max_items", "MaxItems")] {
+        if a.is(name) { paging.push(key, a.values.copy_of(name)); used.push("--${name.replace("_", "-")}") }
+    }
+    if !top.paginate && used.len() > 0 { fail bad_params("Cannot specify --no-paginate along with pagination arguments: ${std.text.join(used, ", ")}") }
+    let d = Dict.new()
+    d.push("TableName", a.values.copy_of("table_name"))
+    d.push("ConsistentRead", .Bool(a.is("consistent_read")))
+    let index = a.values.copy_of("index_name")
+    if !index.is_null() { d.push("IndexName", index.clone()) }
+    let count: u64 = 0
+    let bad: Vec<str> = []
+    for (name, key) in [("projection", "ProjectionExpression"), ("filter", "FilterExpression"), ("key_condition", "KeyConditionExpression")] {
+        let words = a.values.copy_of(name)
+        if !words.is_null() { count += add_expression(mut d, key, words, count, mut bad)? }
+    }
+    if a.text("attributes") is .Some(s) { d.push("Select", .Str(match s { "ALL" => "ALL_ATTRIBUTES", "ALL_PROJECTED" => "ALL_PROJECTED_ATTRIBUTES", _ => s.clone() })) }
+    d.push("ReturnConsumedCapacity", .Str(if !a.is("return_consumed_capacity") { "NONE" } else if index.is_null() { "TOTAL" } else { "INDEXES" }))
+    refuse(bad)?
+    let op = c.op_named(if query { "Query" } else { "Scan" })
+    let got = if top.paginate { let w = Walk.open(move c, op, d, paging)?; w.whole()? } else { c.must(op, .Map(d), .None)? }
+    let out = match got { .Map(m) => m.clone(), _ => Dict.new() }
+    if out.has("ConsumedCapacity") && out.copy_of("ConsumedCapacity").is_null() { let _ = out.take("ConsumedCapacity") }
+    if out.copy_of("Items") is .List(l) { let own: Vec<V> = []; for x in l { own.push(items_from_wire(x)?) }; out.set("Items", .List(own)) }
+    if out.copy_of("LastEvaluatedKey") is .Map(m) { out.set("LastEvaluatedKey", items_from_wire(.Map(m.clone()))?) }
+    let shown = searched(top, .Map(out))?
+    match shown {
+        .Map(m) => if m.len() > 0 { put(top, yaml_of_items(shown))? }
+        .List(_) | .Bytes(_) => put(top, yaml_of_items(shown))?
+        .Num(n) => put(top, "$n\n")?
+        _ => put(top, "${json_text(shown, Style { indent: 0 })}\n")?
+    }
+    0
+}
+
+/// A value of a document that is read, as a table takes it. What is wrong with its keys goes to `bad`; an `item` is the map of one, without its type.
+priv fn to_table(h: Heap, at: u64, path: str, item: bool, mut bad: Vec<str>) -> DdbValue fails { Stop } {
+    match h.all[at] {
+        .One(v) => match v {
+            .Null => .Nothing
+            .Bool(b) => .Bool(b)
+            .Bytes(b) => .Blob(b.clone())
+            .Num(n) => {
+                if is_date(v) { fail general("Unsupported type \"<class 'datetime.${if n.len() > 10 { "datetime" } else { "date" }}'>\" for value \"$n\"") }
+                .Num(Decimal.read(n) ?? { fail general("[<class 'decimal.ConversionSyntax'>]") })
+            }
+            _ => .Text(py_str(v))
+        }
+        .List(l) => { let out: Vec<DdbValue> = []; for i in 0..l.len() { out.push(to_table(h, l[i], "$path.L[$i]", false, mut bad)?) }; .List(out) }
+        .Map(p) if p.ordered => {
+            let out: Vec<DdbValue> = []
+            for k in p.keys {
+                out.push(match k { .Str(s) => .Text(s.clone()), .Bytes(b) => .Blob(b.clone()), .Num(n) if !is_date(k) => .Num(Decimal.read(n) ?? { fail general("[<class 'decimal.ConversionSyntax'>]") }), _ => fail general("A set of these values is not supported by baws.") })
+                if out[out.len() - 1].python_type() != out[0].python_type() { fail general("A set of these values is not supported by baws.") }
+            }
+            .Set(out)
+        }
+        .Map(p) => {
+            let (keys, values): (Vec<str>, Vec<DdbValue>) = ([], [])
+            let own = if item { path.clone() } else { "$path.M" }
+            for i in 0..p.keys.len() {
+                let k = p.keys[i]
+                if !(k is .Str(_)) { bad.push("Invalid type for parameter $own (key: ${py_str(k)}), value: ${py_str(k)}, type: ${py_type(k)}, valid types: <class 'str'>") }
+                keys.push(py_str(k))
+                values.push(to_table(h, p.values[i], "$own.${py_str(k)}", false, mut bad)?)
+            }
+            .Map(keys, values)
+        }
+    }
+}
+
+/// An item: the members of a map, each as the table takes it. What is no map goes as it is, to be refused as such.
+priv fn item_for_table(h: Heap, at: u64, path: str, mut bad: Vec<str>) -> V fails { Stop } {
+    match h.all[at] {
+        .Map(p) if !p.ordered => to_table(h, at, path, true, mut bad)?.wire()?.copy_of("M")
+        _ => match try h.tree(at) { .Ok(v) => v, .Err(e) => fail general(e.text) }
+    }
+}
+
+priv fn refuse(bad: Vec<str>) fails { Stop } { if bad.len() > 0 { fail bad_params("Parameter validation failed:\n${std.text.join(bad, "\n")}") } }
+
+/// What the service gave back, its bytes as bytes again.
+priv fn sent_again(v: V, key: str) -> V fails { Stop } {
+    match v {
+        .Map(d) => { let out = Dict.new(); for i in 0..d.len() { out.push(d.keys[i], sent_again(d.values[i], d.keys[i])?) }; .Map(out) }
+        .List(l) => { let out: Vec<V> = []; for x in l { out.push(sent_again(x, if key == "BS" { "B" } else if key == "NS" { "N" } else { "" })?) }; .List(out) }
+        .Str(_) => if key == "B" { .Bytes(ddb_bytes(v)) } else if key == "N" { .Str(kept_number(v)?.text()) } else { v.clone() }
+        _ => v.clone()
+    }
+}
+
+pub fn ddb_put(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service_number(root, "dynamodb") ?? 0, top)?
+    let given = a.text("items") ?? ""
+    let piped = given == "-"
+    if piped {
+        let data: Vec<u8> = []
+        let more = std.bytes.Bytes.with_capacity(4096)
+        while (std.sys.Stdio.read_in_max(mut more, 65536) ?? 0) > 0 { data.push_bytes(more.view_of()); more.clear() }
+        given = match try std.text.from_utf8(data) { .Ok(s) => s, .Err(_) => fail general(not_utf8(data)) }
+    }
+    let (h, at) = match try parse_items(given, if piped { "<stdin>" } else { "<unicode string>" }) {
+        .Ok(r) => r
+        // What was read from a pipe is gone for whoever else would try.
+        .Err(e) => fail if piped { general(if e.lacks { "${e.text} is not supported by baws." } else { e.text }) } else if e.lacks { unsupported(e.text) } else { general(e.text) }
+    }
+    let rows: Vec<u64> = match h.all[at] { .List(l) => l.clone(), _ => [at] }
+    let condition = a.values.copy_of("condition")
+    let table = a.values.copy_of("table_name")
+    if rows.len() > 1 && !condition.is_null() { fail bad_params("--condition is not supported for multiple items") }
+    let base = Dict.new()
+    base.push("ReturnConsumedCapacity", .Str("NONE"))
+    if rows.len() < 2 {
+        let bad: Vec<str> = []
+        if !condition.is_null() { let _ = add_expression(mut base, "ConditionExpression", condition, 0, mut bad)? }
+        base.push("TableName", table)
+        for r in rows {
+            base.push("Item", item_for_table(h, r, "Item", mut bad)?)
+            refuse(bad)?
+            let _ = c.must(c.op_named("PutItem"), .Map(base.clone()), .None)?
+        }
+        return 0
+    }
+    let left: Vec<V> = []
+    for r in rows { let own = Dict.new(); own.push("Item", .Num("$r")); left.push(.Map(own)) }
+    let name = py_str(table)
+    while left.len() > 0 {
+        let now: Vec<V> = []
+        let bad: Vec<str> = []
+        for x in left.slice(0, std.num.min(left.len(), 25)) {
+            // Those not sent before are made only now, since one may be refused.
+            let own = if x.copy_of("Item") is .Num(r) { let d = Dict.new(); d.push("Item", item_for_table(h, std.num.parse_u64(r) ?? 0, "RequestItems.$name[${now.len()}].PutRequest.Item", mut bad)?); d } else { match x.copy_of("PutRequest") { .Map(m) => m.clone(), _ => Dict.new() } }
+            let d = Dict.new()
+            d.push("PutRequest", .Map(own))
+            now.push(.Map(d))
+        }
+        refuse(bad)?
+        let ask = base.clone()
+        let d = Dict.new()
+        d.push(name, .List(now))
+        ask.push("RequestItems", .Map(d))
+        let got = c.must(c.op_named("BatchWriteItem"), .Map(ask), .None)?
+        let rest: Vec<V> = []
+        for i in std.num.min(left.len(), 25)..left.len() { rest.push(left[i].clone()) }
+        left = move rest
+        if got.copy_of("UnprocessedItems").copy_of(name) is .List(l) { for x in l { left.push(sent_again(x, "")?) } }
+    }
+    0
+}

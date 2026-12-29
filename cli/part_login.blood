@@ -1,0 +1,20 @@
+/// The commands of login: which there are, and what runs each.
+namespace aws
+
+pub fn login_has(command: str) -> bool {
+    match command {
+        "login" | "logout" | "signup" | "configure mfa-login" | "configure add-model" => true
+        _ => false
+    }
+}
+
+pub fn login_run(root: Table, service: u64, a: Asks, mut top: Top) -> u8 needs { World } fails { Stop } {
+    match a.command {
+        "login" => console_login(root, a, false, mut top)?
+        "signup" => console_login(root, a, true, mut top)?
+        "logout" => console_logout(a, top)?
+        "configure mfa-login" => configure_mfa_login(root, a, top)?
+        "configure add-model" => configure_add_model(root, a)?
+        _ => fail unsupported("The command ${a.command}")
+    }
+}

@@ -1,0 +1,597 @@
+/// The coding agents of this machine, the skills they have, and what the toolkit remembers.
+namespace aws
+
+priv const SKILL_FILE: str = "SKILL.md"
+priv const SKILL_MARK: str = ".aws-skill-metadata"
+priv const UNIVERSAL: str = "universal"
+priv const SHARED_SKILLS: str = "~/.agents/skills/"
+priv const TOOLKIT_REGION: str = "us-east-1"
+priv const TOOLKIT_DIR: str = "~/.aws/cli/agent-toolkit"
+
+/// What went wrong with a skill itself.
+pub struct KitFail { pub text: str, pub lacks: bool = false }
+
+/// An answer that is an error. `gone` when the catalog doesn't have the skill any more.
+pub struct CallFail { pub stop: Stop, pub gone: bool = false }
+
+pub struct Agent {
+    pub id: str
+    pub name: str
+    /// The directory that shows it is there, and the variables that move it or the home it is in.
+    spot: str
+    spot_env: str = ""
+    home_env: str = ""
+    /// Where its skills are when that is not below its directory.
+    skills: str = ""
+    /// Where its MCP servers are written down, and under which key.
+    mcp: str = ""
+    mcp_key: str = "mcpServers"
+}
+
+/// An agent that is on this machine.
+pub struct KitAgent { pub agent: Agent, pub base: str }
+
+pub struct Skill { pub found: KitAgent, pub name: str, pub path: str }
+
+pub fn all_agents() -> Vec<Agent> {
+    [
+        Agent { id: "claude-code", name: "Claude Code", spot: "~/.claude/", mcp: "~/.claude.json", spot_env: "CLAUDE_CONFIG_DIR" },
+        Agent { id: "cline", name: "Cline", spot: "~/.cline/", mcp: "mcp.json" },
+        Agent { id: "codex", name: "Codex", spot: "~/.codex/", skills: SHARED_SKILLS, spot_env: "CODEX_HOME" },
+        Agent { id: "cursor", name: "Cursor", spot: "~/.cursor/", mcp: "mcp.json" },
+        Agent { id: "devin", name: "Devin", spot: "~/.config/devin/", skills: SHARED_SKILLS, mcp: "mcp_config.json" },
+        Agent { id: "gemini-cli", name: "Gemini CLI", spot: "~/.gemini/", home_env: "GEMINI_CLI_HOME", skills: SHARED_SKILLS, mcp: "settings.json" },
+        Agent { id: "kiro", name: "Kiro", spot: "~/.kiro/", mcp: "settings/mcp.json" },
+        Agent { id: "openclaw", name: "OpenClaw", spot: "~/.openclaw/" },
+        Agent { id: "opencode", name: "OpenCode", spot: "~/.config/opencode/", skills: SHARED_SKILLS, mcp: "opencode.json", mcp_key: "mcp" },
+        Agent { id: "pi", name: "Pi", spot: "~/.pi/agent/" },
+        Agent { id: "windsurf", name: "Windsurf", spot: "~/.codeium/windsurf/", skills: SHARED_SKILLS, mcp: "~/.codeium/mcp_config.json" },
+        Agent { id: UNIVERSAL, name: "Universal (Codex, Devin, Gemini CLI, OpenCode, Windsurf)", spot: "~/.agents" },
+    ]
+}
+
+/// `rstrip('/')`.
+priv fn kit_no_slash(path: str) -> str { let n = path.len(); while n > 0 && path.byte(n - 1) == '/' { n -= 1 }; "${path[..n]}" }
+
+pub fn collapse_home(path: str) -> str needs { Vars } {
+    let home = kit_no_slash(expand_user("~"))
+    if path == home { return "~" }
+    if path.starts_with("$home/") { "~${path[home.len()..]}" } else { path.clone() }
+}
+
+/// The directory a variable has in place of the usual one.
+priv fn Agent.moved_to(a: Agent) -> Option<str> needs { Vars, std.sys.Fs } {
+    if a.spot_env == "" { return .None }
+    let own = Vars.var(a.spot_env) ?? ""
+    if own == "" { return .None }
+    let dir = kit_no_slash(expand_user(own))
+    if is_dir(dir) { .Some(dir) } else { .None }
+}
+
+priv fn Agent.expand(a: Agent, path: str) -> str needs { Vars } {
+    if a.home_env != "" && path.starts_with("~/") {
+        let home = Vars.var(a.home_env) ?? ""
+        if home != "" { return join_path(expand_user(home), "${path[2..]}") }
+    }
+    expand_user(path)
+}
+
+priv fn Agent.base_dir(a: Agent) -> Option<str> needs { Vars, std.sys.Fs } {
+    if a.moved_to() is .Some(dir) { return .Some(dir) }
+    let dir = kit_no_slash(a.expand(a.spot))
+    if is_dir(dir) { .Some(dir) } else { .None }
+}
+
+pub fn Agent.found(a: Agent) -> Option<KitAgent> needs { Vars, std.sys.Fs } { match a.base_dir() { .Some(base) => .Some(KitAgent { agent: a.clone(), base }), .None => .None } }
+
+/// How one that isn't here is shown.
+pub fn Agent.label(a: Agent) -> str { "${a.name} — ${if a.skills != "" { kit_no_slash(a.skills) } else { "${kit_no_slash(a.spot)}/skills" }}" }
+
+pub fn KitAgent.skills_dir(f: KitAgent) -> str needs { Vars } { if f.agent.skills != "" { f.agent.expand(f.agent.skills) } else { join_path(f.base, "skills") } }
+
+pub fn KitAgent.label(f: KitAgent) -> str needs { Vars } { "${f.agent.name} — ${collapse_home(f.skills_dir())}" }
+
+pub fn KitAgent.mcp_file(f: KitAgent) -> Option<str> needs { Vars, std.sys.Fs } {
+    if f.agent.mcp == "" { return .None }
+    if !f.agent.mcp.starts_with("~") { return .Some(join_path(f.base, f.agent.mcp)) }
+    if f.agent.moved_to() is .Some(dir) { return .Some(join_path(dir, "${f.agent.mcp[2..]}")) }
+    .Some(f.agent.expand(f.agent.mcp))
+}
+
+/// The skills that the toolkit put there.
+pub fn KitAgent.installed(f: KitAgent) -> Vec<Skill> needs { Vars, std.sys.Fs } {
+    let dir = f.skills_dir()
+    let paths: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.starts_with(".") { continue }
+        let own = join_path(dir, e.name)
+        if is_dir(own) && kit_there_itself("$own/$SKILL_FILE") { paths.push("$own/$SKILL_FILE") }
+    }
+    paths.sort()
+    let out: Vec<Skill> = []
+    for p in paths {
+        let own = split_path(p).0
+        if kit_there("$own/$SKILL_MARK") { out.push(Skill { found: f.clone(), name: split_path(own).1, path: p.clone() }) }
+    }
+    out
+}
+
+pub fn found_agents(all: Vec<Agent>) -> Vec<KitAgent> needs { Vars, std.sys.Fs } {
+    let out: Vec<KitAgent> = []
+    for a in all { if a.found() is .Some(f) { out.push(f.clone()) } }
+    out
+}
+
+pub fn universal_first(all: Vec<KitAgent>) -> Vec<KitAgent> {
+    let out: Vec<KitAgent> = []
+    for f in all { if f.agent.id == UNIVERSAL { out.push(f.clone()) } }
+    for f in all { if f.agent.id != UNIVERSAL { out.push(f.clone()) } }
+    out
+}
+
+pub fn agent_named(id: str) -> Agent fails { Stop } {
+    let names: Vec<str> = []
+    for a in all_agents() { if a.id == std.text.lower(id) { return a.clone() }; names.push(a.id.clone()) }
+    names.sort()
+    fail bad_params("Invalid agent \"$id\". Valid values: ${std.text.join(names, ", ")}.")
+}
+
+/// The agents a command is for, after what was cut short in their skills is put right.
+pub fn resolve_agents(id: str) -> Vec<KitAgent> needs { Work } fails { Stop } {
+    let found = if id != "" { found_agents([agent_named(id)?]) } else { found_agents(all_agents()) }
+    let roots: Vec<str> = []
+    for f in found { let r = kit_real_path(f.skills_dir()); if !roots.contains(r) { roots.push(r) } }
+    roots.sort()
+    let work: Vec<(str, Option<str>)> = []
+    for r in roots { work.push((r.clone(), .None)) }
+    // A skill that is a link is changed where that leads.
+    let targets: Vec<str> = []
+    for r in roots {
+        for e in std.sys.Fs.list(r) ?? [] {
+            let path = join_path(r, e.name)
+            if !kit_is_link(path) { continue }
+            let to = kit_real_path(path)
+            if !roots.contains(split_path(to).0) && !targets.contains(to) { targets.push(to) }
+        }
+    }
+    targets.sort()
+    for t in targets { let (dir, name) = split_path(t); work.push((dir, .Some(name))) }
+    for w in work { let _ = try put_right(w.0, w.1) }
+    found
+}
+
+priv fn put_right(dir: str, name: Option<str>) needs { Work } fails { OsFail } {
+    if !kit_has_leftovers(dir, name)? { return }
+    let lock = kit_hold(skills_lock(dir), 0)?
+    let done = try kit_recover(dir, name)
+    lock.let_go()
+    done?
+}
+
+pub fn skills_lock(dir: str) -> str { join_path(dir, ".aws-cli-skills.lock") }
+
+/// Every skill once, however many agents share it.
+pub fn installed_skills(found: Vec<KitAgent>) -> Vec<Skill> needs { Vars, std.sys.Fs } {
+    let seen: Vec<str> = []
+    let out: Vec<Skill> = []
+    for f in universal_first(found) { for s in f.installed() { let real = kit_real_path(s.path); if !seen.contains(real) { seen.push(real); out.push(s.clone()) } } }
+    out
+}
+
+/// The version that is installed: null where that isn't known.
+pub fn installed_version(dir: str) -> V needs { std.sys.Fs } fails { OsFail, KitFail } {
+    let path = join_path(dir, SKILL_MARK)
+    let text = try { kit_read_words(path)? } catch { std.sys.IoError { kind, .. } => if kind == .NotFound { return .Null } else { fail os_fail(kind, path) } }
+    if text.is_none() { fail KitFail { text: utf8_fault(kit_read_bytes(path) ?? []) ?? "" } }
+    let v = try { parse_json(text ?? "")? } catch { _ => return .Null }
+    v.copy_of("version")
+}
+
+// The calls.
+
+/// A client of the catalog, which is in one region only unless another is asked for.
+pub fn toolkit_client(root: Table, top: Top, g: Globals) -> Client needs { World } fails { Stop } {
+    let own = match top.values.copy_of("region") { .Str(r) => if r != "" { r.clone() } else { TOOLKIT_REGION }, _ => TOOLKIT_REGION }
+    let lender = if g.sign { find_lender(top.s, g)? } else { Lender.none() }
+    Client.open(root, service_number(root, "agent-toolkit") ?? 0, top.s, g, .Some(own), move lender)?
+}
+
+priv fn kit_call(mut c: Client, name: str, params: Dict) -> V needs { World } fails { Stop, CallFail } {
+    match move c.ask(c.op_named(name), .Map(params.clone()), .None)? { .Ok(v) => v, .Err(f) => { let gone = f.status == 404 && name == "GetLatestSkillVersion"; fail CallFail { stop: refused_call(f, name), gone } } }
+}
+
+pub fn latest_version(mut c: Client, skill: str) -> str needs { World } fails { Stop, CallFail } {
+    let ask = Dict.new()
+    ask.push("name", text_of(skill))
+    kit_call(mut c, "GetLatestSkillVersion", ask)?.str_of("body").trim()
+}
+
+/// The skills that everybody is to have.
+pub fn core_skills(mut c: Client) -> Vec<V> needs { World } fails { Stop, CallFail } {
+    let out: Vec<V> = []
+    let token: V = .Null
+    loop {
+        let ask = Dict.new()
+        ask.push("categoryFilter", .Str("aws-core"))
+        if !token.is_null() { ask.push("nextToken", token.clone()) }
+        let page = kit_call(mut c, "ListSkills", ask)?
+        if page.copy_of("skills") is .List(l) { for x in l { out.push(x.clone()) } }
+        let next = page.copy_of("nextToken")
+        if !next.truthy() { return out }
+        if py_str(next) == py_str(token) { fail general("Error during pagination: The same next token was received twice: ${py_show(.Map(match one("nextToken", next) { .Map(d) => d.clone(), _ => Dict.new() }))}") }
+        token = next
+    }
+}
+
+pub struct SkillZip { pub data: Vec<u8>, pub sum: str, pub version: str }
+
+pub fn skill_download(mut c: Client, skill: str, version: Option<str>) -> SkillZip needs { World } fails { Stop, CallFail } {
+    let own = match version { .Some(v) => v.clone(), .None => latest_version(mut c, skill)? }
+    let ask = Dict.new()
+    ask.push("name", text_of(skill))
+    ask.push("skillVersion", text_of(own))
+    ask.push("filePath", .Str("download"))
+    let data = match kit_call(mut c, "GetSkillFile", ask)?.copy_of("body") { .Bytes(b) => b.clone(), v => std.bytes.of_str(py_str(v)) }
+    let said = std.text.lower(kit_call(mut c, "GetSkillFileChecksum", ask)?.str_of("body")).trim()
+    if said == "" { fail general("list index out of range") }
+    SkillZip { data, sum: kit_first_word(said), version: own }
+}
+
+priv fn kit_first_word(s: str) -> str { let n: u64 = 0; while n < s.len() && s.byte(n) > ' ' { n += 1 }; "${s[..n]}" }
+
+// Installing.
+
+/// Why a directory is left alone, which `says` tells as well.
+priv fn skip_reason(skill: str, dir: str, over: bool, says: bool) -> Option<str> needs { Work } fails { OsFail, KitFail } {
+    if kit_there_itself(dir) && !is_dir(dir) || is_dir(dir) && !kit_there("$dir/$SKILL_MARK") {
+        let why: str = if is_dir(dir) { "directory was not installed by the AWS CLI" } else { "a file that is not a skill directory is in the way" }
+        if says { print("  Skipped $skill at $dir: $why.\n") }
+        return .Some(why)
+    }
+    if is_dir(dir) && !over && kit_there("$dir/$SKILL_FILE") {
+        let own = installed_version(dir)?
+        let note = if own.truthy() { " (${py_str(own)})" } else { "" }
+        if says { print("  $skill is already installed$note at $dir. Run \"aws agent-toolkit update-skill --skill-name $skill\" to update, or remove it first to reinstall.\n") }
+        return .Some("already installed$note")
+    }
+    .None
+}
+
+/// Puts a skill into the directory of every agent, and says where it did not and why.
+pub fn install_skill(skill: str, d: SkillZip, found: Vec<KitAgent>, says: Option<str>, over: bool) -> Vec<(str, str)> needs { Work } fails { KitFail } {
+    let sum = hex_sha256(d.data)
+    if d.sum.len() != 64 || d.sum != sum { fail KitFail { text: "Checksum verification failed for $skill (expected ${py_repr(d.sum)}, got ${py_repr(sum)})." } }
+    let z = try { Zip.open(d.data.clone())? } catch { BadZip { text, .. } => fail KitFail { text: "Could not read the archive for $skill: $text" } }
+    let size: u64 = 0
+    for m in z.members { size += m.size }
+    if size > 10 * 1024 * 1024 { fail KitFail { text: "Refusing to extract: uncompressed size ($size bytes) exceeds limit." } }
+    let whole = false
+    for m in z.members {
+        let path = norm_path(m.name)
+        if path.starts_with("..") || path.starts_with("/") { fail KitFail { text: "Refusing to extract ${py_repr(m.name)} (path escapes skill directory)." } }
+        if path == SKILL_FILE && !m.is_dir() { whole = true }
+    }
+    if !whole { fail KitFail { text: "Refusing to install $skill: the archive has no $SKILL_FILE." } }
+    let skipped: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for f in universal_first(found) {
+        let dir = kit_real_path(join_path(f.skills_dir(), skill))
+        if seen.contains(dir) { continue }
+        seen.push(dir.clone())
+        let why = try { install_at(skill, d.version, z, dir, says.is_some(), over)? } catch { OsFail { text } => fail not_installed(skill, dir, text), KitFail { text, lacks } => fail KitFail { text, lacks } }
+        match why {
+            .Some(w) => skipped.push((dir, w.clone()))
+            .None => if says is .Some(done) { print("  $done $skill (${d.version}) to ${f.label()}.\n") }
+        }
+    }
+    skipped
+}
+
+priv fn not_installed(skill: str, dir: str, text: str) -> KitFail { KitFail { text: "Could not install $skill at $dir: $text" } }
+
+priv fn install_at(skill: str, version: str, z: Zip, dir: str, says: bool, over: bool) -> Option<str> needs { Work } fails { OsFail, KitFail } {
+    // Asked before the lock, so that one that stays as it is needs no right to write there.
+    if skip_reason(skill, dir, over, says)? is .Some(why) { return .Some(why.clone()) }
+    let lock = kit_hold(skills_lock(split_path(dir).0), 10)?
+    let done: Result<Option<str>, KitFail> = try { .Ok(install_held(skill, version, z, dir, says, over)?) } catch { KitFail { text, lacks } => .Err(KitFail { text, lacks }), OsFail { text } => .Err(not_installed(skill, dir, text)) }
+    lock.let_go()
+    done?
+}
+
+priv fn install_held(skill: str, version: str, z: Zip, dir: str, says: bool, over: bool) -> Option<str> needs { Work } fails { OsFail, KitFail } {
+    let (up, name) = split_path(dir)
+    kit_recover(up, .Some(name))?
+    if skip_reason(skill, dir, over, says)? is .Some(why) { return .Some(why.clone()) }
+    if is_dir(dir) && !over && says { print("  Reinstalling $skill at $dir: previous install appears incomplete.\n") }
+    kit_make_dirs(up)?
+    let staged = kit_staging_dir(dir)?
+    try {
+        z.unpack(staged)?
+        let mark = Dict.new()
+        mark.push("version", text_of(version))
+        kit_write_new("$staged/$SKILL_MARK", std.bytes.of_str("${json_text(.Map(mark), Style {})}\n"))?
+        kit_swap_into_place(staged, dir)?
+    } catch {
+        BadZip { text, lacks } => { let _ = try std.sys.Fs.remove_tree(staged); fail KitFail { lacks, text: "Refusing to install $skill: the archive is corrupt or unsupported ($text)." } }
+        OsFail { text } => { let _ = try std.sys.Fs.remove_tree(staged); fail OsFail { text } }
+    }
+    .None
+}
+
+// What is remembered.
+
+priv fn kit_state_file() -> str needs { Vars } { expand_user("$TOOLKIT_DIR/state.json") }
+
+priv fn kit_read_state(path: str) -> Dict needs { std.sys.Fs } fails { std.sys.IoError, BadJson } {
+    let .Some(text) = kit_read_words(path)? else { fail BadJson { message: "" } }
+    match parse_json(text)? { .Map(d) => d.clone(), _ => fail BadJson { message: "" } }
+}
+
+pub fn kit_state() -> Dict needs { Vars, std.sys.Fs } { try { kit_read_state(kit_state_file())? } catch { _ => Dict.new() } }
+
+priv fn kit_sorted(v: V) -> V {
+    match v {
+        .Map(d) => {
+            let order: Vec<u64> = []
+            for i in 0..d.len() { order.push(i) }
+            order.sort_by { a, b => d.keys[a].cmp(d.keys[b]) }
+            let out = Dict.new()
+            for i in order { out.push(d.keys[i], kit_sorted(d.values[i])) }
+            .Map(out)
+        }
+        .List(l) => { let out: Vec<V> = []; for x in l { out.push(kit_sorted(x)) }; .List(out) }
+        _ => v.clone()
+    }
+}
+
+/// Sets a key at the top of the state, or below `last_hook_run`.
+pub fn kit_save_state(key: str, move v: V, below: str) needs { Work, std.sys.FsSys } fails { OsFail } {
+    let path = kit_state_file()
+    try { save_state_at(path, key, v, below)? } catch { OsFail { text } => fail OsFail { text: "$path: $text" } }
+}
+
+priv fn save_state_at(path: str, key: str, v: V, below: str) needs { Work, std.sys.FsSys } fails { OsFail } {
+    let dir = split_path(path).0
+    kit_make_dirs(dir)?
+    let lock = kit_hold("$dir/state.lock", 10)?
+    let done = try {
+        let state = try { kit_read_state(path)? } catch { std.sys.IoError { kind, .. } => if kind == .NotFound { Dict.new() } else { fail os_fail(kind, path) }, BadJson { .. } => Dict.new() }
+        if below == "" { state.set(key, v.clone()) } else {
+            let inner = match state.copy_of(below) { .Map(d) => d.clone(), _ => Dict.new() }
+            inner.set(key, v.clone())
+            state.set(below, .Map(inner))
+        }
+        kit_write_whole(path, "${json_text(kit_sorted(.Map(state)), Style { indent: 2 })}\n", ".state-", .None)?
+    }
+    lock.let_go()
+    done?
+}
+
+pub fn auto_update_on() -> bool needs { Vars, std.sys.Fs } { kit_state().copy_of("agent_toolkit_auto_update") is .Bool(true) }
+
+// Hooks: what an agent runs when it starts.
+
+priv const KIRO_HOOK: str = "hooks/aws-agent-toolkit.json"
+
+@derive(Eq, Copy)
+pub enum Hooked { Installed, Already, Removed, Absent, Unreadable, Unsupported, Needless }
+
+/// How an agent has its hooks written down.
+priv struct HookForm { file: str, event: str, matcher: str = "", version: bool = false }
+
+/// The JSON of a file couldn't be made sense of.
+priv struct KitUnread {}
+
+pub fn has_hooks(id: str) -> bool { match id { "claude-code" | "gemini-cli" | "codex" | "cursor" | "kiro" => true, _ => false } }
+
+priv fn hook_form(id: str) -> HookForm {
+    match id {
+        "claude-code" => HookForm { file: "settings.json", event: "SessionStart", matcher: "startup" }
+        "gemini-cli" => HookForm { file: "settings.json", event: "SessionStart", matcher: "*" }
+        "codex" => HookForm { file: "hooks.json", event: "SessionStart", matcher: "startup" }
+        "cursor" => HookForm { file: "hooks.json", event: "sessionStart", version: true }
+        _ => HookForm { file: "", event: "agentSpawn" }
+    }
+}
+
+priv fn hook_line(id: str) -> V { .Str("aws agent-toolkit update-skill --hook --agent $id --no-cli-auto-prompt || true") }
+
+/// The entry for an agent; `kiro` stands for the configs of its own agents.
+priv fn hook_handler(id: str) -> V {
+    let d = Dict.new()
+    if id == "gemini-cli" { d.push("name", .Str("aws-agent-toolkit")) }
+    if id != "cursor" && id != "kiro" { d.push("type", .Str("command")) }
+    d.push("command", hook_line(id))
+    d.push(if id == "kiro" { "timeout_ms" } else { "timeout" }, whole(match id { "gemini-cli" | "kiro" => 60000, _ => 60 }))
+    .Map(d)
+}
+
+priv fn hook_entry(id: str, form: HookForm) -> V { if form.matcher == "" { hook_handler(id) } else { two_of("matcher", text_of(form.matcher), "hooks", .List([hook_handler(id)])) } }
+
+priv fn has_marks(text: str) -> bool { text.contains("agent-toolkit update-skill") && text.contains("--hook") }
+
+priv fn is_our_hook(v: V) -> bool { v.copy_of("command") is .Str(s) && has_marks(s) }
+
+pub fn hook_path(f: KitAgent) -> Option<str> {
+    if !has_hooks(f.agent.id) { return .None }
+    .Some(join_path(f.base, if f.agent.id == "kiro" { KIRO_HOOK } else { hook_form(f.agent.id).file }))
+}
+
+/// The object in a file, and whether there is a text: an empty file has none.
+priv fn kit_read_object(path: str) -> (Option<str>, Dict) needs { std.sys.Fs } fails { OsFail, KitUnread } {
+    let read = try { kit_read_words(path)? } catch { std.sys.IoError { kind, .. } => if kind == .NotFound { return (.None, Dict.new()) } else { fail os_fail(kind, path) } }
+    let .Some(text) = read else { fail KitUnread {} }
+    if text.trim() == "" { return (.Some(text), Dict.new()) }
+    match try { parse_json(text)? } catch { _ => fail KitUnread {} } { .Map(d) => (.Some(text), d.clone()), _ => fail KitUnread {} }
+}
+
+/// `hooks` and the entries of `event` in it, where there are any.
+priv fn hook_entries(d: Dict, event: str) -> (Option<Dict>, Option<Vec<V>>) fails { KitUnread } {
+    match d.copy_of("hooks") {
+        .Null => (.None, .None)
+        .Map(h) => match h.copy_of(event) { .Null => (.Some(h.clone()), .None), .List(l) => (.Some(h.clone()), .Some(l.clone())), _ => fail KitUnread {} }
+        _ => fail KitUnread {}
+    }
+}
+
+priv fn add_hook(mut d: Dict, id: str, form: HookForm) -> bool fails { KitUnread } {
+    let (hooks, entries) = hook_entries(d, form.event)?
+    let there = false
+    for e in entries ?? [] {
+        if form.matcher == "" { if is_our_hook(e) { there = true } }
+        else if e.copy_of("hooks") is .List(l) { for h in l { if is_our_hook(h) { there = true } } }
+    }
+    let unversioned = form.version && !d.has("version")
+    if there && !unversioned { return false }
+    if unversioned { d.push("version", whole(1)) }
+    if !there {
+        let all = hooks ?? Dict.new()
+        let own = entries ?? []
+        own.push(hook_entry(id, form))
+        all.set(form.event, .List(own))
+        d.set("hooks", .Map(all))
+    }
+    true
+}
+
+priv fn drop_hook(mut d: Dict, form: HookForm) -> bool fails { KitUnread } {
+    let (hooks, entries) = hook_entries(d, form.event)?
+    let kept: Vec<V> = []
+    let removed = false
+    for e in entries ?? [] {
+        if form.matcher == "" { if is_our_hook(e) { removed = true } else { kept.push(e.clone()) }; continue }
+        let .List(l) = e.copy_of("hooks") else { kept.push(e.clone()); continue }
+        let others: Vec<V> = []
+        for h in l { if !is_our_hook(h) { others.push(h.clone()) } }
+        if others.len() == l.len() { kept.push(e.clone()); continue }
+        removed = true
+        if others.len() > 0 { if e is .Map(m) { let own = m.clone(); own.set("hooks", .List(others)); kept.push(.Map(own)) } }
+    }
+    if !removed { return false }
+    let all = hooks ?? Dict.new()
+    if kept.len() > 0 { all.set(form.event, .List(kept)) } else { let _ = all.take(form.event) }
+    if all.len() > 0 { d.set("hooks", .Map(all)) } else { let _ = d.take("hooks") }
+    true
+}
+
+/// Writes through links, for settings that are kept elsewhere, and keeps the permissions.
+priv fn write_hook(path: str, d: V) needs { Work, std.sys.FsSys } fails { OsFail } {
+    let real = kit_real_path(path)
+    let mode: Option<u32> = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real)) { .Ok(s) => .Some((s.mode & 0o7777).to_u32()), .Err(_) => .None }
+    kit_write_whole(real, "${json_text(d, Style { indent: 2 })}\n", ".aws-agent-toolkit-", mode)?
+}
+
+/// Makes the directory of a hook, but never that of the agent.
+priv fn hook_dir(f: KitAgent, path: str) needs { std.sys.Fs } fails { OsFail } {
+    if !is_dir(f.base) { fail OsFail { text: "[Errno 2] No such file or directory: ${py_repr(f.base)}" } }
+    kit_make_dirs(split_path(path).0)?
+}
+
+/// The text of a file, whatever is in it.
+priv fn any_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+
+priv fn kiro_hook() -> V {
+    let h = Dict.new()
+    h.push("name", .Str("aws-agent-toolkit"))
+    h.push("description", .Str("Keeps AWS agent skills up to date (managed by aws agent-toolkit)"))
+    h.push("trigger", .Str("SessionStart"))
+    h.push("action", two_of("type", .Str("command"), "command", hook_line("kiro")))
+    h.push("timeout", whole(60))
+    two_of("version", .Str("v1"), "hooks", .List([.Map(h)]))
+}
+
+pub fn install_hook(f: KitAgent) -> Hooked needs { Work, std.sys.FsSys } fails { OsFail } {
+    let .Some(path) = hook_path(f) else { return .Unsupported }
+    if f.agent.id == "kiro" {
+        let now: Option<str> = try { .Some(any_text(path)?) } catch { std.sys.IoError { kind, .. } => if kind == .NotFound { .None } else { fail os_fail(kind, path) } }
+        match now { .Some(t) => if has_marks(t) { return .Already }, .None => hook_dir(f, path)? }
+        write_hook(path, kiro_hook())?
+        return .Installed
+    }
+    try {
+        let (text, d) = kit_read_object(path)?
+        if !add_hook(mut d, f.agent.id, hook_form(f.agent.id))? { return .Already }
+        if text.is_none() { hook_dir(f, path)? }
+        write_hook(path, .Map(d))?
+        .Installed
+    } catch { KitUnread {} => .Unreadable, OsFail { text } => fail OsFail { text } }
+}
+
+pub fn remove_hook(f: KitAgent) -> Hooked needs { Work, std.sys.FsSys } fails { OsFail } {
+    let .Some(path) = hook_path(f) else { return .Unsupported }
+    if f.agent.id == "kiro" {
+        return try { kit_unlink(path)?; .Removed } catch { std.sys.IoError { kind, .. } => if kind == .NotFound { .Absent } else { fail os_fail(kind, path) } }
+    }
+    try {
+        let (_, d) = kit_read_object(path)?
+        if !drop_hook(mut d, hook_form(f.agent.id))? { return .Absent }
+        write_hook(path, .Map(d))?
+        .Removed
+    } catch {
+        // Most that can't be read never had the hook, such as settings with comments.
+        KitUnread {} => try { if has_marks(any_text(path)?) { .Unreadable } else { .Absent } } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, path) }
+        OsFail { text } => fail OsFail { text }
+    }
+}
+
+// Kiro's own agents, which an older `kiro-cli` takes its hooks from.
+
+priv fn kiro_agents(f: KitAgent) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = join_path(f.base, "agents")
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name.ends_with(".json") && !e.name.starts_with(".") { out.push(join_path(dir, e.name)) } }
+    out
+}
+
+priv fn json_at(path: str) -> V needs { std.sys.Fs } { try { parse_json(kit_read_words(path)? ?? "")? } catch { _ => .Null } }
+
+/// The config of the agent that Kiro starts with.
+pub fn kiro_default(f: KitAgent) -> Option<str> needs { std.sys.Fs } {
+    let .Str(name) = json_at(join_path(f.base, "settings/cli.json")).copy_of("chat.defaultAgent") else { return .None }
+    if name == "" { return .None }
+    let all = kiro_agents(f)
+    // The name in a file counts for more than that of the file.
+    for p in all { if json_at(p).copy_of("name") is .Str(n) && n == name { return .Some(p.clone()) } }
+    for p in all { if split_path(p).1 == "$name.json" { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn install_kiro_agent_hook(f: KitAgent) -> (Hooked, Option<str>) needs { Work, std.sys.FsSys } fails { OsFail } {
+    let .Some(path) = kiro_default(f) else { return (.Unsupported, .None) }
+    try {
+        let (text, d) = kit_read_object(path)?
+        if d.copy_of("hooks") is .List(_) { return (.Needless, .Some(path)) }
+        let added = add_hook(mut d, "kiro", hook_form("kiro"))?
+        if (text ?? "").trim() == "" { return (.Unsupported, .None) }
+        if !added { return (.Already, .Some(path)) }
+        write_hook(path, .Map(d))?
+        (.Installed, .Some(path))
+    } catch { KitUnread {} => (.Unreadable, .Some(path)), OsFail { text } => fail OsFail { text } }
+}
+
+pub fn remove_kiro_agent_hooks(f: KitAgent) -> Vec<(Hooked, str)> needs { Work, std.sys.FsSys } fails { OsFail } {
+    let out: Vec<(Hooked, str)> = []
+    for path in kiro_agents(f) {
+        match move try any_text(path) {
+            .Ok(t) => if !has_marks(t) { continue }
+            .Err(e) => { if e.kind != .NotFound && !is_dir(path) { out.push((.Unreadable, path.clone())) }; continue }
+        }
+        try {
+            let (_, d) = kit_read_object(path)?
+            if d.copy_of("hooks") is .List(_) { continue }
+            if drop_hook(mut d, hook_form("kiro"))? { write_hook(path, .Map(d))?; out.push((.Removed, path.clone())) }
+        } catch { KitUnread {} => out.push((.Unreadable, path.clone())), OsFail { text } => fail OsFail { text } }
+    }
+    out
+}
+
+/// How to add the hook by hand.
+pub fn hook_by_hand(id: str, path: str) -> str {
+    let form = hook_form(id)
+    let d = Dict.new()
+    if form.version { d.push("version", whole(1)) }
+    d.push("hooks", one(form.event, .List([hook_entry(id, form)])))
+    let out = "    Add this hook to $path:\n"
+    for l in json_text(.Map(d), Style { indent: 2 }).split("\n") { out.push("    $l\n") }
+    out
+}

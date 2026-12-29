@@ -1,0 +1,526 @@
+/// `aws lambda-web deploy`: makes a function of the code in a folder, or a new revision of one.
+namespace aws
+
+priv const WEB_ERROR: str = "LambdaWebError"
+
+/// What the command itself has to say against going on.
+fn web_fail(text: str) -> Stop { Stop { code: 255, text: text.clone(), kind: WEB_ERROR } }
+
+/// The same, where an argument is wrong.
+fn web_bad(text: str) -> Stop { Stop { code: 252, text: text.clone(), kind: WEB_ERROR } }
+
+/// An argument, or `other` where it is missing or empty.
+fn web_text(a: Asks, key: str, other: str) -> str { let s = a.text(key) ?? ""; if s == "" { other.clone() } else { s } }
+
+/// The arguments that hold more than one thing.
+struct WebGiven { env: Dict, unset: Vec<str>, regions: Vec<str> }
+
+/// The items of an argument that may come again and again. The text of a file is one that is read a letter at a time.
+priv fn web_items(a: Asks, key: str) -> Vec<str> {
+    match a.values.copy_of(key) { .List(l) => { let out: Vec<str> = []; for x in l { out.push(py_str(x)) }; out }, .Str(s) => letters(s), _ => [] }
+}
+
+priv fn web_pairs(items: Vec<str>, label: str, may_be_empty: bool) -> Dict fails { Stop } {
+    let out = Dict.new()
+    for item in items {
+        let cut = item.find("=") ?? fail web_bad("$label entry must be KEY=VAL: got '$item'")
+        let key = "${item[..cut]}"
+        if key == "" { fail web_bad("$label key must not be empty: got '$item'") }
+        if cut + 1 == item.len() && !may_be_empty { fail web_bad("$label value for key '$key' must not be empty. To preserve an existing value, omit the option.") }
+        out.set(key, .Str("${item[cut + 1..]}"))
+    }
+    out
+}
+
+priv fn web_is_variable(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); let letter = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'; if !(letter || i > 0 && (is_digit(b) || b == '_')) { return false } }
+    s != ""
+}
+
+/// `([a-z]{2,}-){2,}[0-9]`
+priv fn web_is_region(s: str) -> bool {
+    let p = s.split("-")
+    if p.len() < 3 || p[p.len() - 1].len() != 1 || !is_digit(p[p.len() - 1].byte(0)) { return false }
+    for w in p[..p.len() - 1] { if w.len() < 2 { return false }; for i in 0..w.len() { if w.byte(i) < 'a' || w.byte(i) > 'z' { return false } } }
+    true
+}
+
+priv fn web_is_function(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '_' || b == '-') { return false } }
+    s.len() >= 2 && s.len() <= 64 && !s.starts_with("-") && !s.starts_with("_") && !s.ends_with("-") && !s.ends_with("_")
+}
+
+priv fn web_given(a: Asks) -> WebGiven fails { Stop } {
+    let env = web_pairs(web_items(a, "env"), "--env", false)?
+    for k in env.keys { if !web_is_variable(k) { fail web_bad("--env key '$k' is not a valid environment variable name.") } }
+    let unset: Vec<str> = []
+    for k in web_items(a, "unset_env") { if k.trim() != "" { unset.push("${k.trim()}") } }
+    let regions: Vec<str> = []
+    for r in (a.text("regions") ?? "").split(",") { let own = "${r.trim()}"; if own != "" && !regions.contains(own) { regions.push(own) } }
+    WebGiven { env, unset, regions }
+}
+
+/// The numbers and regions, by what the model allows.
+priv fn web_check_bounds(a: Asks, given: WebGiven) fails { Stop } {
+    for b in [("timeout_seconds", "--timeout-seconds", "3", "900"), ("max_concurrency_per_environment", "--max-concurrency-per-environment", "1", "128"), ("max_environments", "--max-environments", "2", "10000"), ("rate_limit", "--rate-limit", "0", "")] {
+        let .Some(n) = a.text(b.0) else { continue }
+        if num_less(n, b.2) || b.3 != "" && num_less(b.3, n) { fail web_bad("${b.1} must be ${if b.3 == "" { "${b.2} or greater" } else { "between ${b.2} and ${b.3}" }}: got $n") }
+    }
+    if a.text("activation_timeout") is .Some(n) { if !num_less("0", n) { fail web_bad("--activation-timeout must be a positive number of seconds: got $n. To return immediately without waiting for activation, use --no-wait.") } }
+    if a.text("progress_frequency") is .Some(n) { if !num_less("0", n) { fail web_bad("--progress-frequency must be a positive number of seconds: got $n.") } }
+    for r in given.regions { if !web_is_region(r) { fail web_bad("--regions entry '$r' is not a valid AWS Region.") } }
+}
+
+priv fn web_two_entries(name: str, inherited: bool) -> Stop {
+    web_bad(if inherited { "The deployed revision sets the $name environment variable, which selects the entry point. Remove it with --unset-env $name, or omit --entry-point to keep it." } else { "Use either --entry-point or the $name environment variable, not both. Remove one of them and retry." })
+}
+
+/// What only makes sense with code to send.
+priv fn web_check_reuse(a: Asks, given: WebGiven) fails { Stop } {
+    let all: Vec<str> = []
+    if a.is("entry_point") { all.push("--entry-point") }
+    if a.is("include_hidden_files") { all.push("--include-hidden-files") }
+    if a.is("force_include") { all.push("--force-include") }
+    if a.is("bucket_name") { all.push("--bucket-name") }
+    for n in [WEB_NODE_ENTRY, WEB_PYTHON_ENTRY] { if given.env.has(n) { all.push("--env $n") } }
+    if all.len() > 0 { fail web_fail("${std.text.join(all, ", ")} requires --code. When you omit --code, the command reuses the deployed code and updates only the Web Function configuration.") }
+}
+
+priv fn web_check_starter(a: Asks, dir: str) needs { std.sys.Fs } fails { Stop } {
+    if a.is("entry_point") { fail web_fail("Do not use --entry-point with --hello-world. The starter application includes an entry point.") }
+    if a.is("force_include") { fail web_fail("Do not use --force-include with --hello-world. --force-include requires an existing file under --code. --hello-world accepts a path that does not exist or identifies an existing empty directory.") }
+    let asked = web_text(a, "runtime", "")
+    if web_runtime(asked) is .Some(r) { if r.0 != r.1.latest() { fail web_fail("--hello-world doesn't support --runtime $asked. Remove --runtime, or set it to one of: $WEB_NODE, node, nodejs, $WEB_PYTHON, python.") } }
+    if !web_is_empty(dir)? { fail web_bad("--hello-world requires a --code path that does not exist or identifies an existing empty directory, but '$dir' contains files. The command does not overwrite files. Specify a different --code directory, or remove --hello-world to deploy the existing code.") }
+}
+
+/// Whether endpoints of this kind are in more than one zone, and pinned.
+priv fn web_is_wide(kind: str) -> bool { kind == "MultiRegion" || kind == "PerRegion" }
+
+priv fn web_check_new_endpoint(a: Asks, given: WebGiven, zone: str) fails { Stop } {
+    let kind = a.text("endpoint_type") ?? "HomeRegion"
+    let away = false
+    for r in given.regions { if r != zone { away = true } }
+    if web_is_wide(kind) {
+        if given.regions.len() == 0 { fail web_fail("--regions is required when --endpoint-type is $kind.") }
+        if !away { fail web_fail("--regions must include at least one AWS Region other than the home Region '$zone' when --endpoint-type is $kind.") }
+    } else if away { fail web_fail("--regions can include only the home Region '$zone' when --endpoint-type is $kind.") }
+    if a.text("auto_deployment_mode") is .Some(mode) { if web_is_wide(kind) && mode != "Disabled" { fail web_fail("--auto-deployment-mode $mode is supported only for a HomeRegion endpoint. For endpoint type $kind, omit --auto-deployment-mode. The command uses Disabled.") } }
+}
+
+/// What an endpoint that is there can't be asked for.
+priv fn web_check_endpoint(a: Asks, given: WebGiven, target: V) fails { Stop } {
+    let name = py_str(target.copy_of("endpointName"))
+    let state = target.str_of("state")
+    if state != "" && state != "Active" { fail web_fail("Endpoint '$name' is in the $state state. Wait until the endpoint is Active, and then run the command again.") }
+    let has = target.copy_of("endpointType")
+    let bad: Vec<str> = []
+    let what: Vec<str> = []
+    if a.text("endpoint_type") is .Some(k) { if k != py_str(has) { bad.push("--endpoint-type (endpoint is '${py_str(has)}')"); what.push("endpoint type") } }
+    if web_text(a, "regions", "") != "" {
+        let own: Vec<str> = []
+        if target.copy_of("regions") is .List(l) { for r in l { own.push(py_str(r)) } }
+        let same = true
+        for r in own { if !given.regions.contains(r) { same = false } }
+        for r in given.regions { if !own.contains(r) { same = false } }
+        if !same { bad.push("--regions (endpoint is '${std.text.join(own, ",")}')"); what.push("AWS Regions") }
+    }
+    if bad.len() > 0 { fail web_fail("The following settings can't be changed for endpoint '$name': ${std.text.join(bad, ", ")}. The existing endpoint wasn't changed. To use the ${std.text.join(what, " and ")} you specified, create a new endpoint with a different name. If the existing endpoint is no longer in use and you need to reuse its name, delete it before creating the replacement.") }
+    if a.text("auto_deployment_mode") is .Some(mode) { if web_is_wide(py_str(has)) && mode != "Disabled" { fail web_fail("--auto-deployment-mode must be Disabled for ${py_str(has)} endpoint '$name'. $mode is supported only for a HomeRegion endpoint.") } }
+}
+
+/// Goes on once a person says so, or `--create` did.
+priv fn web_confirm(a: Asks, prompt: str, refusal: str) needs { World } fails { Stop } {
+    if a.is("create") { return }
+    if !std.sys.Stdio.is_tty(0) { fail web_fail(refusal) }
+    warn(prompt)
+    let t = Typist { calm: true }
+    try { let _ = if std.sys.Stdio.is_tty(1) { t.line("")? } else { kit_input()? } } catch { s => {
+        if s.code != 130 { fail web_fail("Confirmation input ended; no resources were created. Specify --create to continue without a prompt.") }
+        warn("Cancelled; no resources were created.\n")
+        fail silent(130, "")
+    } }
+}
+
+priv fn web_note_new(id: str, kind: WebKind) needs { std.sys.Stdio } { if !kind.fits(id) { warn("Runtime '$id' isn't recognized by this version of the AWS CLI. The command packages the code with its ${kind.title()} rules and lets AWS Lambda validate the runtime.\n") } }
+
+/// The runtime of this deployment, by `--runtime`, by what the function has, or by the code. `dir` is none where no code is looked at.
+priv fn web_pick_runtime(a: Asks, dir: Option<str>, old: Option<V>) -> (str, WebKind) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if web_runtime(web_text(a, "runtime", "")) is .Some(r) { if dir.is_some() { web_note_new(r.0, r.1) }; return (r.0.clone(), r.1.clone()) }
+    let found = match dir { .Some(d) => web_kinds_in(d), .None => [] }
+    let .Some(had) = old else {
+        if found.len() > 1 { fail web_bad("--code '${dir ?? ""}' contains both Node.js and Python project files, so the command cannot choose a runtime. Run it again with --runtime node or --runtime python.") }
+        if found.len() == 0 || found[0].is(.Node) { return (WEB_NODE, .Node) }
+        warn("Detected a Python application; using the $WEB_PYTHON runtime.\n")
+        return (WEB_PYTHON, .Python)
+    }
+    let id = had.copy_of("buildConfig").copy_of("runtimeConfig").str_of("runtime")
+    if id == "" { fail web_fail("The command could not determine the runtime. Specify --runtime.") }
+    let kind = web_kind_of(id)
+    if !kind.fits(id) { if dir.is_some() { web_note_new(id, kind) } }
+    else if found.len() == 1 && !found[0].is(kind) { warn("Warning: --code '${dir ?? ""}' looks like a ${found[0].title()} application, but Web Function '${a.text("name") ?? ""}' uses the $id runtime. The command keeps $id. To switch, run it again with --runtime ${found[0].alias()}.\n") }
+    (id, kind)
+}
+
+/// Where the application begins, and what that adds to the variables of the revision.
+priv fn web_pick_entry(a: Asks, mut given: WebGiven, dir: str, kind: WebKind, old: Option<V>) -> WebEntry needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let name = kind.entry_name()
+    let value = given.env.copy_of(name)
+    let inherited = false
+    if value.is_null() && !given.unset.contains(name) {
+        if old is .Some(v) { value = v.copy_of("serviceConfig").copy_of("environmentVariables").copy_of(name); inherited = !value.is_null() }
+    }
+    let replaced = false
+    if !value.is_null() && a.is("entry_point") {
+        // One can take the place of the other only where both are the same variable in the end.
+        if !inherited || kind.is(.Node) { fail web_two_entries(name, inherited) }
+        value = .Null
+        replaced = true
+    }
+    let entry = if value is .Str(own) {
+        let e = try { web_set_entry(kind, dir, own)? } catch { s => { if !inherited || s.kind != WEB_ERROR { fail s }; let t = s.clone(); t.text.push(" The variable was inherited from the deployed revision. Pass --entry-point module:object to replace it, or --unset-env $name to remove it."); fail t } }
+        warn("Using entry point '${e.shown}' from ${if inherited { "$name on the deployed revision" } else { name }}.\n")
+        e
+    } else {
+        let e = web_entry(kind, dir, a.text("entry_point"))?
+        if e.env.is_some() { warn("Using entry point '${e.shown}'.\n") }
+        e
+    }
+    if entry.env is .Some(own) {
+        given.env.set(name, text_of(own))
+        let left: Vec<str> = []
+        for k in given.unset { if k != name { left.push(k.clone()) } }
+        given.unset = left
+    } else if replaced && !given.unset.contains(name) { given.unset.push(name) }
+    entry
+}
+
+priv fn web_https(host: str) -> str { if host == "" || host.starts_with("https://") { host.clone() } else { "https://$host" } }
+
+/// The URLs in the result, for an endpoint that is known.
+priv fn web_urls(mut out: Dict, endpoint: V) {
+    let own = Dict.new()
+    if endpoint.copy_of("regionalEndpoints") is .Map(d) { for i in 0..d.len() { let host = d.values[i].str_of("domainName"); if host != "" { own.push(d.keys[i], .Str(web_https(host))) } } }
+    out.set("endpointUrl", .Str(web_https(endpoint.str_of("domainName"))))
+    if own.len() > 0 { out.set("regionalEndpointUrls", .Map(own)) }
+}
+
+/// By zone, in order.
+priv fn web_regional(out: Dict) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    if out.copy_of("regionalEndpointUrls") is .Map(d) {
+        let names = d.keys.clone()
+        names.sort()
+        for n in names { all.push((n.clone(), d.copy_of(n).text_or(""))) }
+    }
+    all
+}
+
+priv fn web_tell_regions(out: Dict) needs { std.sys.Stdio } {
+    let all: Vec<str> = []
+    for r in web_regional(out) { all.push("${r.0} -> ${r.1}") }
+    if all.len() > 0 { warn("PerRegion endpoint URLs (${all.len()}): ${std.text.join(all, ", ")}\n") }
+}
+
+/// Prints the URLs, or all of it where a format or a query is asked for.
+priv fn web_show(out: Dict, console: str, top: Top) needs { World } fails { Stop } {
+    let format = top.values.copy_of("output").text_or("")
+    if top.query.is_none() && format == "" {
+        let all = web_regional(out)
+        if all.len() == 0 { all.push(("", out.copy_of("endpointUrl").text_or(""))) }
+        for r in all { if r.1 != "" { print("${r.1}\n") } }
+    } else {
+        let some = Dict.new()
+        for i in 0..out.len() { if out.values[i].truthy() { some.push(out.keys[i], out.values[i].clone()) } }
+        let own = top.clone()
+        own.values.set("output", .Str(if format == "" { "json" } else { format.clone() }))
+        own.values.set("no_cli_pager", .Bool(true))
+        let _ = show("deploy", .Map(some), own)?
+    }
+    if console != "" && top.query.is_none() && format != "json" { warn("Console: $console\n") }
+}
+
+priv fn web_kept_package(object: Dict) needs { std.sys.Stdio } {
+    let id = object.copy_of("versionId").text_or("")
+    warn("The deployment package remains in Amazon S3: s3://${object.copy_of("bucket").text_or("")}/${object.copy_of("key").text_or("")}${if id == "" { "" } else { " (version ID: $id)" }}\n")
+}
+
+priv fn web_tag(mut c: Client, name: str, arn: str, revision: str, tags: Dict) needs { World } {
+    if tags.len() == 0 { return }
+    warn("Updating Web Function tags ...\n")
+    let r = try c.ask(c.op_named("TagResource"), .Map(dict_of([("resource", text_of(arn)), ("tags", .Map(tags.clone()))])), .None)
+    if r is .Ok(.Ok(_)) { return }
+    let why: str = ""
+    if r is .Ok(.Err(f)) {
+        let parts: Vec<str> = []
+        if f.code != "" { parts.push(f.code.clone()) }
+        let said = std.text.join(f.message.split_whitespace(), " ")
+        if said != "" { parts.push(said) }
+        let all = std.text.join(parts, ": ")
+        while all.ends_with(".") { all = "${all[..all.len() - 1]}" }
+        if parts.len() > 0 { why = " AWS error: $all." }
+    }
+    warn("Warning: Revision $revision was created, but the command couldn't confirm whether tags for Web Function '$name' were updated.$why Run 'aws lambda-web tag-resource' to verify or retry the tags.\n")
+}
+
+/// Points an endpoint at a revision. One that somebody else changed meanwhile is looked at again.
+priv fn web_point(mut c: Client, a: Asks, target: V, revision: str, first: V) -> V needs { World } fails { Stop } {
+    let name = py_str(target.need_key("endpointName")?)
+    let ask = first.clone()
+    let tried: u64 = 1
+    loop {
+        let f = match move c.ask(c.op_named("UpdateWebFunctionEndpoint"), ask, .None)? { .Ok(v) => return v, .Err(f) => f }
+        let said = std.text.lower(f.message)
+        if f.code != "ConflictException" || !said.contains("newer update") && !said.contains("versionid") || tried == 4 { fail refused_call(f, "UpdateWebFunctionEndpoint") }
+        tried += 1
+        std.sys.Clock.sleep(std.time.seconds(3))
+        let fresh = c.must(c.op_named("GetWebFunctionEndpoint"), .Map(dict_of([("functionName", text_of(a.text("name") ?? "")), ("endpointName", text_of(name))])), .None)?
+        let (next, note) = web_endpoint_ask(a, fresh, revision)?
+        if note != "" { warn("$note\n") }
+        ask = match next { .Some(v) => v.clone(), .None => return fresh }
+        warn("Endpoint '$name' was updated concurrently; retrying ...\n")
+    }
+}
+
+/// How often to tell of the wait.
+priv fn web_every(a: Asks) -> Option<i64> { let n = a.text("progress_frequency") ?? return .None; .Some(std.num.parse_i64(n) ?? 5) }
+
+/// The endpoint once it is ready.
+priv fn web_ready(mut c: Client, a: Asks, id: str, update: bool, timeout: i64) -> V needs { World } fails { Stop } {
+    match web_wait(mut c, WebWait { op: "GetWebFunctionEndpoint", name: a.text("name") ?? "", kind: "endpoint", id: id.clone(), update, timeout, every: web_every(a) })? { .Ok(v) => v, .Err(e) => fail web_fail(e.0) }
+}
+
+/// What to do with the endpoint of a function that is there: with none, point `target` at the revision, or make one.
+priv struct WebPlan { add: bool = false, target: V = .Null }
+
+priv fn web_plan(mut c: Client, a: Asks, name: str) -> WebPlan needs { World } fails { Stop } {
+    let all = web_endpoints(mut c, name)?
+    let wanted = web_text(a, "endpoint_name", "")
+    if wanted != "" {
+        let found: V = .Null
+        for e in all { if e.str_of("endpointName") == wanted { found = e.clone() } }
+        return if found.is_null() { WebPlan { add: true } } else { WebPlan { target: found } }
+    }
+    if all.len() == 0 { return WebPlan {} }
+    for e in all { if e.str_of("autoDeploymentMode") == "LatestRevision" { return WebPlan { target: e.clone() } } }
+    WebPlan { target: all[0].clone() }
+}
+
+/// Does as the plan says. `active` is whether the revision was waited for.
+priv fn web_follow(mut c: Client, a: Asks, given: WebGiven, zone: str, plan: WebPlan, revision: str, timeout: i64, active: bool) -> V needs { World } fails { Stop } {
+    let name = a.text("name") ?? ""
+    let waits = !a.is("no_wait")
+    if plan.add {
+        let id = web_text(a, "endpoint_name", "")
+        warn("Creating endpoint '$id' ...\n")
+        let made = match move try c.must(c.op_named("CreateWebFunctionEndpoint"), web_new_endpoint_ask(a, given, zone, revision), .None) {
+            .Ok(v) => v
+            .Err(s) => { warn("Revision $revision is Active, but endpoint '$id' was not created. Resolve the reported error, then run the same deploy command again.\n"); fail s }
+        }
+        if !waits { return made }
+        warn("Waiting for endpoint '$id' to become active (timeout ${timeout}s) ...\n")
+        return web_ready(mut c, a, id, false, timeout)?
+    }
+    if plan.target.is_null() {
+        warn("Revision $revision ${if active { "is Active" } else { "was created" }}, but Web Function '$name' has no endpoint. Run the command again with --endpoint-name NAME, or create one with 'aws lambda-web create-web-function-endpoint'.\n")
+        return .Null
+    }
+    let id = py_str(plan.target.need_key("endpointName")?)
+    let (ask, note) = web_endpoint_ask(a, plan.target, revision)?
+    if note != "" { warn("$note\n") }
+    let .Some(change) = ask else {
+        if note == "" { warn(if waits { "Endpoint '$id' auto-deploys the latest revision and will serve the new revision after it becomes Active.\n" } else { "With --no-wait, endpoint '$id' automatically serves the new revision after it becomes Active.\n" }) }
+        if !waits { return plan.target.clone() }
+        warn("Waiting for endpoint '$id' to become active (timeout ${timeout}s) ...\n")
+        return web_ready(mut c, a, id, false, timeout)?
+    }
+    warn("Updating endpoint '$id' ...\n")
+    let changed = match move try web_point(mut c, a, plan.target, revision, change) {
+        .Ok(v) => v
+        .Err(s) => { warn("Revision $revision is Active, but the endpoint update returned an error. Endpoint '$id' might have been partially updated. Check its current configuration with 'aws lambda-web get-web-function-endpoint --function-name $name --endpoint-name $id' before retrying the deploy.\n"); fail s }
+    }
+    if !waits { return changed }
+    warn("Waiting for endpoint '$id' update to complete (timeout ${timeout}s) ...\n")
+    web_ready(mut c, a, id, true, timeout)?
+}
+
+/// Takes the keys that another client has found, and how to get new ones.
+priv fn Client.lend(mut c: Client, from: Client) { c.lender = from.lender.clone(); c.keys = from.keys.clone(); c.lent = from.lent }
+
+priv fn web_deploy(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let name = a.text("name") ?? ""
+    if !web_is_function(name) { fail web_bad("function name '$name' is invalid: must be 2-64 characters, only alphanumeric, hyphens, and underscores, and must not start or end with a hyphen or underscore") }
+    let starts = a.is("hello_world")
+    let dir = web_text(a, "code", if starts { "./$name" } else { "" })
+    let reuses = dir == ""
+    if starts { web_check_starter(a, dir)? }
+    else if !reuses && !is_dir(dir) { fail web_bad("--code '$dir' must be a directory that contains the Web Function source code. To deploy a prebuilt .zip file, use 'aws lambda-web create-web-function' or 'aws lambda-web create-web-function-revision'. To create a starter application, use --hello-world.") }
+    let given = web_given(a)?
+    if reuses { web_check_reuse(a, given)? }
+    if a.is("entry_point") { for n in [WEB_NODE_ENTRY, WEB_PYTHON_ENTRY] { if given.env.has(n) { fail web_two_entries(n, false) } } }
+    let tags = web_pairs(web_items(a, "tags"), "--tags", true)?
+    web_check_bounds(a, given)?
+    let zone = top.s.region_or_own()? ?? ""
+    if zone == "" { fail web_fail("You must specify an AWS Region. Pass --region, set AWS_DEFAULT_REGION, or configure a default region with 'aws configure'.") }
+    let partition: str = ""
+    if root.value(root.field(root.meta_word(0), "partitions")) is .List(all) { for p in all { if is_partition_region(p, zone) { partition = p.str_of("id"); break } } }
+    if partition == "" { fail general("Unknown region: '$zone'. No partition found for provided region_name.") }
+
+    let sts = side_client(root, "sts", top, .Some(zone.clone()))?
+    let inner = top.clone()
+    inner.g.endpoint = .None
+    let s3 = Client.open(root, service_number(root, "s3api") ?? 0, top.s, inner.g, .Some(zone.clone()), Lender.none())?
+    s3.from_files = true
+    s3.sums_first = true
+    let c = Client.open(root, service, top.s, top.g, .Some(zone.clone()), Lender.none())?
+    let who = match move try sts.ask(sts.op_named("GetCallerIdentity"), .Map(Dict.new()), .None) {
+        .Ok(.Ok(v)) => v
+        .Err(s) if !(s.lack is .None) => fail s
+        _ => fail web_fail("Unable to retrieve the AWS account ID with AWS Security Token Service (AWS STS) GetCallerIdentity. Verify your credentials and sts:GetCallerIdentity permission.")
+    }
+    let account = py_str(who.need_key("Account")?)
+    s3.lend(sts)
+    c.lend(sts)
+
+    let creating = match move c.ask(c.op_named("GetWebFunction"), .Map(dict_of([("functionName", text_of(name))])), .None)? { .Ok(_) => false, .Err(f) => if f.code == "ResourceNotFoundException" { true } else { fail refused_call(f, "GetWebFunction") } }
+    if starts && !creating { fail web_fail("Web Function '$name' already exists. --hello-world creates a starter application for a new Web Function. Remove --hello-world to deploy existing code, or specify a new --name.") }
+    if reuses && creating { fail web_fail("Web Function '$name' doesn't exist. Specify --code to create it, or use --hello-world to create a starter application. Omit --code only when you update configuration for an existing Web Function.") }
+    let looked: Option<str> = if reuses || starts { .None } else { .Some(dir.clone()) }
+    let old: Option<V> = .None
+    let plan = WebPlan {}
+    let (runtime, kind): (str, WebKind) = (WEB_NODE, .Node)
+    if creating {
+        if given.unset.len() > 0 { fail web_bad("--unset-env can be used only when updating an existing Web Function. Web Function '$name' doesn't exist. To set environment variables when you create it, use --env.") }
+        web_check_new_endpoint(a, given, zone)?
+        let picked = web_pick_runtime(a, looked, .None)?
+        runtime = picked.0.clone()
+        kind = picked.1.clone()
+        if starts {
+            warn("Creating starter application in $dir ...\n")
+            web_write_starter(dir, name, kind)?
+        } else {
+            web_confirm(a, "Web Function '$name' doesn't exist in AWS Region '$zone'. Creating it also creates an endpoint. It can also create an AWS IAM execution role and an Amazon S3 bucket. Press Enter to continue, or press Ctrl+C to cancel.\n", "Web Function '$name' doesn't exist in AWS Region '$zone'. Creating the Web Function also creates an endpoint and can create an AWS IAM execution role and an Amazon S3 bucket. Run the command again with --create to confirm resource creation, or verify --name and --region.")?
+        }
+    } else {
+        let last = web_revision(mut c, name)?
+        if last.copy_of("errors") is .List(l) { for e in l { if e.str_of("attribute") == "serviceConfig.environmentVariables" {
+            let code = e.str_of("errorCode")
+            let said = e.str_of("errorMessage")
+            if said == "" { said = "The service could not read the environment variables." }
+            said = "${said[..web_end(said)]}"
+            if !said.ends_with(".") && !said.ends_with("!") && !said.ends_with("?") { said.push(".") }
+            fail web_fail("The command can't safely deploy a new revision for Web Function '$name' because its environment variables aren't readable. The service reported ${if code == "" { "UnknownError" } else { code }}: $said Resolve the error and run the command again.")
+        } } }
+        let picked = web_pick_runtime(a, looked, .Some(last.clone()))?
+        runtime = picked.0.clone()
+        kind = picked.1.clone()
+        plan = web_plan(mut c, a, name)?
+        if plan.add { web_check_new_endpoint(a, given, zone)? }
+        else if !plan.target.is_null() { web_check_endpoint(a, given, plan.target)? }
+        else {
+            let all: Vec<str> = []
+            for k in ["endpoint-type", "auth-type", "auto-deployment-mode", "regions", "description", "max-environments", "rate-limit"] { if a.text(k.replace("-", "_")).is_some() { all.push("--$k") } }
+            if all.len() > 0 { fail web_fail("Web Function '$name' has no endpoint. Specify --endpoint-name to create one before using ${std.text.join(all, ", ")}.") }
+        }
+        if plan.add { let id = a.text("endpoint_name") ?? ""; web_confirm(a, "Endpoint '$id' doesn't exist for Web Function '$name'. Press Enter to create it, or press Ctrl+C to cancel.\n", "Endpoint '$id' doesn't exist for Web Function '$name'. Run the command again with --create to create it, or verify --endpoint-name.")? }
+        old = .Some(last)
+    }
+
+    let object = Dict.new()
+    let package: Vec<u8> = []
+    if reuses {
+        let had = (old.clone() ?? .Null).copy_of("buildConfig").copy_of("codeConfig").copy_of("s3Object")
+        if !had.copy_of("bucket").truthy() || !had.copy_of("key").truthy() { fail web_fail("The latest revision for '$name' doesn't include an Amazon S3 code location. Specify --code to upload a deployment package.") }
+        for k in ["bucket", "key", "versionId"] { object.push(k, had.copy_of(k)) }
+        warn("Reusing deployed code from s3://${object.copy_of("bucket").text_or("")}/${object.copy_of("key").text_or("")}. No deployment package was uploaded.\n")
+    } else {
+        let entry = web_pick_entry(a, mut given, dir, kind, old)?
+        web_check_packages(kind, dir, runtime)
+        warn("Creating deployment package ...\n")
+        package = web_package(kind, dir, entry, a.is("include_hidden_files"), web_items(a, "force_include"))?
+        if package.len() > 536870912 { fail web_bad("The deployment package is ${package.len()} bytes and exceeds the 512 MB limit. Remove unused dependencies or development files from the code directory.") }
+        warn("Preparing Amazon S3 bucket ...\n")
+        object.push("bucket", .Str(web_bucket(mut s3, account, zone, partition, a.text("bucket_name"))?))
+    }
+    let role = web_text(a, "execution_role_arn", "")
+    if creating || role != "" {
+        if creating { warn(if role == "" { "Preparing AWS IAM execution role ...\n" } else { "Validating AWS IAM execution role ...\n" }) }
+        let iam = Client.open(root, service_number(root, "iam") ?? 0, top.s, inner.g, .Some(zone.clone()), Lender.none())?
+        iam.lend(sts)
+        role = web_role(mut iam, name, partition, account, role)?
+    } else {
+        role = (old.clone() ?? .Null).copy_of("serviceConfig").str_of("executionRoleArn")
+        if role == "" { fail web_fail("The latest revision for '$name' doesn't include an execution role. Specify --execution-role-arn.") }
+    }
+    if !reuses {
+        warn("Uploading deployment package ...\n")
+        object = web_upload(mut s3, object.copy_of("bucket").text_or(""), name, package)?
+        package = []
+    }
+
+    let domain: str = match partition { "aws" => "console.aws.amazon.com", "aws-cn" => "console.amazonaws.cn", "aws-us-gov" => "console.amazonaws-us-gov.com", _ => "" }
+    let console: str = if domain == "" { "" } else { "https://$zone.$domain/lambda/home#/web-functions/$name" }
+    let timeout = std.num.parse_i64(a.text("activation_timeout") ?? "600") ?? 600
+    let out = dict_of([("functionArn", .Null), ("endpointUrl", .Str("")), ("roleArn", text_of(role)), ("bucketName", object.copy_of("bucket")), ("objectKey", object.copy_of("key"))])
+    if creating {
+        let ask = web_create_ask(a, given, tags, role, object, zone, runtime)
+        warn("Creating Lambda Web Function ...\n")
+        let made = match move try web_create(mut c, ask) { .Ok(v) => v, .Err(s) => { web_kept_package(object); fail s } }
+        out.set("functionArn", made.need_key("functionArn")?)
+        out.push("consoleUrl", text_of(console))
+        if !a.is("no_wait") {
+            warn("Waiting for endpoint to become active (timeout ${timeout}s) ...\n")
+            web_urls(mut out, web_ready(mut c, a, web_text(a, "endpoint_name", "dev"), false, timeout)?)
+            web_tell_regions(out)
+        }
+        web_show(out, console, top)?
+        return 0
+    }
+
+    let ask = web_revision_ask(a, given, role, object, old ?? .Null, runtime)
+    warn("Creating Web Function revision ...\n")
+    let made = match move try c.must(c.op_named("CreateWebFunctionRevision"), ask, .None) { .Ok(v) => v, .Err(s) => { if !reuses { web_kept_package(object) }; fail s } }
+    let revision = py_str(made.need_key("revisionId")?)
+    let arn = made.need_key("revisionArn")?
+    out.set("functionArn", made.need_key("functionArn")?)
+    out.push("revisionId", text_of(revision))
+    out.push("revisionArn", arn)
+    out.push("consoleUrl", text_of(console))
+    web_tag(mut c, name, py_str(made.need_key("functionArn")?), revision, tags)
+    let asks = plan.add || !plan.target.is_null() && web_endpoint_ask(a, plan.target, revision)?.0.is_some()
+    let waits = !a.is("no_wait")
+    if waits || asks {
+        warn(if waits { "Waiting for revision $revision to become active (timeout ${timeout}s) ...\n" } else { "Waiting for revision $revision to become Active before submitting endpoint changes (timeout ${timeout}s) ...\n" })
+            if web_wait(mut c, WebWait { op: "GetWebFunctionRevision", name: name.clone(), kind: "revision", id: revision.clone(), timeout, every: web_every(a) })? is .Err(e) {
+            if waits { fail web_fail(e.0) }
+            let id = if plan.add { a.text("endpoint_name") ?? "" } else { py_str(plan.target.copy_of("endpointName")) }
+            let (step, done): (str, str) = if plan.add { ("creation", "created") } else { ("update", "updated") }
+            fail web_fail("${e.0} Endpoint '$id' was not $done. ${if e.1 { "Check the revision status with the command shown above. After it becomes Active, run the same deploy command again to retry the endpoint $step." } else { "Resolve the revision failure, then run the same deploy command again to retry the endpoint $step." }}")
+        }
+    }
+    let endpoint = web_follow(mut c, a, given, zone, plan, revision, timeout, waits || asks)?
+    if !waits { endpoint = if plan.target.str_of("domainName") == "" { V.Null } else { plan.target.clone() } }
+    web_urls(mut out, endpoint)
+    web_tell_regions(out)
+    web_show(out, console, top)?
+    0
+}
+
+/// `rstrip`.
+priv fn web_end(s: str) -> u64 { let n = s.len(); while n > 0 && web_is_gap(s.byte(n - 1)) { n -= 1 }; n }
+
+pub fn lambda_web_deploy(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    try { web_deploy(root, service, a, top)? } catch { s => {
+        if s.kind != WEB_ERROR { fail s }
+        let v: V = .Map(dict_of([("Error", .Map(dict_of([("Code", .Str(WEB_ERROR)), ("Message", text_of(s.text))])))]))
+        let out: str = ""
+        match std.text.lower(top.values.copy_of("cli_error_format").text_or("")) {
+            "json" => out = "${json_text(v, PRETTY)}\n"
+            "yaml" => out = yaml_text(v)
+            "text" => text_output(mut out, v)?
+            "table" => out = table_output("error", v, match top.values.copy_of("color").text_or("auto") { "on" => true, "off" => false, _ => std.sys.Stdio.is_tty(1) }, terminal_width())?
+            _ => out = "Error: ${s.text}\n"
+        }
+        fail silent(s.code, out)
+    } }
+}

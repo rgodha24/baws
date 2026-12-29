@@ -1,0 +1,126 @@
+/// `aws datapipeline list-runs`.
+namespace aws
+
+priv fn run_between(field: str, from: str, to: str) -> V { run_selector(field, "BETWEEN", [from.clone(), to.clone()]) }
+
+priv fn run_selector(field: str, how: str, values: Vec<str>) -> V {
+    let own = Dict.new()
+    own.push("type", text_of(how))
+    own.push("values", emr_strs(values))
+    let d = Dict.new()
+    d.push("fieldName", text_of(field))
+    d.push("operator", .Map(own))
+    .Map(d)
+}
+
+priv fn run_trimmed(text: str) -> Vec<str> { let out: Vec<str> = []; for x in text.split(",") { out.push(x.trim()) }; out }
+
+priv fn run_runs_selectors(a: Asks) -> V needs { World } fails { Stop } {
+    let out: Vec<V> = []
+    let status: Vec<str> = []
+    if a.text("status") is .Some(text) {
+        let known = "waiting, pending, cancelled, running, finished, failed, waiting_for_runner, waiting_on_dependencies, shutting_down"
+        for s in run_trimmed(text) {
+            if !known.split(", ").contains(s) { fail bad_params("Invalid status: $s, must be one of: $known") }
+            status.push(std.text.upper(s))
+        }
+    }
+    let any = false
+    for q in [("start_interval", "@actualStartTime"), ("schedule_interval", "@scheduledStartTime")] {
+        let .Some(text) = a.text(q.0) else { continue }
+        any = true
+        let ends = run_trimmed(text)
+        if ends.len() < 2 { fail general("list index out of range") }
+        out.push(run_between(q.1, ends[0], ends[1]))
+    }
+    if !any {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        out.push(run_between("@actualStartTime", "${When { wall: now - 4 * 86400 }.iso()[..19]}", "${When { wall: now }.iso()[..19]}"))
+    }
+    if a.text("status").is_some() { out.push(run_selector("@status", "EQ", status)) }
+    let d = Dict.new()
+    d.push("selectors", .List(out))
+    .Map(d)
+}
+
+/// Whether one run comes before another: by when it was planned, then by name.
+priv fn run_comes_before(a: V, b: V) -> bool fails { Stop } {
+    for key in ["@scheduledStartTime", "name"] {
+        let x = a.copy_of(key)
+        let y = b.copy_of(key)
+        if same_value(x, y) { continue }
+        if x is .Str(s) && y is .Str(t) { return s < t }
+        fail general("'<' not supported between instances of ${emr_bare_type(py_type(x))} and ${emr_bare_type(py_type(y))}")
+    }
+    false
+}
+
+/// What a run has there, in just so many characters.
+priv fn run_fitted(r: V, key: str, size: u64) -> str {
+    let text = if r.get(key).is_some() { py_str(r.copy_of(key)) } else { "" }
+    let out: str = ""
+    let n: u64 = 0
+    for c in letters(text) { if n < size { out.push(c); n += 1 } }
+    pad(out, size)
+}
+
+priv fn run_show_runs(v: V) needs { World } fails { Stop } {
+    let under = "       ${pad("ID", 50)}  ${pad("Started", 19)}  ${pad("Ended", 19)}"
+    let out = "       ${pad("Name", 50)}  ${pad("Scheduled Start", 19)}  ${pad("Status", 23)}\n$under\n${std.text.repeat("-", under.len())}\n"
+    // A query can leave anything, and it is gone through as Python would.
+    let rows: Vec<V> = match v { .List(l) => l.clone(), .Map(d) => emr_list_in(emr_strs(d.keys)), .Str(s) => emr_list_in(emr_strs(letters(s))), _ => { print(out); fail general("${emr_bare_type(py_type(v))} object is not iterable") } }
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let no: str = match r {
+            .Map(_) => if r.get("@componentParent").is_none() { "'@componentParent'" } else if r.get("@id").is_none() { "'@id'" } else { "" }
+            .Str(_) => "string indices must be integers, not 'str'"
+            .List(_) => "list indices must be integers or slices, not str"
+            _ => "${emr_bare_type(py_type(r))} object is not subscriptable"
+        }
+        if no != "" { print(out); fail general(no) }
+        out.push("${left_pad("${i + 1}", 4)}.  ${run_fitted(r, "@componentParent", 50)}  ${run_fitted(r, "@scheduledStartTime", 19)}  ${run_fitted(r, "@status", 23)}\n")
+        out.push("       ${run_fitted(r, "@id", 50)}  ${run_fitted(r, "@actualStartTime", 19)}  ${run_fitted(r, "@actualEndTime", 19)}\n\n")
+    }
+    print(out)
+}
+
+pub fn pipeline_runs(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let id = a.values.copy_of("pipeline_id")
+    let ask = Dict.new()
+    ask.push("pipelineId", id.clone())
+    ask.push("sphere", .Str("INSTANCE"))
+    ask.push("query", run_runs_selectors(a)?)
+    let op = c.op_named("QueryObjects")
+    let w = Walk.open(move c, op, ask, Dict.new())?
+    let .List(ids) = w.whole()?.copy_of("ids") else { fail general("'ids'") }
+    let d = client_for(root, service, top)?
+    let runs: Vec<V> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let part: Vec<V> = []
+        for i in at..std.num.min(at + 100, ids.len()) { part.push(ids[i].clone()) }
+        at += 100
+        let ask = Dict.new()
+        ask.push("pipelineId", id.clone())
+        ask.push("objectIds", .List(part))
+        let .List(found) = d.must(d.op_named("DescribeObjects"), .Map(ask), .None)?.copy_of("pipelineObjects") else { fail general("'pipelineObjects'") }
+        for o in found {
+            let run = Dict.new()
+            run.push("@id", o.copy_of("id"))
+            run.push("name", o.copy_of("name"))
+            if o.copy_of("fields") is .List(l) { for f in l { run.set(f.str_of("key"), if f.get("stringValue").is_some() { f.copy_of("stringValue") } else { f.copy_of("refValue") }) } }
+            // Each goes to its place among those before it.
+            let one: V = .Map(run)
+            let place = runs.len()
+            while place > 0 { if !run_comes_before(one, runs[place - 1])? { break }; place -= 1 }
+            let _ = try runs.insert(place, one)
+        }
+    }
+    if top.values.copy_of("output").is_null() {
+        let v: V = match top.query { .Some(q) => try { q.search(V.List(runs.clone()))? } catch { BadQuery { message } => fail general(message) }, .None => V.List(runs.clone()) }
+        run_show_runs(v)?
+        return 0
+    }
+    show("list-runs", .List(runs), top)?
+}

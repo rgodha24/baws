@@ -8,6 +8,19 @@ pub fn Asks.text(a: Asks, key: str) -> Option<str> { match a.values.copy_of(key)
 
 pub fn Asks.is(a: Asks, key: str) -> bool { a.values.copy_of(key).truthy() }
 
+/// Whether [[run_special]] has it.
+priv fn is_here(command: str) -> bool {
+    match command {
+        "configure" | "configure list" | "configure get" | "configure set" | "configure list-profiles" | "configure import"
+        | "configure export-credentials" | "ecr get-login-password" | "ecr-public get-login-password" | "rds generate-db-auth-token"
+        | "dsql generate-db-connect-auth-token" | "dsql generate-db-connect-admin-auth-token" | "eks get-token" | "eks update-kubeconfig"
+        | "logs tail" | "s3 ls" | "s3 website" | "s3 presign" | "s3 mb" | "s3 rb" | "s3 cp" | "s3 mv" | "s3 rm" | "s3 sync" | "sso login"
+        | "configure sso" | "configure sso-session" | "sso logout" | "codecommit credential-helper store"
+        | "codecommit credential-helper erase" => true
+        _ => login_has(command) || emr_has(command) || ecs_has(command) || cfn_has(command) || agents_has(command) || live_has(command)
+    }
+}
+
 /// `BasicCommand.__call__`: finds the subcommand, or else reads the arguments and runs.
 pub fn special_command(root: Table, t: Table, service: u64, c: Cmd, command: str, mut top: Top) -> u8 needs { World } fails { Stop } {
     if top.s.broken is .Some(why) && c.sub_count == 0 { fail general(why) }
@@ -23,11 +36,14 @@ pub fn special_command(root: Table, t: Table, service: u64, c: Cmd, command: str
             return special_command(root, t, service, t.cmd(k), "$command ${found.0}", mut top)?
         }
     }
-    if top.words.len() == 1 && top.words[0] == "help" { return help(command)? }
+    if top.help || top.words.len() == 1 && top.words[0] == "help" { return help(command, c.sub_count > 0, top)? }
     let actions: Vec<Action> = []
-    for a in args { if a.nargs != 99 { actions.push(action_of(t, a, a.required)) } }
+    let given = emr_given(command, top)?
+    for a in args { if a.nargs != 99 { actions.push(action_of(t, a, a.required && !emr_gives(given, t.str(a.name)))) } }
     if c.sub_count > 0 { actions.push(sub_action(t, c.subs, c.sub_count, "subcommand", MAYBE)) }
     let p = try { parse_args(actions, top.words)? } catch { e => fail usage_stop(e) }
+    // Before any file is read, which the real one couldn't do again if it is a pipe.
+    if c.sub_count == 0 && !is_here(command) { fail unsupported("The command $command") }
     let words = command.split(" ")
     for a in args {
         if a.nargs == 99 { continue }
@@ -43,14 +59,14 @@ pub fn special_command(root: Table, t: Table, service: u64, c: Cmd, command: str
         }
         p.values.set(key, move v)
     }
-    if p.rest.len() > 0 { fail bad_params("Unknown options: ${std.text.join(p.rest, ",")}") }
+    if p.rest.len() > 0 { fail bad_params(unknown_message(p.rest, known_options(t, args))).lacks(.Early) }
     let asks = Asks { values: p.values, command: command.clone() }
     run_special(root, service, asks, c.sub_count > 0, mut top)?
 }
 
 priv fn run_special(root: Table, service: u64, a: Asks, has_subs: bool, mut top: Top) -> u8 needs { World } fails { Stop } {
     match a.command {
-        "configure" => configure(top)?
+        "configure" => configure(root, mut top)?
         "configure list" => configure_list(top)?
         "configure get" => configure_get(a, top)?
         "configure set" => configure_set(a, top)?
@@ -79,6 +95,12 @@ priv fn run_special(root: Table, service: u64, a: Asks, has_subs: bool, mut top:
         "sso logout" => sso_logout(root, top)?
         "codecommit credential-helper store" | "codecommit credential-helper erase" => 0
         _ => {
+            if login_has(a.command) { return login_run(root, service, a, mut top)? }
+            if emr_has(a.command) { return emr_run(root, service, a, mut top)? }
+            if ecs_has(a.command) { return ecs_run(root, service, a, mut top)? }
+            if cfn_has(a.command) { return cfn_run(root, service, a, mut top)? }
+            if agents_has(a.command) { return agents_run(root, service, a, mut top)? }
+            if live_has(a.command) { return live_run(root, service, a, mut top)? }
             if has_subs { fail too_few(a.command) }
             fail unsupported("The command ${a.command}")
         }
@@ -114,7 +136,7 @@ priv fn connect_token(root: Table, service: u64, top: Top, host: str, pairs: Vec
 }
 
 /// `validate_mutually_exclusive` for two arguments.
-priv fn not_both(a: Asks, x: str, y: str) fails { Stop } {
+pub fn not_both(a: Asks, x: str, y: str) fails { Stop } {
     for i in 0..a.values.len() {
         let key = a.values.keys[i].clone()
         if a.values.values[i].is_null() || key != x && key != y { continue }
@@ -139,7 +161,7 @@ priv fn eks_token(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { 
     not_both(a, "cluster_name", "cluster_id")?
     let id = a.text("cluster_id") ?? ""
     if id == "" { id = a.text("cluster_name") ?? "" }
-    if id == "" { fail Stop { code: 1, text: "Either parameter --cluster-name or --cluster-id must be specified.\n" } }
+    if id == "" { fail silent(1, "Either parameter --cluster-name or --cluster-id must be specified.\n") }
     let url = c.presign_call("GetCallerIdentity", .Map(Dict.new()), [("x-k8s-aws-id", id)], "60")?
     let sum = to_base64(url).replace("+", "-").replace("/", "_").replace("=", "")
     let status = Dict.new()

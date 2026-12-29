@@ -1,0 +1,373 @@
+/// Watching the resources of an ECS Express Gateway service, as lines of text.
+namespace aws
+
+/// A resource, or a group of them.
+priv struct EcsRes {
+    kind: str
+    id: Option<str> = .None
+    status: Option<str> = .None
+    /// When it changed, in seconds since 1970.
+    at: Option<f64> = .None
+    reason: Option<str> = .None
+    info: Option<str> = .None
+    group: bool = false
+    items: Vec<EcsRes> = []
+}
+
+/// Why a look at the service came to nothing.
+priv enum EcsLook { Wrong(str), Inactive, Halted, Ended(Stop) }
+
+priv fn EcsRes.key(r: EcsRes) -> str { "${r.kind}/${r.id ?? ""}" }
+
+/// A group, where the last of those with the same key counts.
+priv fn group_of(kind: str, id: Option<str>, items: Vec<EcsRes>) -> EcsRes {
+    let out: Vec<EcsRes> = []
+    for r in items {
+        let key = r.key()
+        let i: u64 = 0
+        while i < out.len() && out[i].key() != key { i += 1 }
+        if i < out.len() { out[i] = r.clone() } else { out.push(r.clone()) }
+    }
+    EcsRes { kind: kind.clone(), id: id.clone(), group: true, items: out }
+}
+
+/// Both together. Of one resource the newer is kept.
+priv fn EcsRes.joined(a: EcsRes, b: EcsRes) -> EcsRes fails { EcsLook } {
+    if !a.group {
+        let theirs = b.at ?? 0.0
+        if theirs == 0.0 { return a.clone() }
+        let .Some(ours) = a.at else { fail .Ended(general("'>=' not supported between instances of 'NoneType' and 'float'")) }
+        return if ours >= theirs { a.clone() } else { b.clone() }
+    }
+    let all = a.items.clone()
+    for r in b.items { all.push(r.clone()) }
+    let kinds: Vec<str> = []
+    for r in all { if !kinds.contains(r.kind) { kinds.push(r.kind.clone()) } }
+    let out: Vec<EcsRes> = []
+    for k in kinds {
+        let named = false
+        for r in all { if r.kind == k && (r.id ?? "") != "" { named = true } }
+        for r in all {
+            if r.kind != k || named && (r.id ?? "") == "" { continue }
+            let key = r.key()
+            let i: u64 = 0
+            while i < out.len() && out[i].key() != key { i += 1 }
+            if i < out.len() { out[i] = out[i].joined(r)? } else { out.push(r.clone()) }
+        }
+    }
+    group_of(a.kind, a.id, out)
+}
+
+/// What only the first has, and what only the second has.
+priv fn EcsRes.apart(a: EcsRes, b: EcsRes) -> (EcsRes, EcsRes) {
+    let mine: Vec<str> = []
+    let theirs: Vec<str> = []
+    for r in a.items { mine.push(r.key()) }
+    for r in b.items { theirs.push(r.key()) }
+    // A kind that has no name here yet stands for all that have one there.
+    let nameless: Vec<str> = []
+    for k in mine { if k.ends_with("/") { let t = k.clone(); while t.ends_with("/") { t = "${t[..t.len() - 1]}" }; nameless.push("$t/") } }
+    let ours: Vec<EcsRes> = []
+    let others: Vec<EcsRes> = []
+    for r in a.items {
+        let i: u64 = 0
+        while i < theirs.len() && theirs[i] != r.key() { i += 1 }
+        if i == theirs.len() { ours.push(r.clone()) } else if r.group { let (own, _) = r.apart(b.items[i]); ours.push(own) }
+    }
+    for r in b.items {
+        let i: u64 = 0
+        while i < mine.len() && mine[i] != r.key() { i += 1 }
+        if i < mine.len() { if a.items[i].group { let (_, own) = a.items[i].apart(r); others.push(own) }; continue }
+        let covered = false
+        for n in nameless { if r.key().starts_with(n) { covered = true } }
+        if !covered { others.push(r.clone()) }
+    }
+    (group_of(a.kind, a.id, ours), group_of(a.kind, a.id, others))
+}
+
+priv fn EcsRes.leaves(r: EcsRes, mut out: Vec<EcsRes>) { if r.group { for x in r.items { x.leaves(mut out) } } else { out.push(r.clone()) } }
+
+priv fn EcsRes.same(a: EcsRes, b: EcsRes) -> bool { a.status == b.status && a.reason == b.reason && a.at == b.at && a.info == b.info }
+
+priv fn tint(on: bool, code: str, text: str) -> str { if on { "\x1b[${code}m$text\x1b[0m" } else { text.clone() } }
+
+priv fn status_tint(on: bool, status: str, text: str) -> str {
+    tint(on, match status { "" | "ACTIVE" | "SUCCESSFUL" => "32", "FAILED" => "31", "DELETED" => "33", _ => "35" }, text)
+}
+
+/// `YYYY-MM-DD HH:MM:SSZ`.
+priv fn day_time(seconds: i64) -> str { let s = When { wall: seconds }.iso(); "${s[..10]} ${s[11..19]}Z" }
+
+priv fn EcsRes.line(r: EcsRes, stamp: str, on: bool) -> str {
+    let status = r.status ?? ""
+    let id = r.id ?? ""
+    let out = "[$stamp] ${tint(on, "36", r.kind)}"
+    if id != "" { out.push(" ${status_tint(on, status, id)}") }
+    if status != "" { out.push(" [${status_tint(on, status, status)}]") }
+    if (r.reason ?? "") != "" { out.push("\n  Reason: ${r.reason ?? ""}") }
+    if (r.at ?? 0.0) != 0.0 { out.push("\n  Last Updated At: ${day_time(std.f64.floor(r.at ?? 0.0).to_i64())}") }
+    if (r.info ?? "") != "" { out.push("\n  Info: ${r.info ?? ""}") }
+    out
+}
+
+// What the service says.
+priv fn said_in(v: V, key: str) -> Option<str> { match v.copy_of(key) { .Null => .None, x => .Some(py_str(x)) } }
+
+priv fn list_in(v: V, key: str) -> Vec<V> { match v.copy_of(key) { .List(l) => l.clone(), _ => [] } }
+
+priv fn resource_of(v: V, kind: str) -> EcsRes needs { std.sys.Clock } {
+    let at: Option<f64> = match v.copy_of("updatedAt") {
+        .Null => .None
+        .Float(f) => .Some(f)
+        .Num(n) => py_parse_float(n)
+        x => match when_of(x) { .Some(w) => .Some(w.epoch().to_f64() + w.micros.to_f64() / 1000000.0), .None => .None }
+    }
+    EcsRes { kind: kind.clone(), id: said_in(v, "arn"), status: said_in(v, "status"), at, reason: said_in(v, "statusReason") }
+}
+
+priv fn resources_of(items: Vec<V>, kind: str) -> Vec<EcsRes> needs { std.sys.Clock } { let out: Vec<EcsRes> = []; for v in items { out.push(resource_of(v, kind)) }; out }
+
+priv fn path_of(p: V) -> EcsRes needs { std.sys.Clock } {
+    let out: Vec<EcsRes> = []
+    for q in [("loadBalancer", "LoadBalancer", false), ("loadBalancerSecurityGroups", "LoadBalancerSecurityGroup", true), ("certificate", "Certificate", false), ("listener", "Listener", false), ("rule", "Rule", false), ("targetGroups", "TargetGroup", true)] {
+        let v = p.copy_of(q.0)
+        if !v.truthy() { continue }
+        if q.2 { for r in resources_of(list_in(p, q.0), q.1) { out.push(r.clone()) } } else { out.push(resource_of(v, q.1)) }
+    }
+    group_of("IngressPath", said_in(p, "endpoint"), out)
+}
+
+/// The resources a revision of the service has made.
+priv fn revision_of(revision: V) -> EcsRes needs { std.sys.Clock } {
+    let own = revision.copy_of("ecsManagedResources")
+    let out: Vec<EcsRes> = []
+    if own.get("ingressPaths").is_some() {
+        let paths: Vec<EcsRes> = []
+        for p in list_in(own, "ingressPaths") { paths.push(path_of(p)) }
+        out.push(group_of("IngressPaths", .None, paths))
+    }
+    if own.get("autoScaling").is_some() {
+        let auto = own.copy_of("autoScaling")
+        let all: Vec<EcsRes> = if auto.copy_of("scalableTarget").truthy() { [resource_of(auto.copy_of("scalableTarget"), "ScalableTarget")] } else { [] }
+        for r in resources_of(list_in(auto, "applicationAutoScalingPolicies"), "ApplicationAutoScalingPolicy") { all.push(r.clone()) }
+        out.push(group_of("AutoScalingConfiguration", .None, all))
+    }
+    for q in [("metricAlarms", "MetricAlarms", "MetricAlarm"), ("serviceSecurityGroups", "ServiceSecurityGroups", "SecurityGroup"), ("logGroups", "LogGroups", "LogGroup")] {
+        if own.get(q.0).is_some() { out.push(group_of(q.1, .None, resources_of(list_in(own, q.0), q.2))) }
+    }
+    group_of("", .None, out)
+}
+
+/// The list in an answer, once its failures are none.
+priv fn checked_list(v: V, name: str, field: str, late: bool) -> Vec<V> fails { EcsLook } {
+    let lines: Vec<str> = []
+    for f in list_in(v, "failures") { if f.str_of("arn") == "" || f.str_of("reason") == "" { fail .Wrong("Invalid failure response: missing arn or reason") } }
+    for f in list_in(v, "failures") {
+        // It may only not be there yet.
+        if late && f.str_of("reason") == "MISSING" { continue }
+        lines.push("${f.str_of("arn")} failed with ${f.str_of("reason")}")
+    }
+    if lines.len() > 0 { fail .Wrong("$name:\n${std.text.join(lines, "\n")}") }
+    if v.copy_of(field).is_null() { fail .Wrong("$name response is missing $field") }
+    list_in(v, field)
+}
+
+priv struct EcsWatch {
+    c: Client
+    arn: str
+    /// `RESOURCE` or `DEPLOYMENT`.
+    view: str
+    color: bool
+    got: Option<EcsRes> = .None
+    note: str = ""
+    seen: Vec<EcsRes> = []
+}
+
+priv fn EcsWatch.ask(mut w: EcsWatch, name: str, ask: Dict, watch: view Option<std.sys.SignalWatcher>) -> V needs { World } fails { EcsLook } {
+    let op = w.c.op_named(name)
+    let r = try { w.c.ask(op, .Map(ask.clone()), .None)? } catch { e => fail .Ended(e) }
+    if stopped(watch, 0) { fail .Halted }
+    match move r {
+        .Ok(v) => v
+        .Err(f) => {
+            if f.code == "InvalidParameterException" && f.message.contains("Cannot call DescribeServiceRevisions for a service that is INACTIVE") { fail .Inactive }
+            fail .Ended(refused_call(f, name))
+        }
+    }
+}
+
+priv fn EcsWatch.revisions(mut w: EcsWatch, arns: Vec<V>, watch: view Option<std.sys.SignalWatcher>) -> Vec<V> needs { World } fails { EcsLook } {
+    let v = w.ask("DescribeServiceRevisions", dict_of([("serviceRevisionArns", .List(arns.clone()))]), watch)?
+    checked_list(v, "DescribeServiceRevisions", "serviceRevisions", true)?
+}
+
+/// The resources of these revisions as one; `None` while some of them can't be described, or there are none.
+priv fn EcsWatch.together(mut w: EcsWatch, arns: Vec<V>, mut found: u64, watch: view Option<std.sys.SignalWatcher>) -> Option<EcsRes> needs { World } fails { EcsLook } {
+    let all = w.revisions(arns, watch)?
+    found = all.len()
+    if all.len() != arns.len() { return .None }
+    let out: Option<EcsRes> = .None
+    for r in all { out = .Some(match out { .Some(o) => o.joined(revision_of(r))?, .None => revision_of(r) }) }
+    out
+}
+
+/// What the latest deployment adds and takes away.
+priv fn EcsWatch.deployment(mut w: EcsWatch, service: str, watch: view Option<std.sys.SignalWatcher>) -> (Option<EcsRes>, str) needs { World } fails { EcsLook } {
+    let waiting = "Waiting for a deployment to start"
+    let revising = "Trying to describe service revisions"
+    let listed = checked_list(w.ask("ListServiceDeployments", dict_of([("service", text_of(service)), ("maxResults", whole(1))]), watch)?, "ListServiceDeployments", "serviceDeployments", false)?
+    if listed.len() == 0 || listed[0].get("serviceDeploymentArn").is_none() { return (.None, waiting) }
+    let arn = listed[0].copy_of("serviceDeploymentArn")
+    let described = checked_list(w.ask("DescribeServiceDeployments", dict_of([("serviceDeploymentArns", .List([arn.clone()]))]), watch)?, "DescribeServiceDeployments", "serviceDeployments", true)?
+    if described.len() == 0 || !described[0].copy_of("targetServiceRevision").truthy() { return (.None, waiting) }
+    let target = described[0].copy_of("targetServiceRevision")
+    let news = w.revisions([target.copy_of("arn")], watch)?
+    if news.len() != 1 { return (.None, revising) }
+    let before = group_of("", .None, [])
+    if described[0].get("sourceServiceRevisions").is_some() {
+        let arns: Vec<V> = []
+        for s in list_in(described[0], "sourceServiceRevisions") { arns.push(s.copy_of("arn")) }
+        let found: u64 = 0
+        match w.together(arns, mut found, watch)? {
+            .Some(r) => { before = r }
+            .None => if found == arns.len() { fail .Ended(general("reduce() of empty iterable with no initial value")) } else { return (.None, revising) }
+        }
+    }
+    let (more, less) = revision_of(news[0]).apart(before)
+    more.kind = "Updating"
+    less.kind = "Disassociating"
+    let all: Vec<EcsRes> = [EcsRes { kind: "TargetServiceRevision", id: said_in(target, "arn") }, EcsRes { kind: "TaskDefinition", id: said_in(news[0], "taskDefinition") }, more, less]
+    (.Some(group_of("Deployment", .Some(py_str(arn)), all)), "")
+}
+
+priv fn EcsWatch.combined(mut w: EcsWatch, service: V, watch: view Option<std.sys.SignalWatcher>) -> (Option<EcsRes>, str) needs { World } fails { EcsLook } {
+    let arns: Vec<V> = []
+    for c in list_in(service, "activeConfigurations") { arns.push(c.copy_of("serviceRevisionArn")) }
+    let found: u64 = 0
+    match w.together(arns, mut found, watch)? { .Some(r) => (.Some(r), ""), .None => (.None, "Trying to describe service revisions") }
+}
+
+/// Asks how things are now.
+priv fn EcsWatch.look(mut w: EcsWatch, watch: view Option<std.sys.SignalWatcher>) needs { World } fails { EcsLook } {
+    let own = w.arn.clone()
+    let service = w.ask("DescribeExpressGatewayService", dict_of([("serviceArn", text_of(own))]), watch)?.copy_of("service")
+    if service.str_of("serviceArn") == "" || service.copy_of("activeConfigurations").is_null() { w.got = .None; w.note = "Trying to describe gateway service"; return }
+    let arn = service.str_of("serviceArn")
+    let (made, note) = if w.view == "DEPLOYMENT" { w.deployment(arn, watch)? } else { w.combined(service, watch)? }
+    let v = w.ask("DescribeServices", dict_of([("cluster", service.copy_of("cluster")), ("services", .List([text_of(arn)]))]), watch)?
+    let all = checked_list(v, "DescribeServices", "services", false)?
+    if all.len() == 0 { fail .Ended(general("list index out of range")) }
+    let events = list_in(all[0], "events")
+    let info: Option<str> = if events.len() > 0 { said_in(events[0], "message") } else { .None }
+    let items: Vec<EcsRes> = [EcsRes { kind: "Cluster", id: said_in(service, "cluster") }, EcsRes { kind: "Service", id: .Some(arn), info }]
+    if made is .Some(m) { items.push(m.clone()) }
+    w.got = .Some(group_of("", .None, items))
+    w.note = note
+}
+
+priv fn now_text() -> str needs { std.sys.Clock } { day_time(std.sys.Clock.wall().ns / 1_000_000_000) }
+
+priv fn stamp_line(text: str) needs { World } { print("[${now_text()}] $text\n") }
+
+/// Shows what is not as it was at the last look.
+priv fn EcsWatch.show(mut w: EcsWatch) needs { World } {
+    let stamp = now_text()
+    if w.got is .Some(g) {
+        let all: Vec<EcsRes> = []
+        g.leaves(mut all)
+        let now: Vec<EcsRes> = []
+        for r in all {
+            let same = false
+            for old in w.seen { if old.kind == r.kind && old.id == r.id { same = old.same(r) } }
+            if !same { print("${r.line(stamp, w.color)}\n") }
+            now.push(r.clone())
+        }
+        w.seen = now
+    }
+    if w.note != "" { print("[$stamp] ${w.note}\n") }
+}
+
+/// Whether a person said to stop, within the time.
+priv fn stopped(watch: view Option<std.sys.SignalWatcher>, ns: u64) -> bool needs { World } {
+    match watch {
+        .Some(s) => match try std.sys.Signals.wait(s, .Some(ns)) { .Ok(got) => got.is_some(), .Err(_) => false }
+        .None => { std.sys.Clock.sleep(std.time.millis((ns / 1_000_000).to_i64())); false }
+    }
+}
+
+/// Watches until the time is over, a person stops it, or something is wrong.
+priv fn EcsWatch.run(mut w: EcsWatch, minutes: i64) needs { World } fails { Stop } {
+    let from = std.sys.Clock.now()
+    let limit: u64 = if minutes > 0 { minutes.to_u64() * 60_000_000_000 } else { 0 }
+    stamp_line("Starting monitoring...")
+    let watch = (try std.sys.Signals.open([.Int])).ok()
+    let why: Option<Stop> = .None
+    loop {
+        if minutes <= 0 || std.sys.Clock.now() - from > limit { stamp_line("Monitoring timeout reached!"); break }
+        match try w.look(watch) {
+            .Ok(_) => {}
+            .Err(e) => match e {
+                .Wrong(text) => { stamp_line("Error: $text"); break }
+                .Halted => { stamp_line("Monitoring stopped by user"); break }
+                .Inactive => { w.got = .Some(group_of("", .None, [])); w.note = "Service is inactive" }
+                .Ended(s) => { why = .Some(s.clone()); break }
+            }
+        }
+        w.show()
+        if !stopped(watch, 5_000_000_000) { continue }
+        stamp_line("Monitoring stopped by user")
+        break
+    }
+    if move watch is .Some(s) { let _ = try s.close() }
+    stamp_line("Monitoring complete!")
+    print("\x1b[0m")
+    // Its colour library does so once more on leaving, once there was something to show.
+    if w.got.is_some() && std.sys.Stdio.is_tty(1) { print("\x1b[0m") }
+    if why is .Some(s) { fail s.clone() }
+}
+
+priv fn has_color(top: Top) -> bool needs { std.sys.Stdio } { match top.values.copy_of("color").text_or("auto") { "on" => true, "off" => false, _ => std.sys.Stdio.is_tty(1) } }
+
+pub fn ecs_monitor(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let tty = std.sys.Stdio.is_tty(1)
+    let mode = a.text("mode") ?? if tty { "INTERACTIVE" } else { "TEXT-ONLY" }
+    if mode == "INTERACTIVE" {
+        if !tty { fail silent(1, "aws: [ERROR]: Interactive mode requires a TTY (terminal). Use --mode TEXT-ONLY for non-interactive environments.") }
+        fail unsupported("--mode INTERACTIVE")
+    }
+    let w = EcsWatch { c: client_for(root, service, top)?, arn: a.text("service_arn") ?? "", view: a.text("resource_view") ?? "RESOURCE", color: has_color(top) }
+    w.run(std.num.parse_i64(a.text("timeout") ?? "30") ?? 30)?
+    0
+}
+
+/// What `--monitor-resources` and `--monitor-mode` ask of an operation.
+pub struct EcsAfter { view: str, mode: str }
+
+pub fn ecs_after(name: str, values: Dict, sends: bool) -> Option<EcsAfter> needs { std.sys.Stdio } fails { Stop } {
+    let view: Option<str> = .None
+    // The option's name comes with each value, and it may have none.
+    if values.copy_of("monitor_resources") is .List(l) && l.len() > 0 {
+        if l[l.len() - 1] is .List(pair) { view = .Some(match pair[1] { .Str(s) => s.clone(), _ => if name.starts_with("delete-") { "RESOURCE" } else { "DEPLOYMENT" } }) }
+    }
+    let mode = values.copy_of("monitor_mode")
+    let .Some(which) = view else {
+        if !mode.is_null() { fail general("--monitor-mode can only be used with --monitor-resources") }
+        return .None
+    }
+    let own = mode.text_or("INTERACTIVE")
+    if sends && own == "INTERACTIVE" && std.sys.Stdio.is_tty(1) { fail unsupported("--monitor-mode INTERACTIVE") }
+    .Some(EcsAfter { view: which, mode: own })
+}
+
+/// Watches what an operation began, and gives what is left of its answer to show.
+pub fn EcsAfter.run(w: EcsAfter, root: Table, service: u64, move v: V, top: Top) -> V needs { World } fails { Stop } {
+    let arn = v.copy_of("service").str_of("serviceArn")
+    if arn == "" { return v }
+    if w.mode == "INTERACTIVE" {
+        warn("aws: [ERROR]: Interactive mode requires a TTY (terminal). Monitoring skipped. Use --monitor-mode TEXT-ONLY for non-interactive environments.")
+        return v
+    }
+    let watch = EcsWatch { c: client_for(root, service, top)?, arn, view: w.view.clone(), color: has_color(top) }
+    watch.run(30)?
+    .Map(Dict.new())
+}

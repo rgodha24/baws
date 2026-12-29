@@ -1,0 +1,58 @@
+/// Passing a command that isn't here on to the AWS CLI itself.
+namespace aws
+
+/// Whether a command that failed may be one that the real `aws` can do.
+@derive(Copy, Eq)
+pub enum Lack {
+    /// No: the real one would say the same.
+    None
+    /// Yes, and nothing was read, sent or written yet.
+    Early
+    /// Yes, but files that arguments name were read.
+    Late
+}
+
+priv const OTHER: str = "BAWS_FALLBACK"
+
+/// What every baws has in it, whatever its file is called.
+priv const MARK: str = "is not supported by baws"
+
+priv fn is_other(path: str) -> bool needs { std.sys.Fs } {
+    let s = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { _ => return false }
+    if s.kind != .File || s.mode & 0o111 == 0 { return false }
+    let data = std.sys.Fs.read(path) ?? return false
+    std.bytes.find(data, 0, data.len(), std.bytes.of_str(MARK)) == data.len()
+}
+
+priv fn find_on_path(name: str, any: bool) -> Option<str> needs { Vars, std.sys.Fs } {
+    for dir in (Vars.var("PATH") ?? "").split(":") {
+        let path = "${if dir == "" { "." } else { dir }}/$name"
+        if if any { is_file(path) } else { is_other(path) } { return .Some(path) }
+    }
+    .None
+}
+
+/// The program and first words of the real `aws`: what `BAWS_FALLBACK` says, or the first on the `PATH` that isn't baws.
+pub fn other_aws() -> Option<Vec<str>> needs { Vars, std.sys.Fs } {
+    let said = Vars.var(OTHER) ?? ""
+    if said == "off" { return .None }
+    if said == "" { return match find_on_path("aws", false) { .Some(path) => .Some([path.clone()]), .None => .None } }
+    let words = shell_split(said) ?? return .None
+    if words.len() == 0 { return .None }
+    if !words[0].contains("/") { words[0] = find_on_path(words[0], true) ?? words[0].clone() }
+    .Some(words)
+}
+
+/// Something that can be read only once, such as the input of the command or what `<(...)` stands for.
+priv fn reads_once(words: Vec<str>) -> bool { for w in words { if w.contains("/dev/") || w.contains("/proc/") { return true } }; false }
+
+/// Becomes the real `aws`. Comes back only where there is none, or it would find its input gone.
+pub fn hand_over(words: Vec<str>, lack: Lack) needs { Vars, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys } {
+    if lack == .None || lack == .Late && reads_once(words) { return }
+    let .Some(all) = other_aws() else { return }
+    let program = all[0].clone()
+    for w in words { all.push(w.clone()) }
+    // Should that be baws after all, it is not to look for another.
+    let env = try { std.sys.EnvMap.set(std.sys.Env.snapshot(), OTHER, "off")? } catch { _ => return }
+    try { std.sys.exec_replace(program, all, env)? } catch { _ => warn("\nbaws can't run ${py_repr(program)}, which it passes on what it doesn't have.\n") }
+}

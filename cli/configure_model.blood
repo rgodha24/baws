@@ -1,0 +1,72 @@
+/// `aws configure add-model`: puts the model of a service where the CLI looks for more of them.
+namespace aws
+
+/// The services by name, with the prefix of their endpoints: those that are built in and those that were added.
+priv fn prefixes_of(root: Table, added: str) -> Dict needs { std.sys.Fs } {
+    let out = Dict.new()
+    for i in 0..root.names_in(root.field(root.meta_word(0), "services")).len() {
+        let t = service_table(i)
+        let meta = t.value(t.meta_word(0))
+        out.set(meta.str_of("service"), .Str(meta.str_of("prefix")))
+    }
+    for e in added_models(added) {
+        let v = try { parse_json(std.sys.Fs.read_text(e.1)?)? } catch { _ => .Null }
+        out.set(e.0, .Str(v.copy_of("metadata").str_of("endpointPrefix")))
+    }
+    out
+}
+
+/// The services that were added, each with the file of its newest version.
+priv fn added_models(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let versions: Vec<str> = []
+        for v in std.sys.Fs.list("$dir/${e.name}") ?? [] { if is_file("$dir/${e.name}/${v.name}/service-2.json") { versions.push(v.name.clone()) } }
+        versions.sort()
+        if versions.len() > 0 { out.push((e.name.clone(), "$dir/${e.name}/${versions[versions.len() - 1]}/service-2.json")) }
+    }
+    out
+}
+
+/// A part of the path, from the metadata.
+priv fn modeled(meta: V, key: str, name: str) -> str fails { Stop } {
+    match meta.get(key) {
+        .Some(.Str(s)) => s.clone()
+        .Some(v) => fail general("join() argument must be str, bytes, or os.PathLike object, not '${bare_type(v)}'")
+        .None => fail general(if name == "" { "maximum recursion depth exceeded" } else { "\"$key\" not defined in the metadata of the model: ServiceModel($name)" })
+    }
+}
+
+pub fn configure_add_model(root: Table, a: Asks) -> u8 needs { World } fails { Stop } {
+    // Models from elsewhere have a say in the name.
+    if Vars.var("AWS_DATA_PATH") is .Some(_) { fail unsupported("configure add-model with AWS_DATA_PATH") }
+    let text = a.text("service_model") ?? ""
+    let v = try { parse_json(text)? } catch { BadJson { message } => fail general(message) }
+    if !(v is .Map(_)) { fail general("'${bare_type(v)}' object has no attribute 'get'") }
+    let meta = if v.get("metadata").is_none() { V.Map(Dict.new()) } else { v.copy_of("metadata") }
+    if !(meta is .Map(_)) { fail general("'${bare_type(meta)}' object is not subscriptable") }
+    let base = expand_user("~/.aws/models")
+    let prefix = meta.str_of("endpointPrefix")
+    let name = a.text("service_name") ?? ""
+    if a.text("service_name").is_none() {
+        name = modeled(meta, "endpointPrefix", "")?
+        let all = prefixes_of(root, base)
+        if !all.has(name) {
+            // Where some share it, the last by name has it.
+            let last: str = ""
+            for i in 0..all.len() { if py_str(all.values[i]) == name && all.keys[i].cmp(last) == .Greater { last = all.keys[i].clone() } }
+            if last != "" { name = last }
+        }
+    }
+    let version = modeled(meta, "apiVersion", prefix)?
+    let number: str = match v.get("version") {
+        .Some(.Null) => fail general("float() argument must be a string or a real number, not 'NoneType'")
+        .Some(n) => { let said = py_str(n); let f = py_parse_float(said) ?? fail general("could not convert string to float: ${py_repr(said)}"); "${f.to_i64()}" }
+        .None => "2"
+    }
+    let dir = join_path(join_path(base, name), version)
+    if (std.sys.Fs.exists(join_path(base, name)) ?? false) && (try std.sys.Fs.list(join_path(base, name))).is_err() { fail general("[Errno 20] Not a directory: ${py_repr(dir)}") }
+    if !(std.sys.Fs.exists(dir) ?? false) { try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail file_error(kind, dir) } }
+    write_plain(join_path(dir, "service-$number.json"), std.bytes.of_str(text))?
+    0
+}

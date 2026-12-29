@@ -22,7 +22,7 @@ def sandbox():
     import atexit, ctypes, fcntl, struct
     if MAC:
         if not os.environ.get('INSIDE'): os.execvpe('sandbox-exec', ['sandbox-exec', '-p', ONLY_HERE, sys.executable, *sys.argv], {**os.environ, 'INSIDE': '1', 'OBJC_DISABLE_INITIALIZE_FORK_SAFETY': 'YES'})
-        multiprocessing.set_start_method('fork'); os.makedirs(HOME)
+        os.makedirs(HOME)
         atexit.register(lambda own=os.getpid(): os.getpid() == own and shutil.rmtree(HOME, ignore_errors=True))
         return
     os.makedirs(HOME, exist_ok=True)
@@ -50,6 +50,7 @@ def name_server(s):
         answer = b'\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4\x7f\0\0\1' if here and question[-4:-2] == b'\0\1' else b''
         s.sendto(ask[:2] + (b'\x81\x80' if here else b'\x81\x83') + b'\0\1' + bytes([0, bool(answer)]) + b'\0\0\0\0' + question + answer, who)
 
+multiprocessing.set_start_method('fork')  # Children have the modules, the names and the home of this one.
 sandbox()
 try: assert socket.gethostbyname('bucket.' + HOST) == '127.0.0.1'
 except (OSError, AssertionError): sys.exit(f'names below {HOST} lead nowhere here, so no program would reach the stub')
@@ -72,7 +73,7 @@ import botocore.loaders, botocore.serialize, botocore.model
 from botocore.args import PRIORITY_ORDERED_SUPPORTED_PROTOCOLS
 
 OURS = os.environ.get('OURS') or os.path.join(HERE, '..', 'out', 'baws')
-ENV = {'PATH': '/usr/bin:/bin', 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE', 'AWS_SECRET_ACCESS_KEY': 'secret/key+1', 'AWS_EC2_METADATA_DISABLED': 'true',
+ENV = {'PATH': '/usr/bin:/bin', 'BAWS_FALLBACK': 'off', 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE', 'AWS_SECRET_ACCESS_KEY': 'secret/key+1', 'AWS_EC2_METADATA_DISABLED': 'true',
        'TZ': 'UTC', 'TZDIR': os.environ.get('TZDIR', '/usr/share/zoneinfo'), 'LANG': 'C.UTF-8', 'COLUMNS': '120', 'AWS_MAX_ATTEMPTS': '2'}
 
 # One loader's work is every session's.
@@ -288,7 +289,7 @@ def comparable(seen):
     return out
 
 
-SECRETS = {'AKIAEXAMPLE': 'secret/key+1', 'AKIAFILE': 'filesecret', 'AKIAOTHER': 'o'}
+SECRETS = {'AKIAEXAMPLE': 'secret/key+1', 'AKIAFILE': 'filesecret', 'AKIAOTHER': 'o', 'A': 'S'}
 
 
 def signature_wrong(seen, s3):
@@ -334,8 +335,21 @@ def ends(pid, seconds):
     finally: os.close(watch)
 
 
+ANEW = False  # Whether the reference gets a process of its own: a Mac's keys don't work in a fork of one that made some.
+ALONE = """
+import sys, time; time.sleep = lambda s: None; sys.argv[0] = 'aws'
+import awscli.clidriver
+code = awscli.clidriver.main()
+if code is not None and not isinstance(code, int): sys.stdout.flush(); sys.stderr.write(f'{code}\\n'); code = 1
+sys.exit(code or 0)
+"""
+
+
 def run_reference(words, env, home, cwd, stdin='/dev/null'):
     """The reference's own entry point, in a fork that has its modules already."""
+    if ANEW:
+        with open(stdin, 'rb') as given: p = subprocess.run([sys.executable, '-X', 'utf8', '-c', ALONE, *words], env={**env, 'AWS_DATA_PATH': DATA}, cwd=cwd, stdin=given, capture_output=True, timeout=60)
+        return p.returncode, p.stdout, p.stderr
     out, err = tempfile.TemporaryFile(), tempfile.TemporaryFile()
     pid = os.fork()
     if pid == 0:
@@ -479,7 +493,7 @@ def parts(names):
 def main():
     q = argparse.ArgumentParser()
     q.add_argument('--rounds', type=int, default=1); q.add_argument('--seed', default='1'); q.add_argument('--jobs', type=int, default=os.cpu_count())
-    q.add_argument('--show', type=int, default=8); q.add_argument('--only'); q.add_argument('service', nargs='*')
+    q.add_argument('--show', type=int, default=8); q.add_argument('--only'); q.add_argument('--some', type=int, default=1, help='one in so many'); q.add_argument('service', nargs='*')
     a = q.parse_args()
     began = time.time()
     names = a.service or [n for n, c in create_clidriver([]).subcommand_table.items() if type(c).__name__ == 'ServiceCommand']
@@ -487,7 +501,7 @@ def main():
     total, bad, kinds, found = 0, 0, collections.Counter(), []
     with multiprocessing.Pool(1 if MAC else a.jobs, own_home) as pool:
         jobs = [(n, i, a.rounds, a.seed, a.only) for p in pool.imap_unordered(_parts, names) for n, i in p]
-        for service, count, out in pool.imap_unordered(work, sorted(jobs), chunksize=1):
+        for service, count, out in pool.imap_unordered(work, sorted(jobs)[::a.some], chunksize=1):
             total += count; bad += len(out); found += out
             for _, _, wrong in out: kinds['+'.join(sorted({w[0] for w in wrong}))] += 1
     with open(os.path.join(HERE, '..', 'out', 'diff.txt'), 'w') as f:

@@ -1,7 +1,7 @@
 {
   description = "The AWS CLI v2 as one native binary, written in Blood";
 
-  # Has the reference, awscli2 2.27.2.
+  # Has groff 1.23, as most systems do.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
 
   outputs = {
@@ -54,8 +54,8 @@
       baws = package "baws";
       # Also has it as `aws`, in place of the real one.
       aws = package "aws";
-      # What the generators and tests compare with.
-      reference = pkgs.awscli2;
+      # What lays out the help pages that are in the program.
+      groff = pkgs.groff;
     });
   };
 }

@@ -1,0 +1,400 @@
+/// `aws agent-toolkit`: skills for coding agents.
+namespace aws
+
+priv fn kit_stop(k: KitFail) -> Stop { general(k.text) }
+
+/// The agents a command is for, or its end when there are none.
+priv fn agents_for(a: Asks) -> Vec<KitAgent> needs { World } fails { Stop } {
+    let found = resolve_agents(a.text("agent") ?? "")?
+    if found.len() == 0 { fail bad_params("No supported AI coding agents found.") }
+    found
+}
+
+/// `None` for an option that wasn't given or is empty.
+priv fn kit_given(a: Asks, key: str) -> Option<str> { match a.text(key) { .Some(t) => if t == "" { .None } else { .Some(t.clone()) }, .None => .None } }
+
+pub fn add_skill(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let found = agents_for(a)?
+    let skill = a.text("skill_name") ?? ""
+    let c = toolkit_client(root, top, top.g)?
+    try { let _ = install_skill(skill, skill_download(mut c, skill, a.text("skill_version"))?, found, .Some("Installed"), false)?; 0 } catch { CallFail { stop, .. } => fail stop, KitFail { text, lacks } => fail if lacks { unsupported("The archive of $skill") } else { general(text) }, s => fail s }
+}
+
+pub fn list_installed_skills(a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let rows: Vec<V> = []
+    for s in installed_skills(resolve_agents(a.text("agent") ?? "")?) {
+        let d = Dict.new()
+        d.push("agent", text_of(s.found.agent.name))
+        d.push("name", text_of(s.name))
+        d.push("path", text_of(s.path))
+        rows.push(.Map(d))
+    }
+    let _ = show("list-installed-skills", one("skills", .List(rows)), top)?
+    print("\n")
+    0
+}
+
+pub fn remove_skill(a: Asks) -> u8 needs { World } fails { Stop } {
+    let skill = a.text("skill_name") ?? ""
+    let matches: Vec<Skill> = []
+    for f in universal_first(resolve_agents(a.text("agent") ?? "")?) { for s in f.installed() { if s.name == skill { matches.push(s.clone()) } } }
+    if matches.len() == 0 { fail bad_params("Skill \"$skill\" is not installed.") }
+    let gone: Vec<str> = []
+    for s in matches {
+        let (dir, name) = split_path(split_path(s.path).0)
+        let up = kit_real_path(dir)
+        let entry = join_path(up, name)
+        if gone.contains(entry) { continue }
+        gone.push(entry.clone())
+        try {
+            let lock = kit_hold(skills_lock(up), 10)?
+            let done = try remove_held(up, name)
+            lock.let_go()
+            if done? { print("Removed ${s.name} from ${s.found.label()}.\n") }
+        } catch { OsFail { text } => fail general(text) }
+    }
+    0
+}
+
+/// False when somebody else took it away after it was found.
+priv fn remove_held(dir: str, name: str) -> bool needs { Work } fails { OsFail } {
+    let entry = join_path(dir, name)
+    // What was put aside would come back otherwise.
+    kit_recover(dir, .Some(name.clone()))?
+    if !kit_there_itself(entry) { return false }
+    // Others may use what a link leads to.
+    if kit_is_link(entry) { try { std.sys.Fs.remove(entry)? } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, entry) } } else { kit_remove_dir(entry)? }
+    true
+}
+
+pub fn check_skill_updates(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let skills = installed_skills(resolve_agents(a.text("agent") ?? "")?)
+    let rows: Vec<V> = []
+    if skills.len() > 0 {
+        let c = toolkit_client(root, top, top.g)?
+        let latest = Dict.new()
+        for s in skills {
+            if !latest.has(s.name) { let v = try { latest_version(mut c, s.name)? } catch { CallFail { stop, .. } => fail stop, e => fail e }; latest.push(s.name, .Str(v)) }
+            let newest = latest.copy_of(s.name)
+            let own = try { installed_version(split_path(s.path).0)? } catch { OsFail { text } => fail general(text), KitFail { text, .. } => fail general(text) }
+            let old = !same_value(own, newest)
+            if !old && !a.is("all") { continue }
+            let d = Dict.new()
+            d.push("agent", text_of(s.found.agent.name))
+            d.push("name", text_of(s.name))
+            d.push("path", text_of(s.path))
+            d.push("installedVersion", own)
+            d.push("latestVersion", newest)
+            d.push("updateAvailable", .Bool(old))
+            rows.push(.Map(d))
+        }
+    }
+    show("check-skill-updates", one("skills", .List(rows)), top)?
+}
+
+/// Why bytes aren't UTF-8, as Python says it.
+pub fn utf8_fault(b: [u8]) -> Option<str> {
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c < 0x80 { i += 1; continue }
+        let size: u64 = if c >= 0xc2 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else if c >= 0xf0 && c < 0xf5 { 4 } else { 0 }
+        let at = "'utf-8' codec can't decode byte 0x${std.enc.hex_str([c])} in position $i: "
+        if size == 0 { return .Some("${at}invalid start byte") }
+        for k in 1..size {
+            if i + k >= b.len { return .Some(if k == 1 { "${at}unexpected end of data" } else { "'utf-8' codec can't decode bytes in position $i-${i + k - 1}: unexpected end of data" }) }
+            let low: u8 = if k > 1 { 0x80 } else { match c { 0xe0 => 0xa0, 0xf0 => 0x90, _ => 0x80 } }
+            let high: u8 = if k > 1 { 0xbf } else { match c { 0xed => 0x9f, 0xf4 => 0x8f, _ => 0xbf } }
+            if b[i + k] < low || b[i + k] > high { return .Some(if k == 1 { "${at}invalid continuation byte" } else { "'utf-8' codec can't decode bytes in position $i-${i + k - 1}: invalid continuation byte" }) }
+        }
+        i += size
+    }
+    .None
+}
+
+pub fn get_skill_file(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = toolkit_client(root, top, top.g)?
+    let ask = Dict.new()
+    ask.push("name", text_of(a.text("skill_name") ?? ""))
+    ask.push("skillVersion", text_of(kit_given(a, "skill_version") ?? "latest"))
+    ask.push("filePath", text_of(a.text("file_path") ?? ""))
+    let v = c.must(c.op_named("GetSkillFile"), .Map(ask), .None)?
+    let data: Vec<u8> = match v.copy_of("body") { .Bytes(b) => b.clone(), x => std.bytes.of_str(py_str(x)) }
+    if utf8_fault(data) is .Some(why) { fail general(why) }
+    put(top, std.text.from_utf8_lossy(data))?
+    0
+}
+
+// Updating.
+
+priv struct SkillSkip { name: str, dir: str, why: str }
+
+/// What came of updating every skill.
+priv struct SkillUpdates {
+    updated: Vec<str> = []
+    same: Vec<str> = []
+    skipped: Vec<SkillSkip> = []
+    failed: Vec<(str, str)> = []
+    installed: Vec<str> = []
+    not_installed: Vec<(str, str)> = []
+}
+
+priv fn SkillUpdates.skipped_names(u: SkillUpdates) -> Vec<str> { let out: Vec<str> = []; for s in u.skipped { if !out.contains(s.name) { out.push(s.name.clone()) } }; out.sort(); out }
+
+priv fn SkillUpdates.summary(u: SkillUpdates) -> str {
+    let new = if u.installed.len() > 0 { "${u.installed.len()} installed, " } else { "" }
+    "$new${u.updated.len()} updated, ${u.skipped_names().len()} skipped, ${u.failed.len() + u.not_installed.len()} failed, ${u.same.len()} already up to date"
+}
+
+priv fn kit_first_of(all: Vec<(str, str)>) -> Vec<str> { let out: Vec<str> = []; for x in all { out.push(x.0.clone()) }; out }
+
+/// The newest version, and the agents that have another one.
+priv fn kit_outdated(mut c: Client, skill: str, found: Vec<KitAgent>) -> (str, Vec<KitAgent>) needs { World } fails { Stop, CallFail, OsFail } {
+    let newest = latest_version(mut c, skill)?
+    let old: Vec<KitAgent> = []
+    for f in found {
+        let own = try { installed_version(join_path(f.skills_dir(), skill))? } catch { KitFail { text, .. } => fail general(text), OsFail { text } => fail OsFail { text } }
+        if !(own is .Str(v) && v == newest) { old.push(f.clone()) }
+    }
+    (newest, old)
+}
+
+priv fn install_version(mut c: Client, skill: str, version: str, found: Vec<KitAgent>, says: bool) -> Vec<SkillSkip> needs { World } fails { Stop, CallFail, KitFail } {
+    let d = skill_download(mut c, skill, .Some(version.clone()))?
+    let out: Vec<SkillSkip> = []
+    for s in install_skill(skill, d, found, if says { .Some("Updated") } else { .None }, true)? { out.push(SkillSkip { name: skill.clone(), dir: s.0.clone(), why: s.1.clone() }) }
+    out
+}
+
+priv fn write_skipped(all: Vec<SkillSkip>) needs { std.sys.Stdio } {
+    if all.len() == 0 { return }
+    print("\nSkipped:\n")
+    for s in all { print("  ${s.name} at ${s.dir}: ${s.why}.\n") }
+    print("To install the AWS skill there, move the existing path aside and run \"aws agent-toolkit add-skill --skill-name <name>\".\n")
+}
+
+pub fn update_skill(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let skill = kit_given(a, "skill_name")
+    if a.is("hook") {
+        if skill.is_some() { fail bad_params("Cannot use --skill-name together with --hook.") }
+        return update_hook(root, match kit_given(a, "agent") { .Some(id) => agent_named(id)?.id, .None => "" }, top)?
+    }
+    if a.is("all") && skill.is_some() { fail bad_params("Cannot use --skill-name together with --all.") }
+    if !a.is("all") && skill.is_none() { fail bad_params("Either --skill-name or --all is required.") }
+    let found = agents_for(a)?
+    try {
+        match skill { .Some(name) => update_one(root, name, found, top)?, .None => update_all(root, found, top)? }
+    } catch { CallFail { stop, .. } => fail stop, KitFail { text, .. } => fail general(text), OsFail { text } => fail general(text), s => fail s }
+}
+
+priv fn update_one(root: Table, skill: str, found: Vec<KitAgent>, top: Top) -> u8 needs { World } fails { Stop, CallFail, KitFail, OsFail } {
+    let own: Vec<KitAgent> = []
+    for f in found { for s in f.installed() { if s.name == skill { own.push(f.clone()) } } }
+    if own.len() == 0 { fail bad_params("Skill \"$skill\" is not installed.") }
+    let c = toolkit_client(root, top, top.g)?
+    let (newest, old) = kit_outdated(mut c, skill, own)?
+    if old.len() == 0 { print("$skill is already up to date ($newest).\n"); return 0 }
+    write_skipped(install_version(mut c, skill, newest, old, true)?)
+    0
+}
+
+priv fn update_all(root: Table, found: Vec<KitAgent>, top: Top) -> u8 needs { World } fails { Stop, OsFail } {
+    let u = SkillUpdates {}
+    let skills = installed_skills(found)
+    if skills.len() == 0 { print("No installed AWS skills found.\n"); return 0 }
+    let c = toolkit_client(root, top, top.g)?
+    collect_updates(mut c, skills, true, mut u)?
+    if u.updated.len() + u.skipped.len() + u.failed.len() == 0 { print("All installed AWS skills are already up to date.\n"); return 0 }
+    print("\n${u.summary()}.\n")
+    write_skipped(u.skipped)
+    if u.failed.len() == 0 { return 0 }
+    warn("\nFailed:\n")
+    for f in u.failed { warn("  Failed to update ${f.0}: ${f.1}\n") }
+    warn("To retry, run \"aws agent-toolkit update-skill --skill-name <name>\".\n")
+    1
+}
+
+/// One skill that can't be updated doesn't stop the others.
+priv fn collect_updates(mut c: Client, skills: Vec<Skill>, says: bool, mut u: SkillUpdates) needs { World } fails { Stop, OsFail } {
+    let names: Vec<str> = []
+    for s in skills { if !names.contains(s.name) { names.push(s.name.clone()) } }
+    names.sort()
+    for name in names {
+        let own: Vec<KitAgent> = []
+        for s in skills { if s.name == name { own.push(s.found.clone()) } }
+        try {
+            let (newest, old) = kit_outdated(mut c, name, own)?
+            if old.len() == 0 { u.same.push(name.clone()); continue }
+            let skips = install_version(mut c, name, newest, old, says)?
+            if skips.len() == 0 { u.updated.push(name.clone()) } else { for s in skips { u.skipped.push(s.clone()) } }
+        } catch {
+            // One that the catalog has dropped stays as it is.
+            CallFail { stop, gone } => if !gone { u.failed.push((name.clone(), stop.text)) }
+            KitFail { text, .. } => u.failed.push((name.clone(), text))
+            OsFail { text } => fail OsFail { text }
+            s => fail s
+        }
+    }
+}
+
+// As a hook: at most once a day, in turn, and short of words.
+
+priv fn update_hook(root: Table, id: str, top: Top) -> u8 needs { World } fails { Stop } {
+    if !auto_update_on() { return 0 }
+    let path = expand_user("$TOOLKIT_DIR/hook.lock")
+    match move try kit_hold(path, 5) {
+        .Ok(lock) => { let done = try update_hook_held(root, id, top); lock.let_go(); done? }
+        .Err(e) => if e.text.starts_with("timed out after") { 0 } else { update_hook_held(root, id, top)? }
+    }
+}
+
+/// `strptime(s, '%Y-%m-%dT%H:%M:%SZ')`, in nanoseconds.
+priv fn hook_time(s: str) -> Option<i64> needs { std.sys.Clock } {
+    let widths: [u64; 6] = [4, 2, 2, 2, 2, 2]
+    let after = "--T::Z"
+    let n: Vec<str> = []
+    let i: u64 = 0
+    for k in 0..6u64 {
+        let from = i
+        while i < s.len() && i - from < widths[k] && is_digit(s.byte(i)) { i += 1 }
+        if i == from || k == 0 && i != 4 || i >= s.len() || s.byte(i) != after.byte(k) { return .None }
+        n.push(if k == 0 { "${s[from..i]}" } else { padded(std.num.parse_u64(s[from..i]) ?? 0, 2) })
+        i += 1
+    }
+    if i != s.len() { return .None }
+    match when_of(text_of("${n[0]}-${n[1]}-${n[2]}T${n[3]}:${n[4]}:${n[5]}Z")) { .Some(w) => .Some(w.epoch() * 1_000_000_000), .None => .None }
+}
+
+/// Whether skills that were last looked at then are due again: after a day, or an hour when that failed.
+priv fn kit_is_due(run: V) -> bool needs { std.sys.Clock } {
+    let .Bool(went_well) = run.copy_of("is_successful") else { return true }
+    if !(run.copy_of("summary") is .Str(_)) { return true }
+    let .Str(at) = run.copy_of("timestamp") else { return true }
+    let .Some(then) = hook_time(at) else { return true }
+    let now = std.sys.Clock.wall().ns
+    then > now || now - then >= (if went_well { 86400 } else { 3600 }) * 1_000_000_000
+}
+
+priv fn kit_note_run(dir: str, went_well: bool, summary: str, at: str) needs { World } {
+    let d = Dict.new()
+    d.push("timestamp", text_of(at))
+    d.push("is_successful", .Bool(went_well))
+    d.push("summary", text_of(summary))
+    let _ = try kit_save_state(norm_path(dir), .Map(d), "last_hook_run")
+}
+
+priv fn kit_time_now() -> str needs { std.sys.Clock } { When { wall: std.sys.Clock.wall().ns / 1_000_000_000 }.zulu() }
+
+priv fn update_hook_held(root: Table, id: str, top: Top) -> u8 needs { World } fails { Stop } {
+    let u = SkillUpdates {}
+    let due: Vec<str> = []
+    let wrong: Option<str> = .None
+    try { if !hook_updates(root, id, top, mut due, mut u)? { return 0 } } catch { Stop { text, .. } => wrong = .Some(text), CallFail { stop, .. } => wrong = .Some(stop.text), OsFail { text } => wrong = .Some(text) }
+    let message = hook_message(u)
+    let summary = u.summary()
+    if wrong is .Some(why) {
+        message = "$message AWS agent skills could not be checked for updates; run \"aws agent-toolkit update-skill --all\" for details.".trim()
+        summary = "Could not check for updates: $why"
+    }
+    print(hook_output(id, message, u.updated.len() + u.installed.len() > 0))
+    let at = kit_time_now()
+    for dir in due {
+        let well = wrong.is_none()
+        for f in u.failed { if kit_there("$dir/${f.0}/$SKILL_MARK") { well = false } }
+        for f in u.not_installed { if !kit_there_itself("$dir/${f.0}") { well = false } }
+        kit_note_run(dir, well, summary, at)
+    }
+    if wrong.is_some() || u.failed.len() + u.not_installed.len() > 0 { 1 } else { 0 }
+}
+
+/// False when nothing is due.
+priv fn hook_updates(root: Table, id: str, top: Top, mut due: Vec<str>, mut u: SkillUpdates) -> bool needs { World } fails { Stop, CallFail, OsFail } {
+    let runs = kit_state().copy_of("last_hook_run")
+    let seen: Vec<str> = []
+    let own: Vec<KitAgent> = []
+    for f in resolve_agents(id)? {
+        if f.installed().len() == 0 { continue }
+        let dir = kit_real_path(f.skills_dir())
+        if !seen.contains(dir) { seen.push(dir.clone()); if kit_is_due(runs.copy_of(dir)) { due.push(dir.clone()) } }
+        if due.contains(dir) { own.push(f.clone()) }
+    }
+    if own.len() == 0 { return false }
+    // One that is stopped before it ends has failed, and is not tried again at once.
+    for dir in due { kit_note_run(dir, false, "The check did not finish", kit_time_now()) }
+    let skills = installed_skills(own)
+    if skills.len() == 0 { return true }
+    let c = toolkit_client(root, top, Globals { sign: false, endpoint: top.g.endpoint.clone(), times: Times { connect: 5000, read: 10000, bundle: top.g.times.bundle.clone() }, tries: 1 })?
+    collect_updates(mut c, skills, false, mut u)?
+    add_core_skills(mut c, own, mut u)?
+    true
+}
+
+/// Installs what is new among the skills everybody is to have, for the agents that have some.
+priv fn add_core_skills(mut c: Client, found: Vec<KitAgent>, mut u: SkillUpdates) needs { World } fails { Stop, CallFail } {
+    let targets: Vec<KitAgent> = []
+    for f in found { if f.installed().len() > 0 { targets.push(f.clone()) } }
+    if targets.len() == 0 { return }
+    let all = core_skills(mut c)?
+    all.sort_by { a, b => a.str_of("name").cmp(b.str_of("name")) }
+    for s in all {
+        let name = s.str_of("name")
+        let missing: Vec<KitAgent> = []
+        let seen: Vec<str> = []
+        for f in targets {
+            let dir = kit_real_path(f.skills_dir())
+            if seen.contains(dir) { continue }
+            seen.push(dir.clone())
+            let own = join_path(dir, name)
+            if kit_there("$own/$SKILL_MARK") { continue }
+            if kit_there_itself(own) { u.skipped.push(SkillSkip { name: name.clone(), dir: own, why: "a skill with this name exists that the AWS CLI did not install" }); continue }
+            missing.push(f.clone())
+        }
+        if missing.len() == 0 { continue }
+        let version: Option<str> = match s.copy_of("skillVersion") { .Str(v) => .Some(v.clone()), _ => .None }
+        try {
+            let skips = install_skill(name, skill_download(mut c, name, version)?, missing, .None, false)?
+            for k in skips { u.skipped.push(SkillSkip { name: name.clone(), dir: k.0.clone(), why: k.1.clone() }) }
+            if skips.len() < missing.len() { u.installed.push(name.clone()) }
+        } catch {
+            KitFail { text, .. } => u.not_installed.push((name.clone(), text))
+            CallFail { stop, .. } => u.not_installed.push((name.clone(), stop.text))
+            // No answer came; anything else is no matter of this one skill.
+            e => if e.code == 255 { u.not_installed.push((name.clone(), e.text)) } else { fail e }
+        }
+    }
+}
+
+priv fn hook_message(u: SkillUpdates) -> str {
+    if u.updated.len() + u.installed.len() + u.failed.len() + u.not_installed.len() == 0 { return "" }
+    let parts: Vec<str> = []
+    if u.updated.len() > 0 { parts.push("AWS agent skills updated: ${std.text.join(u.updated, ", ")}.") }
+    if u.installed.len() > 0 { parts.push("New AWS core skills installed: ${std.text.join(u.installed, ", ")}.") }
+    if u.failed.len() > 0 { parts.push("Could not update ${std.text.join(kit_first_of(u.failed), ", ")}; run \"aws agent-toolkit update-skill --all\" for details.") }
+    if u.not_installed.len() > 0 {
+        let name = if u.not_installed.len() == 1 { u.not_installed[0].0.clone() } else { "<name>" }
+        parts.push("Could not install ${std.text.join(kit_first_of(u.not_installed), ", ")}; run \"aws agent-toolkit add-skill --skill-name $name\" for details.")
+    }
+    if u.skipped.len() > 0 { parts.push("Skipped ${std.text.join(u.skipped_names(), ", ")}.") }
+    std.text.join(parts, " ")
+}
+
+/// What an agent reads from its hook.
+priv fn hook_output(id: str, message: str, changed: bool) -> str {
+    if message == "" { return "" }
+    let out = Dict.new()
+    match id {
+        "claude-code" => {
+            let own = two_of("hookEventName", .Str("SessionStart"), "additionalContext", text_of(message))
+            if changed { own = match own { .Map(d) => { let more = d.clone(); more.push("reloadSkills", .Bool(true)); .Map(more) }, v => v.clone() } }
+            out.push("hookSpecificOutput", own)
+            out.push("systemMessage", text_of(message))
+        }
+        "gemini-cli" => {
+            out.push("systemMessage", text_of(message))
+            out.push("hookSpecificOutput", two_of("hookEventName", .Str("SessionStart"), "additionalContext", .Str(if changed { "$message Run /skills reload to use them." } else { message.clone() })))
+        }
+        "cursor" => out.push("additional_context", text_of(message))
+        _ => return "$message\n"
+    }
+    "${json_text(.Map(out), Style { tight: true })}\n"
+}

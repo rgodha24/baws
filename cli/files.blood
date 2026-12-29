@@ -9,6 +9,11 @@ pub fn os_error(kind: std.sys.IoKind) -> str {
         .IsDir => "[Errno 21] Is a directory"
         .NotDir => "[Errno 20] Not a directory"
         .Exists => "[Errno 17] File exists"
+        .NotPermitted => "[Errno 1] Operation not permitted"
+        .Invalid => "[Errno 22] Invalid argument"
+        .BrokenPipe => "[Errno 32] Broken pipe"
+        .NotEmpty => if std.os.linux() { "[Errno 39] Directory not empty" } else { "[Errno 66] Directory not empty" }
+        .Other { code } => "[Errno $code] ${std.sys.IoKind.message(kind)}"
         k => std.sys.IoKind.message(k)
     }
 }
@@ -79,6 +84,17 @@ pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.sta
 pub fn create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)? }
 
 /// `open(path, 'wb').write(data)`: in place, with the permissions the file has or usual ones.
+/// Writes a file only its owner can read, also where it was there with other permissions.
+pub fn write_owned(path: str, data: [u8]) needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600)?
+        let _ = try std.sys.FsSys.fchmod(fd.borrow().raw_fd(), 0o600)
+        let wrote = try std.sys.Fs.write_all(fd, data)
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+}
+
 pub fn write_plain(path: str, data: [u8]) needs { std.sys.Fs } fails { Stop } {
     try {
         let fd = create(path)?

@@ -1,0 +1,351 @@
+/// `aws configure agent-toolkit`, and the offer to run it that other commands end with.
+namespace aws
+
+priv const TICK: str = "  ✓"
+priv const CROSS: str = "  ✗"
+
+/// Asks for yes or no until it is one of them.
+priv fn kit_yes_or_no(mut t: Typist, prompt: str) -> bool needs { World } fails { Stop } {
+    loop {
+        match std.text.lower(t.line(prompt)?) { "" | "y" | "yes" => return true, "n" | "no" => return false, _ => print("Invalid response. Please enter \"y\" or \"n\"\n") }
+    }
+}
+
+/// The next key: its name, or what it types.
+priv fn kit_next_press(mut held: Vec<u8>) -> str needs { std.sys.Stdio, std.sys.Poll } {
+    loop {
+        let got: Option<(str, u64)> = match key_in(held.view_of()) { .Some(k) => .Some((if k.0.name == "" { k.0.text.clone() } else { k.0.name.clone() }, k.1)), .None => .None }
+        let alone = got.is_none() && held.len() > 0 && held[0] == 0x1b && !typing(500)
+        if got.is_some() || alone {
+            let (name, size) = got ?? ("escape", 1)
+            held = held.slice(size, held.len())
+            return name
+        }
+        let more = std.bytes.Bytes.new()
+        if (std.sys.Stdio.read_in_max(mut more, 4096) ?? 0) == 0 { return "eof" }
+        for b in more.view_of() { held.push(b) }
+    }
+}
+
+/// Lets a person tick off which of `items` they want: all of them at first.
+priv fn kit_tick_off(message: str, items: Vec<str>) -> Vec<u64> needs { World } fails { Stop } {
+    if !std.sys.Stdio.is_tty(0) { fail bad_config("This command requires an interactive terminal (TTY).") }
+    let title = "$message (space to toggle, up/down arrows to navigate, enter to confirm):"
+    let mode = raw_terminal()
+    let (rows, cols) = screen_size()
+    let on: Vec<bool> = []
+    for _ in items { on.push(true) }
+    let held: Vec<u8> = []
+    let head: Vec<str> = []
+    for part in title.split("\n") {
+        let now = ""
+        let wide: u64 = 0
+        for ch in letters(part) { let w = width_of(ch); if wide + w > cols { head.push(now); now = ""; wide = 0 }; now.push(ch); wide += w }
+        head.push(now)
+    }
+    // Too low a screen shows the end of the list last.
+    let shown = std.num.min(head.len(), rows)
+    let high = std.num.min(items.len(), rows - shown)
+    let at: u64 = 0
+    let scroll: u64 = 0
+    let how = ""
+    // How far below the title's first line the cursor is.
+    let low: u64 = 0
+    // Room for all of it.
+    let down: str = ""
+    for _ in 1..shown + high { down.push("\r\n") }
+    if shown + high > 1 { down.push("\u{1b}[${shown + high - 1}A") }
+    print("$down\r")
+    loop {
+        if held.len() == 0 {
+            if at < scroll { scroll = at }
+            if high > 0 && at >= scroll + high { scroll = at + 1 - high }
+            let out = "\u{1b}[?25l${if low > 0 { "\u{1b}[${low}A" } else { "" }}\r"
+            for i in 0..shown { if i > 0 { out.push("\r\n") }; out.push("\u{1b}[2K${head[i]}") }
+            for i in 0..high {
+                let k = scroll + i
+                let line = trimmed_to("  [${if on[k] { "x" } else { " " }}] ${items[k]}", cols)
+                out.push("\r\n\u{1b}[2K${if k == at { "\u{1b}[0;1m$line\u{1b}[0m" } else { line }}")
+            }
+            // The cursor stays on the line it is about.
+            let below = if high == 0 { 0 } else { high - 1 - (at - scroll) }
+            if below > 0 { out.push("\u{1b}[${below}A") }
+            low = shown + high - 1 - below
+            print("$out\r\u{1b}[?25h")
+        }
+        let key = kit_next_press(mut held)
+        match key {
+            "eof" => how = "end"
+            "c-c" => how = "stop"
+            "c-m" => how = "done"
+            "up" => at = if at == 0 { items.len() - 1 } else { at - 1 }
+            "down" => at = if at + 1 == items.len() { 0 } else { at + 1 }
+            " " => on[at] = !on[at]
+            _ => {}
+        }
+        if how != "" { break }
+    }
+    print("${if low > 0 { "\u{1b}[${low}A" } else { "" }}\r\u{1b}[J")
+    put_back(mode)
+    if how == "stop" { fail interrupted() }
+    if how == "end" { fail general("") }
+    let out: Vec<u64> = []
+    for i in 0..on.len() { if on[i] { out.push(i) } }
+    out
+}
+
+pub fn configure_toolkit(root: Table, yes: bool, no_updates: bool, place: Option<str>, top: Top, mut t: Typist) -> u8 needs { World } fails { Stop } {
+    // First, so that nothing that fails later leaves them on.
+    if no_updates { let _ = set_updates(false) }
+    print("\nDetecting installed AI coding agents...\n")
+    let found: Vec<KitAgent> = []
+    let shared: Option<KitAgent> = .None
+    let names: Vec<str> = []
+    for a in all_agents() {
+        if a.id == UNIVERSAL { shared = a.found(); continue }
+        names.push(a.name.clone())
+        match a.found() { .Some(f) => { print("$TICK ${f.label()}\n"); found.push(f.clone()) }, .None => print("$CROSS ${a.label()} (not found)\n") }
+    }
+    if found.len() == 0 { fail bad_config("No supported AI coding agents found. Supported agents: ${std.text.join(names, ", ")}. Install one and re-run 'aws configure agent-toolkit'.") }
+    let chosen: Vec<KitAgent> = []
+    if yes { chosen = found.clone() } else {
+        let labels: Vec<str> = []
+        for f in found { labels.push(f.label()) }
+        for i in kit_tick_off("\nSelect agents to configure", labels)? { chosen.push(found[i].clone()) }
+    }
+    if chosen.len() == 0 { print("No agents selected.\n"); return 0 }
+    let targets = chosen.clone()
+    if shared is .Some(u) { let dir = u.skills_dir(); let same = false; for f in chosen { if f.skills_dir() == dir { same = true } }; if same { targets.push(u.clone()) } }
+    let c = toolkit_client(root, top, top.g)?
+    try { default_skills(mut c, targets, yes, mut t)? } catch { CallFail { stop, .. } => fail stop, s => fail s }
+    configure_mcp(chosen, yes, place, top, mut t)?
+    if no_updates { remove_hooks(chosen) } else { configure_updates(chosen, targets, yes, mut t)? }
+    print("\nYou can discover additional skills with 'aws agent-toolkit search-skills --search-query <text>'\n")
+    0
+}
+
+priv fn default_skills(mut c: Client, targets: Vec<KitAgent>, yes: bool, mut t: Typist) needs { World } fails { Stop, CallFail } {
+    print("\nFetching default AWS skills...\n")
+    let all = core_skills(mut c)?
+    let n = all.len()
+    if n == 0 { return }
+    let names: Vec<str> = []
+    for s in all { names.push(s.str_of("name")) }
+    print("  Found: ${std.text.join(names, ", ")}\n")
+    if !yes && !kit_yes_or_no(mut t, "\nInstall $n default AWS skills? [Y/n]: ")? { return }
+    print("\nInstalling $n default AWS skills...\n")
+    let done: u64 = 0
+    for i in 0..n {
+        try { let _ = install_skill(names[i], skill_download(mut c, names[i], .None)?, targets, .None, false)?; done += 1; print("  [${i + 1}/$n] ${names[i]}\n") }
+        catch { KitFail { text, .. } => print("  [${i + 1}/$n] ${names[i]}: $text\n"), CallFail { stop, gone } => fail CallFail { stop, gone }, s => fail s }
+    }
+    if done == 0 { print("\nNo skills were installed successfully.\n"); return }
+    print("\nSkills installed to:\n")
+    let seen: Vec<str> = []
+    for f in universal_first(targets) { let dir = f.skills_dir(); if !seen.contains(dir) { seen.push(dir); print("  ${f.label()}\n") } }
+}
+
+// The MCP server.
+
+priv fn mcp_region(own: str) -> str {
+    match own { "us-east-1" | "us-west-2" | "ap-northeast-1" | "ap-southeast-1" | "ap-southeast-2" | "ca-central-1" | "eu-central-1" | "eu-west-1" | "eu-west-2" => own.clone(), _ => TOOLKIT_REGION }
+}
+
+priv fn proxy_words(at: str) -> Vec<V> { [.Str("mcp-proxy-for-aws-cli@latest"), .Str("https://aws-mcp.$at.api.aws/mcp"), .Str("--metadata"), .Str("INSTALL_SOURCE=aws-cli")] }
+
+/// Whether it was written down now, and where; `None` where it can't be, with what is missing.
+priv struct McpDone { new: bool, place: str }
+
+priv fn kit_runs(words: Vec<str>, quiet: bool) -> Option<std.sys.Exit> needs { World } {
+    let c = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut c, words[i]) }
+    if !quiet { c.stdout = .Inherit; c.stderr = .Inherit }
+    match move try std.sys.Process.run_status(c) { .Ok(o) => .Some(o.status), .Err(_) => .None }
+}
+
+/// `shutil.which`.
+priv fn kit_is_program(name: str) -> bool needs { Vars, std.sys.Fs } {
+    for dir in (Vars.var("PATH") ?? "").split(":") {
+        let path = "${if dir == "" { "." } else { dir }}/$name"
+        match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => if s.kind != .Dir && s.mode & 0o111 != 0 { return true }, .Err(_) => {} }
+    }
+    false
+}
+
+priv fn configure_one(f: KitAgent, at: str) -> Result<McpDone, str> needs { World } fails { Stop } {
+    if f.agent.id == "codex" {
+        if !kit_is_program("codex") { return .Err("codex") }
+        if kit_runs(["codex", "mcp", "get", "aws-mcp"], true) is .Some(.Code { code: 0 }) { return .Ok(McpDone { new: false, place: "codex" }) }
+        let words: Vec<str> = ["codex", "mcp", "add", "aws-mcp", "--", "uvx"]
+        for w in proxy_words(at) { words.push(py_str(w)) }
+        let said: Vec<V> = []
+        for w in words { said.push(text_of(w)) }
+        match kit_runs(words, false) {
+            .Some(.Code { code: 0 }) => {}
+            .Some(.Code { code }) => fail general("Command '${py_show(.List(said))}' returned non-zero exit status $code.")
+            .Some(.Signal { number }) => fail general("Command '${py_show(.List(said))}' died with signal $number.")
+            _ => fail general("Command '${py_show(.List(said))}' did not end as it should.")
+        }
+        return .Ok(McpDone { new: true, place: "codex" })
+    }
+    let .Some(path) = f.mcp_file() else { return .Err("") }
+    let was = kit_there(path)
+    let v: V = .Map(Dict.new())
+    if was {
+        let text = try { kit_read_words(path)? } catch { std.sys.IoError { kind, .. } => fail file_error(kind, path) }
+        let .Some(own) = text else { fail general(utf8_fault(std.sys.Fs.read(path) ?? []) ?? "") }
+        v = try { parse_json(own)? } catch { BadJson { message } => fail general(message) }
+    }
+    let .Map(held) = v else { fail general("'${kit_kind_word(v)}' object has no attribute 'setdefault'") }
+    let d = held.clone()
+    if !d.has(f.agent.mcp_key) { d.push(f.agent.mcp_key, .Map(Dict.new())) }
+    let servers = match d.copy_of(f.agent.mcp_key) {
+        .Map(m) => m.clone()
+        .List(l) => { for x in l { if x is .Str(s) && s == "aws-mcp" { return .Ok(McpDone { new: false, place: path }) } }; fail general("list indices must be integers or slices, not str") }
+        .Str(s) => { if s.contains("aws-mcp") { return .Ok(McpDone { new: false, place: path }) }; fail general("'str' object does not support item assignment") }
+        x => fail general("argument of type '${kit_kind_word(x)}' is not a container or iterable")
+    }
+    if servers.has("aws-mcp") { return .Ok(McpDone { new: false, place: path }) }
+    let entry = Dict.new()
+    if f.agent.id == "opencode" {
+        let words: Vec<V> = [.Str("uvx")]
+        for w in proxy_words(at) { words.push(w.clone()) }
+        entry.push("type", .Str("local"))
+        entry.push("command", .List(words))
+    } else {
+        entry.push("command", .Str("uvx"))
+        entry.push("args", .List(proxy_words(at)))
+        if f.agent.id == "kiro" { entry.push("timeout", whole(100000)); entry.push("transport", .Str("stdio")) }
+    }
+    servers.push("aws-mcp", .Map(entry))
+    d.set(f.agent.mcp_key, .Map(servers))
+    try { kit_make_dirs(split_path(path).0)? } catch { OsFail { text } => fail general(text) }
+    let text = "${json_text(.Map(d), Style { indent: 2 })}\n"
+    if was { write_plain(path, std.bytes.of_str(text))? } else { write_owned(path, std.bytes.of_str(text))? }
+    .Ok(McpDone { new: true, place: path })
+}
+
+/// `type(v).__name__`.
+priv fn kit_kind_word(v: V) -> str { let t = py_type(v); "${t[8..t.len() - 2]}" }
+
+priv fn configure_mcp(chosen: Vec<KitAgent>, yes: bool, place: Option<str>, top: Top, mut t: Typist) needs { World } fails { Stop } {
+    if !yes && !kit_yes_or_no(mut t, "\nConfigure AWS MCP server connection? [Y/n]: ")? { return }
+    let own = match place { .Some(p) => p.clone(), .None => "" }
+    if own == "" { own = match move try top.s.region_name() { .Ok(r) => r ?? "", .Err(_) => "" } }
+    let at = mcp_region(own)
+    print("\nAWS MCP server configured for:\n")
+    let missing: Vec<(str, str)> = []
+    let any = false
+    for f in chosen {
+        match configure_one(f, at)? {
+            .Err(need) => missing.push((f.agent.name.clone(), need.clone()))
+            .Ok(done) => { if done.new { any = true }; print("$TICK ${f.agent.name} — ${collapse_home(done.place)}: ${if done.new { "updated ($at)" } else { "already configured" }}\n") }
+        }
+    }
+    if any && own != "" && own != at { print("\nThe AWS MCP server is not available in $own, so $at was used instead.\n") }
+    if missing.len() == 0 { return }
+    print("\nMCP setup not available for the following agents. See https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.html for manual setup instructions.\n")
+    for m in missing { print("$CROSS ${m.0} (${if m.1 != "" { "requires ${py_repr(m.1)} on PATH" } else { "no automated setup" }})\n") }
+}
+
+// Automatic updates.
+
+/// False when it couldn't be saved.
+priv fn set_updates(on: bool) -> bool needs { World } {
+    if on == auto_update_on() { return true }
+    try { kit_save_state("agent_toolkit_auto_update", .Bool(on), "")? } catch { OsFail { text } => { print("\nCould not save the automatic skill update setting to $text\n"); return false } }
+    print(if on { "\nAutomatic skill updates enabled.\n" } else { "\nAutomatic skill updates turned off.\n" })
+    true
+}
+
+priv fn configure_updates(chosen: Vec<KitAgent>, targets: Vec<KitAgent>, yes: bool, mut t: Typist) needs { World } fails { Stop } {
+    let now = auto_update_on()
+    if !now { let any = false; for f in targets { if f.installed().len() > 0 { any = true; break } }; if !any { return } }
+    let on = yes || kit_yes_or_no(mut t, if now { "\nAutomatic skill updates are on. Keep them on? [Y/n]: " } else { "\nKeep AWS skills up to date automatically? When your agent starts, installed AWS skills are updated and new core AWS skills are installed. [Y/n]: " })?
+    if !set_updates(on) { return }
+    if on { install_hooks(chosen) } else { remove_hooks(chosen) }
+}
+
+priv fn hook_row(mark: str, f: KitAgent, path: str, what: str) -> str needs { Vars } { "$mark ${f.agent.name} — ${collapse_home(path)}: $what\n" }
+
+priv const NOT_PLAIN: str = "could not be updated because it is not plain JSON"
+
+priv fn hook_word(h: Hooked) -> str { if h == .Installed { "hook installed" } else { "already installed" } }
+
+priv fn install_hooks(chosen: Vec<KitAgent>) needs { World } {
+    print("\nAutomatic update hooks:\n")
+    let others: Vec<str> = []
+    for f in chosen {
+        let .Some(path) = hook_path(f) else { others.push(f.agent.name.clone()); continue }
+        let h = try { install_hook(f)? } catch { OsFail { text } => { print(hook_row(CROSS, f, path, "could not install the hook ($text)")); continue } }
+        if h == .Unreadable { print(hook_row(CROSS, f, path, NOT_PLAIN)); print(hook_by_hand(f.agent.id, collapse_home(path))); continue }
+        print(hook_row(TICK, f, path, hook_word(h)))
+        if f.agent.id == "codex" { print("    Open Codex and run /hooks to trust the hook. It does not run until you do.\n") }
+        if f.agent.id == "kiro" { print("    Used by Kiro IDE 1.0.182 or later and kiro-cli --v3.\n"); install_kiro_hooks(f) }
+    }
+    for name in others { print("$CROSS $name (automatic updates not supported yet)\n") }
+}
+
+priv fn install_kiro_hooks(f: KitAgent) needs { World } {
+    let (h, at) = try { install_kiro_agent_hook(f)? } catch { OsFail { text } => { print(hook_row(CROSS, f, kiro_default(f) ?? join_path(f.base, "agents"), "could not install the hook ($text)")); return } }
+    let .Some(path) = at else {
+        print("$CROSS ${f.agent.name} — kiro-cli 2.x only runs hooks from agent configs and no default agent is set.\n")
+        print(hook_by_hand("kiro", collapse_home(join_path(f.base, "agents/<agent>.json"))))
+        return
+    }
+    if h == .Needless { print(hook_row(TICK, f, path, "not needed for V3 agents")); return }
+    if h == .Unreadable { print(hook_row(CROSS, f, path, NOT_PLAIN)); print(hook_by_hand("kiro", collapse_home(path))) } else { print(hook_row(TICK, f, path, hook_word(h))) }
+    print("    kiro-cli 2.x runs it in interactive sessions of this agent only.\n")
+}
+
+priv fn remove_hooks(chosen: Vec<KitAgent>) needs { World } {
+    let out: str = ""
+    for f in chosen {
+        let .Some(path) = hook_path(f) else { continue }
+        let done: Vec<(Hooked, str)> = try { [(remove_hook(f)?, path.clone())] } catch { OsFail { text } => { out.push(hook_row(CROSS, f, path, "could not remove the hook ($text)")); continue } }
+        if f.agent.id == "kiro" {
+            match move try remove_kiro_agent_hooks(f) { .Ok(l) => { for x in l { done.push((x.0, x.1.clone())) } }, .Err(e) => out.push(hook_row(CROSS, f, join_path(f.base, "agents"), "could not remove the hook (${e.text})")) }
+        }
+        for d in done {
+            if d.0 == .Removed { out.push(hook_row(TICK, f, d.1, "hook removed")) }
+            if d.0 == .Unreadable { out.push(hook_row(CROSS, f, d.1, "could not be updated; remove the \"aws agent-toolkit update-skill\" hook from it by hand")) }
+        }
+    }
+    if out != "" { print("\nAutomatic update hooks:\n$out") }
+}
+
+// What `configure`, `configure sso` and `login` end with.
+
+/// Whether a region is one of the commercial partition, the only one that has the toolkit.
+priv fn is_commercial(root: Table, place: str) -> bool {
+    let .List(all) = root.value(root.field(root.meta_word(0), "partitions")) else { return false }
+    for p in all { if is_partition_region(p, place) { return p.str_of("id") == "aws" } }
+    false
+}
+
+/// Offers the wizard to who has an agent and no skills yet, at a terminal. `place` is the region the command came to.
+pub fn toolkit_hint(root: Table, place: Option<str>, top: Top) needs { World } fails { Stop } {
+    if !std.sys.Stdio.is_tty(0) || std.text.lower(Vars.var("AWS_CLI_AGENT_TOOLKIT_HINT_DISABLED") ?? "") == "true" { return }
+    if kit_state().copy_of("hint_dismissed") is .Bool(true) { return }
+    let any = false
+    for f in found_agents(all_agents()) { if f.agent.id != UNIVERSAL { any = true; if f.installed().len() > 0 { return } } }
+    if !any { return }
+    let own = place.clone() ?? ""
+    if own != "" && !is_commercial(root, own) { print("\nTip: run 'aws configure agent-toolkit' to set up AWS skills and the AWS MCP server for your AI coding agent(s).\n"); return }
+    let t = Typist {}
+    loop {
+        // Only being broken off ends the command: its own work is done.
+        let line = try { t.line("\nConfigure AWS skills and the AWS MCP server for your AI coding agent(s)? [y/n/never]: ")? } catch { s => { if s.code == 130 { fail s }; return } }
+        match std.text.lower(line) {
+            "y" | "yes" => break
+            "n" | "no" => return
+            "never" => { try { kit_save_state("hint_dismissed", .Bool(true), "")? } catch { OsFail { text } => print("Could not save your choice to $text\n") }; return }
+            _ => print("Invalid response. Please enter \"y\", \"n\", or \"never\"\n")
+        }
+    }
+    let now = Top { values: top.values.clone(), s: top.s.clone(), g: top.g.clone() }
+    now.values.set("region", .Str(TOOLKIT_REGION))
+    // It is meant for the service of the command before.
+    now.g.endpoint = .None
+    let _ = configure_toolkit(root, false, false, if own == "" { .None } else { .Some(own) }, now, mut t)?
+}

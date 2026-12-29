@@ -1,11 +1,17 @@
 /// What the model says of parameters, checked as botocore checks it.
 namespace aws
 
+priv const A_TIME: str = "<class 'datetime.datetime'>, timestamp-string"
+
 /// `validate_parameters(params, shape)`.
 pub fn validate(t: Table, r: u64, v: V) needs { std.sys.Clock } fails { Stop } {
     let said: Vec<str> = []
     check(t, r, v, "", mut said)
-    if said.len() > 0 { fail bad_params("Parameter validation failed:\n${std.text.join(said, "\n")}") }
+    if said.len() == 0 { return }
+    // A newer model may have the parameter, and `dateutil` reads more times.
+    let more = false
+    for s in said { if s.starts_with("Unknown parameter in ") || s.ends_with(A_TIME) { more = true } }
+    fail bad_params("Parameter validation failed:\n${std.text.join(said, "\n")}").lacks(if more { .Late } else { .None })
 }
 
 priv fn shown(name: str) -> str { if name == "" { "input" } else if name.starts_with(".") { "${name[1..]}" } else { name.clone() } }
@@ -100,7 +106,7 @@ priv fn check(t: Table, at: u64, v: V, name: str, mut said: Vec<str>) needs { st
             check_range(mut said, name, v, r, s)
         }
         BOOLEAN => if !(v is .Bool(_)) { wrong_type(mut said, name, v, "<class 'bool'>") }
-        TIMESTAMP => if when_of(v).is_none() { wrong_type(mut said, name, v, "<class 'datetime.datetime'>, timestamp-string") }
+        TIMESTAMP => if when_of(v).is_none() { wrong_type(mut said, name, v, A_TIME) }
         BLOB => if !(v is .Str(_) | .Bytes(_) | .File(_)) { wrong_type(mut said, name, v, "<class 'bytes'>, <class 'bytearray'>, file-like object") }
         _ => {}
     }

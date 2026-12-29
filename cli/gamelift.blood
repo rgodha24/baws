@@ -1,0 +1,206 @@
+/// `aws gamelift upload-build` and `get-game-session-log`, and uploads that show how far they are.
+namespace aws
+
+/// How far an upload is, on one line that is written again and again.
+pub struct Bar {
+    head: str
+    all: u64
+    seen: i64 = 0
+    /// Bytes as they are, on stderr, instead of sizes on stdout.
+    plain: bool = false
+}
+
+priv fn Bar.add(mut b: Bar, n: i64) needs { std.sys.Stdio } {
+    if b.all == 0 { return }
+    b.seen += n
+    let share = (b.seen.to_f64() / b.all.to_f64()) * 100.0
+    let cents = std.f64.round_ties_even(share * 100.0).to_u64()
+    let part = "(${cents / 100}.${padded(cents % 100, 2)}%)"
+    if b.plain { warn("\r${b.head}  ${b.seen} / ${py_float(b.all.to_f64())}  $part") } else { print("\r${b.head}  ${human_size(b.seen.to_f64())} / ${human_size(b.all.to_f64())}  $part") }
+}
+
+priv const BIG: u64 = 8388608
+
+/// Whether bodies go out in chunks with a sum behind them, which are read 1 MiB at a time.
+priv fn in_chunks(mut c: Client, own: Dict) -> bool needs { World } fails { Stop } {
+    c.home(c.op_named("PutObject"), own)?.starts_with("https:") && std.text.lower(c.s.setting("AWS_REQUEST_CHECKSUM_CALCULATION", "request_checksum_calculation")? ?? "when_supported") == "when_supported"
+}
+
+/// `TransferManager(client).upload(...)`: what the service said no to, and to which operation.
+pub fn put_managed(mut c: Client, bucket: str, key: str, data: Vec<u8>, mut bar: Bar) -> Option<(Fault, str)> needs { World } fails { Stop } {
+    let own = dict_of([("Bucket", text_of(bucket)), ("Key", text_of(key))])
+    let step: u64 = if in_chunks(mut c, own)? { 1048576 } else { 262144 }
+    let algorithm = std.text.lower(c.s.setting("AWS_REQUEST_CHECKSUM_CALCULATION", "request_checksum_calculation")? ?? "when_supported") == "when_supported"
+    let extra = dict_of([("ServerSideEncryption", .Str("AES256"))])
+    if algorithm { extra.push("ChecksumAlgorithm", .Str("CRC64NVME")) }
+    if data.len() < BIG {
+        let ask = own.clone()
+        for i in 0..extra.len() { ask.push(extra.keys[i], extra.values[i].clone()) }
+        ask.push("Body", .Bytes(data.clone()))
+        let r = c.ask(c.op_named("PutObject"), .Map(ask), .None)?
+        // All of it went out before an answer came, unless that was in place of the body.
+        if !c.refused { bar.steps(data.len(), step) }
+        return match move r { .Ok(_) => .None, .Err(f) => .Some((f, "PutObject")) }
+    }
+    let ask = own.clone()
+    for i in 0..extra.len() { ask.push(extra.keys[i], extra.values[i].clone()) }
+    let begun = match move c.ask(c.op_named("CreateMultipartUpload"), .Map(ask), .None)? { .Ok(v) => v, .Err(f) => return .Some((f, "CreateMultipartUpload")) }
+    own.push("UploadId", begun.need_key("UploadId")?)
+    let own_extra = Dict.new()
+    if algorithm { own_extra.push("ChecksumAlgorithm", .Str("CRC64NVME")) }
+    let r = put_parts(mut c, own, own_extra, data, mut bar, step, false)
+    match move r {
+        .Ok(rows) => {
+            let ask = own.clone()
+            ask.push("MultipartUpload", .Map(dict_of([("Parts", .List(rows))])))
+            match move c.ask(c.op_named("CompleteMultipartUpload"), .Map(ask), .None)? {
+                .Ok(_) => .None
+                .Err(f) => { let _ = c.ask(c.op_named("AbortMultipartUpload"), .Map(own), .None)?; .Some((f, "CompleteMultipartUpload")) }
+            }
+        }
+        .Err(e) => { let _ = c.ask(c.op_named("AbortMultipartUpload"), .Map(own), .None)?; match move e { .Said(f) => .Some((f, "UploadPart")), .Ended(s) => fail s } }
+    }
+}
+
+priv fn Bar.steps(mut b: Bar, n: u64, step: u64) needs { std.sys.Stdio } {
+    let left = n
+    while left > 0 { let k = std.num.min(left, step); b.add(k.to_i64()); left -= k }
+}
+
+pub enum PartEnd { Said(Fault), Ended(Stop) }
+
+/// Sends one part, and tells whether its body went out.
+priv fn put_part(c: Client, own: Dict, extra: Dict, body: Vec<u8>, number: u64) -> (Result<V, PartEnd>, bool) needs { Work } {
+    let mine = c.clone()
+    let ask = own.clone()
+    ask.push("PartNumber", whole(number))
+    for i in 0..extra.len() { ask.push(extra.keys[i], extra.values[i].clone()) }
+    ask.push("Body", .Bytes(body.clone()))
+    let op = mine.op_named("UploadPart")
+    let end: Result<V, PartEnd> = match move try mine.ask(op, .Map(ask), .None) { .Ok(r) => match move r { .Ok(v) => .Ok(v), .Err(f) => .Err(.Said(f)) }, .Err(s) => .Err(.Ended(s)) }
+    let sent = !mine.refused && !(end is .Err(.Ended(_)))
+    (end, sent)
+}
+
+/// Uploads the parts of `data`, ten at once, and gives what the end of the upload is to say of them.
+priv fn put_parts(mut c: Client, own: Dict, extra: Dict, data: Vec<u8>, mut bar: Bar, step: u64, ends_said: bool) -> Result<Vec<V>, PartEnd> needs { World } {
+    let count = (data.len() + BIG - 1) / BIG
+    // The keys are asked for once, not by each part.
+    let _ = try c.own_keys()
+    let shared = c.clone()
+    let line = std.sync.Mutex.new(bar.clone())
+    let bad = std.sync.Atomic.new(false)
+    let ends = std.tasks.for_n_bounded(count, 10) { k =>
+        if bad.load(.Acquire) { Option<Result<V, PartEnd>>.None } else {
+            let from = k * BIG
+            let body = data[from..std.num.min(from + BIG, data.len())].to_vec()
+            let size = body.len()
+            let (r, sent) = put_part(shared, own, extra, body, k + 1)
+            if r.is_err() { bad.store(true, .Release) }
+            if sent { line.with { mut b => b.steps(size, step); if ends_said { b.add(0) } } }
+            Option<Result<V, PartEnd>>.Some(r)
+        }
+    }
+    let after = std.sync.Mutex.into_inner(move line)
+    bar.seen = after.seen
+    let rows: Vec<V> = []
+    for i in 0..ends.len() {
+        if ends[i] is .Some(r) {
+            match r {
+                .Err(e) => return .Err(e.clone())
+                .Ok(v) => {
+                    let row = dict_of([("ETag", v.copy_of("ETag")), ("PartNumber", whole(i + 1))])
+                    if v.get("ChecksumCRC64NVME").is_some() && extra.len() > 0 { row.push("ChecksumCRC64NVME", v.copy_of("ChecksumCRC64NVME")) }
+                    rows.push(.Map(row))
+                }
+            }
+        }
+    }
+    .Ok(rows)
+}
+
+/// As much as goes out at once.
+priv const SENT_AT_ONCE: u64 = 131072
+
+priv fn game_tags(v: V) -> Vec<V> {
+    let out: Vec<V> = []
+    if v is .List(l) { for x in l { let s = py_str(x); let cut = s.find("=") ?? s.len(); out.push(.Map(dict_of([("Key", .Str("${s[..cut]}")), ("Value", .Str(if cut < s.len() { "${s[cut + 1..]}" } else { "" }))]))) } }
+    out
+}
+
+/// The name of the file that Python would have made for this.
+priv fn temporary(ending: str) -> str needs { World } {
+    let out = "${Vars.var("TMPDIR") ?? "/tmp"}/tmp"
+    for b in std.sys.Random.bytes(8) ?? [1, 2, 3, 4, 5, 6, 7, 8] { let k = (b % 37).to_u64(); out.push("abcdefghijklmnopqrstuvwxyz0123456789_"[k..k + 1]) }
+    "$out$ending"
+}
+
+pub fn upload_build(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let dir = a.text("build_root") ?? ""
+    let files: Vec<str> = []
+    if dir != "" { walk_files(dir, false, mut files)? }
+    if files.len() == 0 { fail silent(255, "Fail to upload $dir. The build root directory is empty or does not exist.\n") }
+    check_zip_size(files)?
+    let ask = dict_of([("Name", a.values.copy_of("name")), ("Version", a.values.copy_of("build_version"))])
+    for q in [("operating_system", "OperatingSystem"), ("server_sdk_version", "ServerSdkVersion")] { if a.is(q.0) { ask.push(q.1, a.values.copy_of(q.0)) } }
+    if a.is("tags") { ask.push("Tags", .List(game_tags(a.values.copy_of("tags")))) }
+    let id = c.must(c.op_named("CreateBuild"), .Map(ask), .None)?.need_key("Build")?.need_key("BuildId")?
+    let v = c.must(c.op_named("RequestUploadCredentials"), .Map(dict_of([("BuildId", id.clone())])), .None)?
+    let lent = v.need_key("UploadCredentials")?
+    let bucket = py_str(v.need_key("StorageLocation")?.need_key("Bucket")?)
+    let key = py_str(v.need_key("StorageLocation")?.need_key("Key")?)
+    let keys = Keys { id: py_str(lent.need_key("AccessKeyId")?), secret: py_str(lent.need_key("SecretAccessKey")?), token: .Some(py_str(lent.need_key("SessionToken")?)) }
+    let g = top.g.clone()
+    g.endpoint = .None
+    let s3 = Client.open(root, service_number(root, "s3api") ?? 0, top.s, g, top.s.region_or_own()?, if g.sign { Lender.of(keys) } else { Lender.none() })?
+    s3.from_files = true
+    s3.sums_first = true
+
+    let base = abs_path(dir)
+    let entries: Vec<ZipEntry> = []
+    for f in files { let path = abs_path(f); let name = "${path[std.num.min(base.len() + (if base == "/" { 0 } else { 1 }), path.len())..]}"; entries.push(zip_entry(path, name)?) }
+    let data = zip_of(entries, true)
+    entries = []
+    let bar = Bar { head: "Uploading $dir:", all: data.len() }
+    let own = dict_of([("Bucket", text_of(bucket)), ("Key", text_of(key))])
+    if data.len() < BIG {
+        let size = data.len()
+        own.push("Body", .Bytes(move data))
+        let r = s3.ask(s3.op_named("PutObject"), .Map(own), .None)?
+        if !s3.refused { bar.steps(size, SENT_AT_ONCE); bar.add(0) }
+        if r is .Err(f) { fail refused_call(f, "PutObject") }
+    } else {
+        own.push("UploadId", s3.must(s3.op_named("CreateMultipartUpload"), .Map(own.clone()), .None)?.need_key("UploadId")?)
+        match move put_parts(mut s3, own, Dict.new(), data, mut bar, SENT_AT_ONCE, true) {
+            .Ok(rows) => { let all = own.clone(); all.push("MultipartUpload", .Map(dict_of([("Parts", .List(rows))]))); let _ = s3.must(s3.op_named("CompleteMultipartUpload"), .Map(all), .None)? }
+            .Err(e) => {
+                let _ = s3.must(s3.op_named("AbortMultipartUpload"), .Map(own), .None)?
+                fail general("Failed to upload ${temporary("${py_str(id)}.zip")} to $bucket/$key: ${match e { .Said(f) => f.line("UploadPart"), .Ended(s) => bare_reason(s.text) }}")
+            }
+        }
+    }
+    print("Successfully uploaded $dir to AWS GameLift\nBuild ID: ${py_str(id)}\n")
+    0
+}
+
+/// What `urllib` sends with a request for `url`.
+pub fn url_headers(url: str) -> Vec<(str, str)> { [("Accept-Encoding", "identity"), ("Host", split_url(url).authority), ("User-Agent", "Python-urllib/3.14"), ("Connection", "close")] }
+
+/// The reasons S3 gives, as the answer's own aren't kept.
+priv fn status_words(status: u64) -> str {
+    match status { 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 410 => "Gone", 412 => "Precondition Failed", 416 => "Requested Range Not Satisfiable", 429 => "Too Many Requests", 500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout", _ => "" }
+}
+
+pub fn session_log(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let session = a.text("game_session_id") ?? ""
+    let url = py_str(c.must(c.op_named("GetGameSessionLogUrl"), .Map(dict_of([("GameSessionId", text_of(session))])), .None)?.need_key("PreSignedUrl")?)
+    let got = try { send_wire(Wire { method: "GET", url: url.clone(), headers: url_headers(url), body: [] }, Times { bundle: Vars.var("SSL_CERT_FILE") ?? "" })? } catch { Unsent { message } => fail general("<urlopen error $message>") }
+    if got.status >= 300 { fail general("HTTP Error ${got.status}: ${status_words(got.status)}") }
+    print("Downloading log archive for game session $session...\r")
+    let path = a.text("save_as") ?? ""
+    write_plain(path, got.body)?
+    print("Successfully downloaded log archive for game session $session to $path\n")
+    0
+}

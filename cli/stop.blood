@@ -1,23 +1,139 @@
 /// How a command ends early: what it says, and its exit code.
 namespace aws
 
-pub struct Stop { pub code: u8, pub text: str }
+pub struct Stop {
+    pub code: u8
+    /// The message, without what goes around it.
+    pub text: str
+    pub lack: Lack = .None
+    /// The error's name where it has one, which the formats of `--cli-error-format` show.
+    pub kind: str = ""
+    /// What a service's error holds, `Code` and `Message` with it.
+    pub about: Option<Dict> = .None
+    /// Written as it is, before the message: the usage, or all there is.
+    pub before: str = ""
+    /// Whether there is nothing else to say.
+    pub quiet: bool = false
+}
+
+/// The same end, but the real `aws` may do better.
+pub fn Stop.lacks(s: Stop, lack: Lack) -> Stop { let out = s.clone(); out.lack = lack; out }
 
 pub const USAGE: str = "aws [options] <command> <subcommand> [<subcommand> ...] [parameters]\nTo see help text, you can run:\n\n  aws help\n  aws <command> help\n  aws <command> <subcommand> help\n"
 
+pub const FIRST_USAGE: str = "aws [--profile PROFILE] [--debug]"
+
+/// The same with its usage in the colours of `argparse`.
+pub fn Stop.coloured(s: Stop) -> Stop {
+    let out = s.clone()
+    out.text = s.text.replace("\n\nusage: $USAGE", "\n\n\u{1b}[1;34musage: \u{1b}[0m\u{1b}[35m$USAGE\u{1b}[0m\n").replace("\n\nusage: $FIRST_USAGE", "\n\n\u{1b}[1;34musage: \u{1b}[0m\u{1b}[1;35maws\u{1b}[0m [\u{1b}[36m--profile \u{1b}[33mPROFILE\u{1b}[0m] [\u{1b}[36m--debug\u{1b}[0m]")
+    out
+}
+
 /// A parameter that is not right: 252.
-pub fn bad_params(message: str) -> Stop { Stop { code: 252, text: "\n$message\n" } }
+pub fn bad_params(message: str) -> Stop { Stop { code: 252, text: message.clone(), kind: "ParamValidation" } }
 
 pub fn bad_param(option: str, message: str) -> Stop { bad_params("Error parsing parameter '$option': $message") }
 
-pub fn bad_config(message: str) -> Stop { Stop { code: 253, text: "\n$message\n" } }
+pub fn bad_config(message: str) -> Stop { Stop { code: 253, text: message.clone(), kind: "Configuration" } }
 
 /// What the service said no to: 254.
-pub fn refused_call(message: str) -> Stop { Stop { code: 254, text: "\n$message\n" } }
+pub fn refused_call(f: Fault, operation: str) -> Stop { Stop { code: 254, text: f.line(operation), about: .Some(f.about()) } }
 
 /// Anything else: 255.
-pub fn general(message: str) -> Stop { Stop { code: 255, text: "\n$message\n" } }
+pub fn general(message: str) -> Stop { Stop { code: 255, text: message.clone() } }
 
-pub fn usage_stop(e: UsageError) -> Stop { Stop { code: 252, text: "\nusage: $USAGE\naws: error: ${e.message}\n\n" } }
+/// Ends with nothing but `text`, as it is.
+pub fn silent(code: u8, text: str) -> Stop { Stop { code, text: "", before: text.clone(), quiet: true } }
 
-pub fn unknown_options(rest: Vec<str>) -> Stop { Stop { code: 252, text: "\nusage: $USAGE\nUnknown options: ${std.text.join(rest, ", ")}\n\n" } }
+pub fn usage_stop(e: UsageError) -> Stop { bad_params("${e.message}\n\nusage: $USAGE").lacks(if e.unknown { .Early } else { .None }) }
+
+/// The options nobody knows, with those they may have been meant to be.
+pub fn unknown_message(rest: Vec<str>, known: Vec<str>) -> str {
+    let out = "Unknown options: ${std.text.join(rest, ", ")}"
+    let lines: Vec<str> = []
+    for w in rest {
+        if !w.starts_with("--") { continue }
+        let name = "${w[2..w.find("=") ?? w.len()]}"
+        for near in close_matches(name, known) {
+            let line = "  * --$near (instead of --$name)"
+            if !lines.contains(line) { lines.push(line) }
+        }
+    }
+    if lines.len() > 0 { out.push("\n\nMaybe you meant:\n${std.text.join(lines, "\n")}") }
+    out
+}
+
+pub fn unknown_options(rest: Vec<str>, known: Vec<str>) -> Stop { Stop { code: 252, text: unknown_message(rest, known), lack: .Early, before: "\nusage: $USAGE\n" } }
+
+/// What is known of the command line and the profile when a command ends early.
+pub struct Told {
+    pub format: Option<str> = .None
+    pub color: bool = false
+    pub profile: Option<str> = .None
+    /// The setting of the environment or the profile; `None` where the profile can't be read.
+    pub usual: Option<str> = .Some("enhanced")
+    /// Whether it ended before any setting could matter.
+    pub early: bool = false
+}
+
+priv fn plain_line(text: str) -> str { let t = text.trim(); if t == "" { "\naws: [ERROR]:\n" } else { "\naws: [ERROR]: $t\n" } }
+
+priv fn is_simple(v: V) -> bool { !(v is .List(_) | .Map(_)) }
+
+/// A value on the line of its name, unless it is too much for that.
+priv fn inline(v: V) -> Option<str> {
+    match v {
+        .List(l) => {
+            if l.len() >= 5 { return .None }
+            let out: Vec<str> = []
+            for x in l { if !is_simple(x) { return .None }; out.push(py_str(x)) }
+            .Some("[${std.text.join(out, ", ")}]")
+        }
+        .Map(d) => {
+            if d.len() >= 5 { return .None }
+            let out: Vec<str> = []
+            for i in 0..d.len() { if !is_simple(d.values[i]) { return .None }; out.push("${d.keys[i]}: ${py_str(d.values[i])}") }
+            .Some("{${std.text.join(out, ", ")}}")
+        }
+        _ => .Some(py_str(v))
+    }
+}
+
+priv fn enhanced(message: str, d: Dict) -> str {
+    let out = plain_line(message)
+    let more: str = ""
+    let much = false
+    for i in 0..d.len() {
+        let low = std.text.lower(d.keys[i])
+        if low == "code" || low == "message" { continue }
+        match inline(d.values[i]) { .Some(text) => more.push("${d.keys[i]}: $text\n"), .None => { much = true; more.push("${d.keys[i]}: <complex value>\n") } }
+    }
+    if more != "" { out.push("\nAdditional error details:\n$more") }
+    if much { out.push("Use \"--cli-error-format json\" or another error format to see the full details.\n") }
+    out
+}
+
+/// What is written of an end, in the format that was asked for.
+pub fn Stop.shown(s: Stop, told: Told) -> str {
+    if s.quiet || s.text == "" && s.before != "" { return s.before.clone() }
+    let d = Dict.new()
+    let message = s.text.trim()
+    if s.about is .Some(own) { d = own.clone() }
+    else if s.kind != "" {
+        d.push("Code", .Str(s.kind.clone())); d.push("Message", .Str(s.text.clone()))
+        message = "An error occurred (${s.kind}): ${s.text}"
+    } else { return "${s.before}${plain_line(s.text)}" }
+    let usual = if told.format.is_some() { told.format.clone() } else { told.usual.clone() }
+    let .Some(asked) = usual else { return plain_line(s.text) }
+    let format = std.text.lower(asked)
+    match format {
+        "legacy" => plain_line(s.text)
+        "json" => "${json_text(.Map(d), PRETTY)}\n"
+        "yaml" => yaml_text(.Map(d))
+        "text" => { let out: str = ""; let _ = try text_output(mut out, .Map(d)); out }
+        "table" => try { table_output("error", .Map(d), told.color, 80)? } catch { _ => plain_line(s.text) }
+        "enhanced" => enhanced(message, d)
+        _ => enhanced(message, d)
+    }
+}

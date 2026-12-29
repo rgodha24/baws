@@ -82,7 +82,7 @@ pub fn time_text(v: V, format: u64, usual: u64) -> str needs { std.sys.Clock } {
     let w = when_of(v) ?? When { wall: 0 }
     match if format == 0 { usual } else { format } {
         1 => w.zulu()
-        2 => "${w.epoch()}"
+        2 => w.stamp()
         _ => w.rfc822()
     }
 }
@@ -292,7 +292,11 @@ priv fn cbor_value(t: Table, mut out: std.bytes.Bytes, at: u64, v: V) needs { st
             else { out.push_byte(0xfb); out.push_u64_be(f.to_bits()) }
         }
         BOOLEAN => out.push_byte(if v.truthy() { 0xf5 } else { 0xf4 })
-        TIMESTAMP => { out.push_byte(0xc1); cbor_head(mut out, 0, std.num.max(0i64, (when_of(v) ?? When { wall: 0 }).epoch()).to_u64()) }
+        TIMESTAMP => {
+            out.push_byte(0xc1)
+            let w = when_of(v) ?? When { wall: 0 }
+            if w.micros == 0 { cbor_integer(mut out, "${w.epoch()}") } else { out.push_byte(0xfb); out.push_u64_be((py_parse_float(w.stamp()) ?? 0.0).to_bits()) }
+        }
         BLOB => {
             let raw: Vec<u8> = match v { .Bytes(b) => b.clone(), .Str(x) => std.bytes.of_str(x), .File(p) => std.sys.Fs.read(p) ?? [], _ => [] }
             cbor_head(mut out, 2, raw.len())
@@ -425,12 +429,17 @@ priv fn header_value(t: Table, at: u64, v: V) -> str needs { std.sys.Clock } {
         LIST => match v {
             .List(items) => {
                 let out: Vec<str> = []
-                for x in items { if !x.is_null() { out.push(header_value(t, s.a, x)) } }
+                let words = t.shape(t.at_ref(s.a).shape).kind == STRING
+                for x in items {
+                    if x.is_null() { continue }
+                    let one = header_value(t, s.a, x)
+                    out.push(if words && (one.contains("\"") || one.contains(",")) { "\"${one.replace("\"", "\\\"")}\"" } else { one })
+                }
                 std.text.join(out, ",")
             }
             _ => py_str(v)
         }
-        _ => py_str(v)
+        _ => if v is .Bool(b) { if b { "true" } else { "false" } } else { py_str(v) }
     }
 }
 

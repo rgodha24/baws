@@ -37,7 +37,11 @@ pub struct Action {
 pub fn Action.name(a: Action) -> str { if a.option != "" { a.option.clone() } else { a.dest.clone() } }
 
 /// The end of a command that did not parse.
-pub struct UsageError { pub message: str }
+pub struct UsageError {
+    pub message: str
+    /// A command or choice that isn't known, but may be to a newer `aws`.
+    pub unknown: bool = false
+}
 
 /// What was asked for in passing: `--version`.
 pub struct Asked { pub version: bool = false }
@@ -169,20 +173,13 @@ priv fn match_positionals(actions: Vec<Action>, waiting: [u64], kinds: [u8], at:
 
 priv fn check_choice(a: Action, word: str) fails { UsageError } {
     if a.choices.len() == 0 || a.choices.contains(word) { return }
-    let lines: str = "Invalid choice, valid choices are:\n"
-    let i: u64 = 0
-    while i < a.choices.len() {
-        lines.push("\n")
-        lines.push(pad(a.choices[i], 40))
-        if i + 1 < a.choices.len() { lines.push(" | "); lines.push(pad(a.choices[i + 1], 40)) }
-        i += 2
-    }
+    let lines = "Found invalid choice '$word'\n"
     let near = close_matches(word, a.choices)
     if near.len() > 0 {
-        lines.push("\n\n\nInvalid choice: ${py_repr(word)}, maybe you meant:\n")
+        lines.push("\nMaybe you meant:\n")
         for n in near { lines.push("\n  * $n") }
     }
-    wrong(a, lines)?
+    fail UsageError { message: "argument ${a.name()}: $lines", unknown: true }
 }
 
 priv fn cast(a: Action, word: str) -> V fails { UsageError } {

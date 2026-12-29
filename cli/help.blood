@@ -328,8 +328,25 @@ priv fn page_of(service: str, rest: str) -> Option<Page> fails { Unreadable } {
     .Some(Page { text: f.pen.out, warned })
 }
 
+/// Where the page of `command` is on the web.
+priv fn page_url(command: str, has_subs: bool) -> str needs { std.sys.Fs } {
+    let root = root_table()
+    let version = root.field_str(root.meta_word(0), "version")
+    let base = "https://awscli.amazonaws.com/v2/documentation/api/${version}"
+    if command == "" { return "$base/index.html" }
+    if command == "help topics" { return "$base/topic/index.html" }
+    if command.starts_with("help ") { return "$base/topic/${command[5..]}.html" }
+    "$base/reference/${command.replace(" ", "/")}${if has_subs { "/index" } else { "" }}.html"
+}
+
 /// Shows the help page of `command`, which is empty for `aws help`.
-pub fn help(command: str) -> u8 needs { World } fails { Stop } {
+pub fn help(command: str, has_subs: bool, top: Top) -> u8 needs { World } fails { Stop } {
+    let how = (try top.s.scoped()).ok()
+    match (match how { .Some(own) => own.copy_of("cli_help_output").text_or(""), .None => "" }) {
+        "url" => { return show_help(std.bytes.of_str(page_url(command, has_subs)))? }
+        "browser" => fail unsupported("Help in a browser")
+        _ => {}
+    }
     let cut = command.find(" ") ?? command.len()
     let service: str = if command == "" { "help" } else { "${command[..cut]}" }
     let rest: str = if cut < command.len() { "${command[cut + 1..]}" } else { "" }
@@ -358,9 +375,9 @@ priv fn show_help(page: [u8]) -> u8 needs { World } fails { Stop } {
 
 /// `aws help`, and the topics after it.
 pub fn top_help(root: Table, top: Top) -> u8 needs { World } fails { Stop } {
-    if top.words.len() == 0 || top.words.len() == 1 && top.words[0] == "help" { return help("")? }
+    if top.words.len() == 0 || top.words.len() == 1 && top.words[0] == "help" { return help("", true, top)? }
     let topics = root.names_in(root.field(root.meta_word(0), "topics"))
     let which = Action { option: "", dest: "subcommand", action: COMMAND, choices: topics, nargs: MAYBE }
     let p = try { parse_args([which], top.words)? } catch { e => fail usage_stop(e) }
-    match p.values.copy_of("subcommand") { .Str(topic) => help("help $topic")?, _ => help("")? }
+    match p.values.copy_of("subcommand") { .Str(topic) => help("help $topic", false, top)?, _ => help("", true, top)? }
 }

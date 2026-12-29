@@ -16,7 +16,7 @@ ref.setup()
 import awscli.help
 from awscli.clidriver import create_clidriver, ServiceCommand
 
-GROFF = re.search(r"'(/nix/store/[^']*groff[^']*)/bin'", open(os.path.join(os.path.dirname(ref.wrapped()), 'aws')).read()).group(1)
+GROFF = ref.groff()
 TMAC = GROFF + '/share/groff/' + GROFF.rsplit('-', 1)[1] + '/tmac'
 os.environ['PATH'] += ':' + GROFF + '/bin'
 ZSTD = [os.environ.get('ZSTD', 'zstd'), '-q', '-f']
@@ -143,23 +143,33 @@ def main():
     start()
     names = only or [TOPICS] + sorted(driver.subcommand_table)
     sums, count, size, texts, work = {}, 0, 0, collections.Counter(), []
+
+    def tally(service, whole):
+        nonlocal count, size
+        texts.update({r[2] for p in whole for r in p[2]})
+        sums[service] = [(p[0], p[3], p[5]) for p in whole]
+        count += len(whole); size += sum(p[4] for p in whole)
+
     got, whole = {}, {}
     for n in names:
+        # KEEP=1 goes on from the services that an earlier run finished, here or on another machine.
+        if os.environ.get('KEEP') and os.path.exists(f'{work_dir}/{n}.rows'):
+            tally(n, pickle.load(open(f'{work_dir}/{n}.rows', 'rb')))
+            continue
         mine = paths(n)
         k = max(1, min(60, len(mine) // 12), PARTS.get(n, 1))
         work += [(n, i, k, mine[i::k]) for i in range(k)]
         got[n] = [None] * k
     work.sort(key=lambda w: -PARTS.get(w[0], 0) - len(w[3]) / 100)
-    with multiprocessing.get_context('spawn').Pool(min(30, os.cpu_count()), start) as pool:
+    with multiprocessing.get_context('spawn').Pool(int(os.environ.get('JOBS') or min(30, os.cpu_count())), start) as pool:
         for service, part, pages in pool.imap_unordered(job, work):
             got[service][part] = pages
             if None in got[service]: continue
             whole = got.pop(service)
             whole = [whole[i % len(whole)][i // len(whole)] for i in range(sum(map(len, whole)))]
             pickle.dump(whole, open(f'{work_dir}/{service}.rows', 'wb'))
-            texts.update({r[2] for p in whole for r in p[2]})
-            sums[service] = [(p[0], p[3], p[5]) for p in whole]
-            count += len(whole); size += sum(p[4] for p in whole)
+            tally(service, whole)
+    if os.environ.get('ROWS'): return print(f'{count} help pages of {size} bytes')
     common = sorted(t for t, n in texts.items() if n > 2)
     files, dictionary = [f'{work_dir}/{n}' for n in names], f'{work_dir}/_dictionary'
     with multiprocessing.Pool(8) as pool:

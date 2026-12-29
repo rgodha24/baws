@@ -1,0 +1,1535 @@
+/// Templates in YAML, read as `ruamel.yaml` reads them without libyaml, with the short names of the functions.
+namespace aws
+
+/// Values that know which of them are the same one, as Python's do: what an alias names is changed in all its places.
+pub struct Heap { pub all: Vec<Thing> }
+
+pub enum Thing {
+    /// A date is a `Num` with dashes in it.
+    One(V)
+    List(Vec<u64>)
+    Map(Pairs)
+}
+
+pub struct Pairs { pub keys: Vec<V>, pub values: Vec<u64>, pub ordered: bool = true }
+
+pub fn Heap.add(mut h: Heap, move t: Thing) -> u64 { h.all.push(move t); h.all.len() - 1 }
+
+/// Where the value of `key` is, in a map that has it.
+pub fn Heap.at(h: Heap, map: u64, key: str) -> Option<u64> {
+    if h.all[map] is .Map(p) { for i in 0..p.keys.len() { if p.keys[i] is .Str(k) && k == key { return .Some(p.values[i]) } } }
+    .None
+}
+
+/// Sets a key, where it is when it is there.
+pub fn Heap.put(mut h: Heap, map: u64, key: str, value: u64) {
+    if h.all[map] is .Map(p) {
+        let own = p.clone()
+        let i: u64 = 0
+        while i < own.keys.len() && !(own.keys[i] is .Str(k) && k == key) { i += 1 }
+        if i < own.keys.len() { own.values[i] = value } else { own.keys.push(text_of(key)); own.values.push(value) }
+        h.all[map] = .Map(own)
+    }
+}
+
+/// Takes in a value that is a tree.
+pub fn Heap.take(mut h: Heap, v: V) -> u64 {
+    match v {
+        .List(l) => { let out: Vec<u64> = []; for x in l { out.push(h.take(x)) }; h.add(.List(out)) }
+        .Map(d) => {
+            let p = Pairs { keys: [], values: [], ordered: d.ordered }
+            for i in 0..d.len() { p.keys.push(text_of(d.keys[i])); p.values.push(h.take(d.values[i])) }
+            h.add(.Map(p))
+        }
+        _ => h.add(.One(v.clone()))
+    }
+}
+
+pub fn is_date(v: V) -> bool { v is .Num(n) && n.len() >= 10 && n.byte(4) == '-' && is_digit(n.byte(3)) }
+
+// The scanner.
+
+@derive(Copy)
+priv struct YMark { at: u64, line: u64, column: u64 }
+
+@derive(Copy, Eq)
+priv enum YK { DocStart, DocEnd, StreamEnd, SeqStart, MapStart, BlockEnd, FlowSeqStart, FlowMapStart, FlowSeqEnd, FlowMapEnd, Key, Value, Entry, FlowEntry, Alias, Anchor, Tag, Scalar, Directive }
+
+priv fn YK.id(k: YK) -> str {
+    match k {
+        .DocStart => "<document start>"
+        .DocEnd => "<document end>"
+        .StreamEnd => "<stream end>"
+        .SeqStart => "<block sequence start>"
+        .MapStart => "<block mapping start>"
+        .BlockEnd => "<block end>"
+        .FlowSeqStart => "["
+        .FlowMapStart => "{"
+        .FlowSeqEnd => "]"
+        .FlowMapEnd => "}"
+        .Key => "?"
+        .Value => ":"
+        .Entry => "-"
+        .FlowEntry => ","
+        .Alias => "<alias>"
+        .Anchor => "<anchor>"
+        .Tag => "<tag>"
+        .Scalar => "<scalar>"
+        .Directive => "<directive>"
+    }
+}
+
+/// `handle` is of a tag that has one, or the name of a directive.
+priv struct YTok { kind: YK, start: YMark, end: YMark, text: str = "", handle: Option<str> = .None, plain: bool = false }
+
+@derive(Copy)
+priv struct YKey { token: u64, required: bool, mark: YMark }
+
+pub struct YamlFault { pub text: str, pub lacks: bool = false }
+
+@derive(Copy, Eq)
+priv enum YKind { Scalar, Seq, Map }
+
+priv fn YKind.id(k: YKind) -> str { match k { .Scalar => "scalar", .Seq => "sequence", .Map => "mapping" } }
+
+/// Of a map, `items` has keys and values in turn.
+priv struct YNode { kind: YKind, tag: str, mark: YMark, text: str = "", items: Vec<u64> = [], merged: Option<Vec<u64>> = .None }
+
+priv struct Yaml12 {
+    c: Vec<u32>
+    at: u64 = 0
+    line: u64 = 0
+    column: u64 = 0
+    done: bool = false
+    flow: Vec<u8> = []
+    tokens: Vec<YTok> = []
+    taken: u64 = 0
+    indent: i64 = -1
+    indents: Vec<i64> = []
+    may_key: bool = true
+    /// Where a key may have begun, for each level of flow.
+    keys: Vec<Option<YKey>> = []
+    handles: Vec<(str, str)> = []
+    nodes: Vec<YNode> = []
+    anchors: Vec<(str, u64)> = []
+    /// Whether an anchor was given again.
+    twice: bool = false
+    again: str = ""
+    /// Whether it is items for a table, not a template.
+    items: bool = false
+    name: str = "<unicode string>"
+    heap: Heap
+    /// What each node became.
+    made: Vec<Option<u64>> = []
+    busy: Vec<bool> = []
+    /// Lists that are filled when all around them is there.
+    later: Vec<(u64, u64)> = []
+}
+
+priv const CORE: str = "tag:yaml.org,2002:"
+
+priv fn is_break(c: u32) -> bool { c == '\n' || c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+priv fn ends_line(c: u32) -> bool { c == 0 || is_break(c) }
+
+priv fn ends_word(c: u32) -> bool { c == ' ' || c == '\t' || ends_line(c) }
+
+priv fn is_flow_mark(c: u32) -> bool { c == ',' || c == '[' || c == ']' || c == '{' || c == '}' }
+
+priv fn is_word(c: u32) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' }
+
+priv fn is_hex(c: u32) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f' }
+
+/// Whether `c` is one of the characters of `set`, which are all ASCII.
+priv fn one_of(c: u32, set: str) -> bool { for i in 0..set.len() { if set.byte(i).to_u32() == c { return true } }; false }
+
+priv fn char_text(c: u32) -> str { let s: str = ""; std.text.push_scalar(mut s, c); s }
+
+priv fn char_repr(c: u32) -> str { if c == 0 { "'\\x00'" } else { py_repr(char_text(c)) } }
+
+priv fn chars_text(c: Vec<u32>, from: u64, to: u64) -> str { let s: str = ""; for i in from..to { std.text.push_scalar(mut s, c[i]) }; s }
+
+priv fn Yaml12.peek(y: Yaml12, i: u64) -> u32 { if y.at + i < y.c.len() { y.c[y.at + i] } else { 0 } }
+
+priv fn Yaml12.mark(y: Yaml12) -> YMark { YMark { at: y.at, line: y.line, column: y.column } }
+
+priv fn Yaml12.go(mut y: Yaml12, n: u64) {
+    for _ in 0..n {
+        let c = y.peek(0)
+        y.at += 1
+        if c == '\n' || c == '\r' && y.peek(0) != '\n' { y.line += 1; y.column = 0 } else if c != 0xfeff { y.column += 1 }
+    }
+}
+
+priv fn Yaml12.cut(mut y: Yaml12, n: u64) -> str { let s = chars_text(y.c, y.at, std.num.min(y.at + n, y.c.len())); y.go(n); s }
+
+/// Where a mark is, with the line it is in.
+priv fn Yaml12.shown(y: Yaml12, m: YMark) -> str {
+    if y.items { return "  in \"${y.name}\", line ${m.line + 1}, column ${m.column + 1}" }
+    let start = m.at
+    let head: str = ""
+    while start > 0 && !ends_line(y.c[start - 1]) { start -= 1; if m.at - start > 36 { head = " ... "; start += 5; break } }
+    let end = m.at
+    let tail: str = ""
+    while end < y.c.len() && !ends_line(y.c[end]) { end += 1; if end - m.at > 36 { tail = " ... "; end -= 5; break } }
+    let below = std.text.repeat(" ", 4 + m.at - start + head.len())
+    "  in \"<unicode string>\", line ${m.line + 1}, column ${m.column + 1}:\n    $head${chars_text(y.c, start, end)}$tail\n$below^ (line: ${m.line + 1})"
+}
+
+/// `str` of the error the reference raises.
+/// What libyaml says for the same.
+priv fn in_libyaml(context: str, problem: str) -> (str, str) {
+    let about: str = if context.contains("quoted scalar") && !problem.starts_with("found unexpected") { "while parsing a quoted scalar" } else { context.replace("an tag", "a tag") }
+    let cut = problem.find(", but ") ?? problem.len()
+    let want = if problem.starts_with("expected ") { "${problem[9..cut]}" } else { "" }
+    let wrong: str = if want == "<block end>" { if context.contains("collection") { "did not find expected '-' indicator" } else { "did not find expected key" } }
+        else if want == "the node content" { "did not find expected node content" }
+        else if want == "'<document start>'" { "did not find expected <document start>" }
+        else if want == "a comment or a line break" { "did not find expected comment or line break" }
+        else if want == "' '" { "did not find expected whitespace or line break" }
+        else if want == "URI" { "did not find expected tag URI" }
+        else if want == "chomping or indentation indicators" { "did not find expected comment or line break" }
+        else if want.starts_with("indentation indicator") { "found an indentation indicator equal to 0" }
+        else if want.starts_with("escape sequence") { "did not find expected hexdecimal number" }
+        else if context.ends_with("directive") && want != "" { "found unexpected non-alphabetical character" }
+        else if want == "alphabetic or numeric character" || want.starts_with("',' or") { "did not find expected $want" }
+        else if problem.starts_with("sequence entries are not") { "block sequence entries are not allowed in this context" }
+        else if problem.ends_with(" are not allowed here") { problem.replace("allowed here", "allowed in this context") }
+        else if problem.ends_with(" cannot start any token") { "found character that cannot start any token" }
+        else if problem.starts_with("found undefined alias") { "found undefined alias" }
+        else if problem.starts_with("found undefined tag handle") { "found undefined tag handle" }
+        else if problem.starts_with("found unknown escape") { "found unknown escape character" }
+        else if problem == "found unexpected document separator" { "found unexpected document indicator" }
+        else if problem.starts_with("found non-comment content") { "did not find expected <document start>" }
+        else { problem.clone() }
+    (about, wrong)
+}
+
+priv fn Yaml12.fault(y: Yaml12, context: str, from: Option<YMark>, problem: str, at: YMark, note: str = "") -> YamlFault {
+    if y.items {
+        let (about, wrong) = in_libyaml(context, problem)
+        // Its texts end with a line, and it is at a character that it knows not.
+        let end = at
+        if at.at + 1 >= y.c.len() && at.column > 0 && (problem.contains("<stream end>") || context.ends_with("simple key")) { end = YMark { at: at.at, line: at.line + 1, column: 0 } }
+        if wrong == "found unknown escape character" { end = YMark { at: at.at - 1, line: at.line, column: at.column - 1 } }
+        let out: Vec<str> = []
+        if about != "" { out.push(about) }
+        if from is .Some(m) && (m.line != at.line || m.column != at.column) { out.push(y.shown(m)) }
+        out.push(wrong)
+        out.push(y.shown(end))
+        if note != "" { out.push(note.clone()) }
+        return YamlFault { text: std.text.join(out, "\n") }
+    }
+    let lines: Vec<str> = []
+    if context != "" { lines.push(context.clone()) }
+    if from is .Some(m) && (m.line != at.line || m.column != at.column) { lines.push(y.shown(m)) }
+    lines.push(problem.clone())
+    lines.push(y.shown(at))
+    if note != "" { lines.push(note.clone()) }
+    YamlFault { text: std.text.join(lines, "\n") }
+}
+
+/// The next kind of token.
+priv fn Yaml12.next(mut y: Yaml12) -> YK fails { YamlFault } {
+    while y.needs_more()? { y.fetch()? }
+    if y.tokens.len() == 0 { .StreamEnd } else { y.tokens[0].kind }
+}
+
+/// Where the next token is.
+priv fn Yaml12.spot(mut y: Yaml12) -> YMark fails { YamlFault } { let _ = y.next()?; y.tokens[0].start }
+
+priv fn Yaml12.token(mut y: Yaml12) -> YTok fails { YamlFault } {
+    let _ = y.next()?
+    y.taken += 1
+    let t = y.tokens[0].clone()
+    let _ = try y.tokens.remove(0)
+    t
+}
+
+priv fn Yaml12.needs_more(mut y: Yaml12) -> bool fails { YamlFault } {
+    if y.done { return false }
+    if y.tokens.len() == 0 { return true }
+    y.drop_old_keys()?
+    for k in y.keys { if k is .Some(own) && own.token == y.taken { return true } }
+    false
+}
+
+priv fn Yaml12.no_colon(y: Yaml12, k: YKey) -> YamlFault { y.fault("while scanning a simple key", .Some(k.mark), "could not find expected ':'", y.mark()) }
+
+/// A key is on one line and not too long.
+priv fn Yaml12.drop_old_keys(mut y: Yaml12) fails { YamlFault } {
+    for i in 0..y.keys.len() {
+        if y.keys[i] is .Some(k) && (k.mark.line != y.line || y.at - k.mark.at > 1024) {
+            if k.required { fail y.no_colon(k) }
+            y.keys[i] = .None
+        }
+    }
+}
+
+priv fn Yaml12.drop_key(mut y: Yaml12) fails { YamlFault } {
+    let level = y.flow.len()
+    if level < y.keys.len() && y.keys[level] is .Some(k) {
+        if k.required { fail y.no_colon(k) }
+        y.keys[level] = .None
+    }
+}
+
+priv fn Yaml12.maybe_key(mut y: Yaml12) fails { YamlFault } {
+    let required = y.flow.len() == 0 && y.indent == y.column.to_i64()
+    if !y.may_key { return }
+    y.drop_key()?
+    while y.keys.len() <= y.flow.len() { y.keys.push(.None) }
+    y.keys[y.flow.len()] = .Some(YKey { token: y.taken + y.tokens.len(), required, mark: y.mark() })
+}
+
+priv fn Yaml12.unwind(mut y: Yaml12, column: i64) {
+    if y.flow.len() > 0 { return }
+    while y.indent > column {
+        y.indent = y.indents.pop() ?? -1
+        y.tokens.push(YTok { kind: .BlockEnd, start: y.mark(), end: y.mark() })
+    }
+}
+
+priv fn Yaml12.deeper(mut y: Yaml12, column: u64) -> bool {
+    if y.indent >= column.to_i64() { return false }
+    y.indents.push(y.indent)
+    y.indent = column.to_i64()
+    true
+}
+
+/// Adds a token of `n` characters.
+priv fn Yaml12.sign(mut y: Yaml12, kind: YK, n: u64) { let start = y.mark(); y.go(n); y.tokens.push(YTok { kind, start, end: y.mark() }) }
+
+/// Whether `---` or `...` is at the start of a line here.
+priv fn Yaml12.divides(y: Yaml12, c: u32) -> bool { y.peek(0) == c && y.peek(1) == c && y.peek(2) == c && ends_word(y.peek(3)) }
+
+priv fn Yaml12.fetch(mut y: Yaml12) fails { YamlFault } {
+    y.skip_blank()
+    y.drop_old_keys()?
+    y.unwind(y.column.to_i64())
+    let c = y.peek(0)
+    let flows = y.flow.len() > 0
+    if c == 0 {
+        y.unwind(-1)
+        y.drop_key()?
+        y.may_key = false
+        y.keys = []
+        y.sign(.StreamEnd, 0)
+        y.done = true
+        return
+    }
+    if y.column == 0 && (c == '%' || y.divides('-') || y.divides('.')) {
+        y.unwind(-1)
+        y.drop_key()?
+        y.may_key = false
+        if c == '%' { y.directive()? } else { y.sign(if c == '-' { .DocStart } else { .DocEnd }, 3) }
+        return
+    }
+    if c == '[' || c == '{' {
+        y.maybe_key()?
+        y.flow.push(if c == '[' { '[' } else { '{' })
+        y.may_key = true
+        y.sign(if c == '[' { .FlowSeqStart } else { .FlowMapStart }, 1)
+        return
+    }
+    if c == ']' || c == '}' {
+        y.drop_key()?
+        let _ = try y.flow.pop()
+        y.may_key = false
+        y.sign(if c == ']' { .FlowSeqEnd } else { .FlowMapEnd }, 1)
+        return
+    }
+    if c == ',' { y.may_key = true; y.drop_key()?; y.sign(.FlowEntry, 1); return }
+    let ends = ends_word(y.peek(1))
+    if c == '-' && ends {
+        if !flows {
+            if !y.may_key { fail y.fault("", .None, "sequence entries are not allowed here", y.mark()) }
+            if y.deeper(y.column) { y.sign(.SeqStart, 0) }
+        }
+        y.may_key = true
+        y.drop_key()?
+        y.sign(.Entry, 1)
+        return
+    }
+    if c == '?' && (flows || ends) {
+        if !flows {
+            if !y.may_key { fail y.fault("", .None, "mapping keys are not allowed here", y.mark()) }
+            if y.deeper(y.column) { y.sign(.MapStart, 0) }
+        }
+        y.may_key = !flows
+        y.drop_key()?
+        y.sign(.Key, 1)
+        return
+    }
+    if c == ':' && (ends || flows && y.items || flows && y.flow[y.flow.len() - 1] != '[' && !(y.tokens.len() > 0 && y.tokens[y.tokens.len() - 1].kind == .Value)) { y.value_sign()?; return }
+    if c == '*' || c == '&' { y.maybe_key()?; y.may_key = false; y.anchor(c == '*')?; return }
+    if c == '!' { y.maybe_key()?; y.may_key = false; y.tag()?; return }
+    if (c == '|' || c == '>') && !flows { y.may_key = true; y.drop_key()?; y.block_text(c == '>')?; return }
+    if c == '\'' || c == '"' { y.maybe_key()?; y.may_key = false; y.quoted(c)?; return }
+    if !one_of(c, " \t-?:,[]{}#&*!|>'\"%@`") && !ends_line(c) || c == '-' && !ends || c == ':' && flows && y.peek(1) != ' ' && y.peek(1) != '\t' || !ends && !flows && (c == '?' || c == ':') {
+        y.maybe_key()?
+        y.may_key = false
+        y.plain()?
+        return
+    }
+    fail y.fault("while scanning for the next token", .None, "found character ${char_repr(c)} that cannot start any token", y.mark())
+}
+
+/// The `:` between a key and its value.
+priv fn Yaml12.value_sign(mut y: Yaml12) fails { YamlFault } {
+    let level = y.flow.len()
+    let known: Option<YKey> = if level < y.keys.len() { y.keys[level] } else { .None }
+    if known is .Some(k) {
+        y.keys[level] = .None
+        let place = k.token - y.taken
+        let _ = try y.tokens.insert(place, YTok { kind: .Key, start: k.mark, end: k.mark })
+        if level == 0 && y.deeper(k.mark.column) { let _ = try y.tokens.insert(place, YTok { kind: .MapStart, start: k.mark, end: k.mark }) }
+        y.may_key = false
+    } else {
+        if level == 0 {
+            if !y.may_key { fail y.fault("", .None, "mapping values are not allowed here", y.mark()) }
+            if y.deeper(y.column) { y.sign(.MapStart, 0) }
+        }
+        y.may_key = level == 0
+        y.drop_key()?
+    }
+    y.sign(.Value, 1)
+}
+
+/// Passes a break, and says what it stands for.
+priv fn Yaml12.line_break(mut y: Yaml12) -> str {
+    let c = y.peek(0)
+    if c == '\r' || c == '\n' || c == 0x85 { y.go(if c == '\r' && y.peek(1) == '\n' { 2 } else { 1 }); return "\n" }
+    if c == 0x2028 || c == 0x2029 { y.go(1); return char_text(c) }
+    ""
+}
+
+priv fn Yaml12.skip_comment(mut y: Yaml12) { if y.peek(0) == '#' { while !ends_line(y.peek(0)) { y.go(1) } } }
+
+priv fn Yaml12.skip_blank(mut y: Yaml12) {
+    if y.at == 0 && y.peek(0) == 0xfeff { y.go(1) }
+    loop {
+        while y.peek(0) == ' ' || (y.flow.len() > 0 || y.items && !y.may_key) && y.peek(0) == '\t' { y.go(1) }
+        y.skip_comment()
+        if y.line_break() == "" { return }
+        if y.flow.len() == 0 { y.may_key = true }
+    }
+}
+
+priv fn Yaml12.directive(mut y: Yaml12) fails { YamlFault } {
+    let start = y.mark()
+    y.go(1)
+    let n: u64 = 0
+    while is_word(y.peek(n)) || one_of(y.peek(n), if y.items { "-_" } else { "-_:." }) { n += 1 }
+    let bad = "expected alphabetic or numeric character, but found "
+    if n == 0 { fail y.fault("while scanning a directive", .Some(start), "$bad${char_repr(y.peek(0))}", y.mark()) }
+    let name = y.cut(n)
+    if y.peek(0) != ' ' && !ends_line(y.peek(0)) { fail y.fault("while scanning a directive", .Some(start), "$bad${char_repr(y.peek(0))}", y.mark()) }
+    // Another version has other rules, and own handles are for tags that no template has.
+    if name == "YAML" || name == "TAG" { fail YamlFault { text: "YAML with a %$name directive", lacks: true } }
+    if y.items { fail y.fault("while scanning a directive", .Some(start), "found unknown directive name", y.mark()) }
+    while !ends_line(y.peek(0)) { y.go(1) }
+    let _ = y.line_break()
+    y.tokens.push(YTok { kind: .Directive, start, end: y.mark(), handle: .Some(name) })
+}
+
+priv fn Yaml12.anchor(mut y: Yaml12, alias: bool) fails { YamlFault } {
+    let start = y.mark()
+    y.go(1)
+    let n: u64 = 0
+    loop {
+        let c = y.peek(n)
+        if y.items { if is_word(c) || c == '_' || c == '-' { n += 1; continue }; break }
+        if !(c > ' ' && c < 0x7f || c >= 0xa0 && c != 0xfeff && !is_break(c)) || is_flow_mark(c) { break }
+        n += 1
+    }
+    let c = y.peek(n)
+    let context = if alias { "while scanning an alias" } else { "while scanning an anchor" }
+    if n == 0 { fail y.fault(context, .Some(start), "expected alphabetic or numeric character, but found ${char_repr(c)}", y.mark()) }
+    let text = y.cut(n)
+    if !ends_word(c) && !one_of(c, "?:,[]{}%@`") { fail y.fault(context, .Some(start), "expected alphabetic or numeric character, but found ${char_repr(c)}", y.mark()) }
+    y.tokens.push(YTok { kind: if alias { .Alias } else { .Anchor }, start, end: y.mark(), text })
+}
+
+priv fn Yaml12.tag_uri(mut y: Yaml12, start: YMark) -> str fails { YamlFault } {
+    let n: u64 = 0
+    while is_word(y.peek(n)) || one_of(y.peek(n), "-;/?:@&=+$$,_.!~*'()[]%#") {
+        if y.peek(n) == '%' { fail YamlFault { text: "YAML with an escape in a tag", lacks: true } }
+        n += 1
+    }
+    if n == 0 && y.items && y.at == start.at + 1 { fail y.fault("while scanning a tag", .Some(start), "expected ' '", y.mark()) }
+    if n == 0 { fail y.fault("while parsing an tag", .Some(start), "expected URI, but found ${char_repr(y.peek(0))}", y.mark()) }
+    y.cut(n)
+}
+
+priv fn Yaml12.tag(mut y: Yaml12) fails { YamlFault } {
+    let start = y.mark()
+    let short: str = "!"
+    if y.peek(1) == '!' { short = "!!"; y.go(1) }
+    let handle: Option<str> = .None
+    let text: str = ""
+    if y.peek(1) == '<' {
+        y.go(2)
+        text = y.tag_uri(start)?
+        if y.peek(0) != '>' { fail y.fault("while parsing a tag", .Some(start), "expected '>' but found ${char_repr(y.peek(0))}", y.mark()) }
+        y.go(1)
+    } else if ends_word(y.peek(1)) { text = short.clone(); y.go(1) } else {
+        let n: u64 = 1
+        while y.peek(n) != ' ' && !ends_line(y.peek(n)) && y.peek(n) != '!' { n += 1 }
+        if y.peek(n) == '!' && !(y.items && short == "!!") {
+            // A handle with a name.
+            let k: u64 = 1
+            while is_word(y.peek(k)) || one_of(y.peek(k), "-_") { k += 1 }
+            if y.peek(k) != '!' { y.go(k); fail y.fault("while scanning an tag", .Some(start), "expected '!' but found ${char_repr(y.peek(0))}", y.mark()) }
+            handle = .Some(y.cut(k + 1))
+        } else { handle = .Some(short.clone()); y.go(1) }
+        text = y.tag_uri(start)?
+    }
+    let c = y.peek(0)
+    if c != ' ' && !ends_line(c) { fail y.fault("while scanning a tag", .Some(start), "expected ' ', but found ${char_repr(c)}", y.mark()) }
+    y.tokens.push(YTok { kind: .Tag, start, end: y.mark(), text, handle })
+}
+
+/// The breaks before a line that has text, each as it counts.
+priv fn Yaml12.block_breaks(mut y: Yaml12, indent: u64) -> (Vec<str>, YMark) {
+    let out: Vec<str> = []
+    let end = y.mark()
+    loop {
+        while y.column < indent && y.peek(0) == ' ' { y.go(1) }
+        if !is_break(y.peek(0)) { return (out, end) }
+        out.push(y.line_break())
+        end = y.mark()
+    }
+}
+
+/// A scalar after `|` or `>`.
+priv fn Yaml12.block_text(mut y: Yaml12, folded: bool) fails { YamlFault } {
+    let start = y.mark()
+    let context = "while scanning a block scalar"
+    y.go(1)
+    // Whether the breaks at the end stay; `None` keeps one.
+    let keeps: Option<bool> = .None
+    let step: Option<u64> = .None
+    let signs = if one_of(y.peek(0), "+-") { "sn" } else { "ns" }
+    for k in 0..2u64 {
+        let c = y.peek(0)
+        if signs.byte(k) == 's' { if one_of(c, "+-") { keeps = .Some(c == '+'); y.go(1) } else { break } }
+        else if c >= '0' && c <= '9' {
+            if c == '0' { fail y.fault(context, .Some(start), "expected indentation indicator in the range 1-9, but found 0", y.mark()) }
+            step = .Some((c - '0').to_u64())
+            y.go(1)
+        } else { break }
+    }
+    if y.peek(0) != ' ' && !ends_line(y.peek(0)) { fail y.fault(context, .Some(start), "expected chomping or indentation indicators, but found ${char_repr(y.peek(0))}", y.mark()) }
+    while y.peek(0) == ' ' { y.go(1) }
+    y.skip_comment()
+    if !ends_line(y.peek(0)) { fail y.fault(context, .Some(start), "expected a comment or a line break, but found ${char_repr(y.peek(0))}", y.mark()) }
+    let _ = y.line_break()
+
+    let least = (y.indent + 1).to_u64()
+    let indent: u64 = 0
+    let breaks: Vec<str> = []
+    let end = y.mark()
+    if step is .Some(n) {
+        least = std.num.max(least, 1)
+        indent = least + n - 1
+        let (b, e) = y.block_breaks(indent)
+        breaks = b
+        end = e
+    } else {
+        let first: Option<u64> = .None
+        let most: u64 = 0
+        while y.peek(0) == ' ' || is_break(y.peek(0)) {
+            if y.peek(0) == ' ' { y.go(1); most = std.num.max(most, y.column); continue }
+            if first.is_none() { first = .Some(y.column) }
+            breaks.push(y.line_break())
+            end = y.mark()
+        }
+        if first is .Some(f) && f > 0 && most > f { fail YamlFault { text: "more indented follow up line than first in a block scalar\n${y.shown(y.mark())}" } }
+        indent = std.num.max(least, most)
+    }
+    let out: str = ""
+    let last: str = ""
+    while y.column == indent && y.peek(0) != 0 {
+        for b in breaks { out.push(b) }
+        let dense = y.peek(0) != ' ' && y.peek(0) != '\t'
+        let n: u64 = 0
+        while !ends_line(y.peek(n)) { n += 1 }
+        out.push(y.cut(n))
+        last = y.line_break()
+        let (b, e) = y.block_breaks(indent)
+        breaks = b
+        end = e
+        if least == 0 && y.column == 0 && (y.divides('-') || y.divides('.')) { break }
+        if y.column != indent || y.peek(0) == 0 { break }
+        if folded && last == "\n" && dense && y.peek(0) != ' ' && y.peek(0) != '\t' { if breaks.len() == 0 { out.push(" ") } } else { out.push(last) }
+    }
+    if keeps != .Some(false) { out.push(last) }
+    if keeps == .Some(true) { for b in breaks { out.push(b) } }
+    y.tokens.push(YTok { kind: .Scalar, start, end, text: out })
+    if keeps != .Some(true) && breaks.len() > 0 { y.skip_blank() }
+}
+
+priv fn Yaml12.quoted(mut y: Yaml12, quote: u32) fails { YamlFault } {
+    let start = y.mark()
+    let out: str = ""
+    y.go(1)
+    loop {
+        y.quoted_words(quote == '"', start, mut out)?
+        if y.peek(0) == quote { break }
+        // Blanks, which a break after them takes the place of.
+        let n: u64 = 0
+        while y.peek(n) == ' ' || y.peek(n) == '\t' { n += 1 }
+        let blanks = y.cut(n)
+        if y.peek(0) == 0 { fail y.fault("while scanning a quoted scalar", .Some(start), "found unexpected end of stream", y.mark()) }
+        if !is_break(y.peek(0)) { out.push(blanks); continue }
+        let first = y.line_break()
+        let more = y.quoted_breaks(start)?
+        if first != "\n" { out.push(first) } else if more == "" { out.push(" ") }
+        out.push(more)
+    }
+    y.go(1)
+    y.tokens.push(YTok { kind: .Scalar, start, end: y.mark(), text: out })
+}
+
+priv fn Yaml12.quoted_breaks(mut y: Yaml12, start: YMark) -> str fails { YamlFault } {
+    let out: str = ""
+    loop {
+        if y.divides('-') || y.divides('.') { fail y.fault("while scanning a quoted scalar", .Some(start), "found unexpected document separator", y.mark()) }
+        while y.peek(0) == ' ' || y.peek(0) == '\t' { y.go(1) }
+        if !is_break(y.peek(0)) { return out }
+        out.push(y.line_break())
+    }
+}
+
+priv fn Yaml12.quoted_words(mut y: Yaml12, double: bool, start: YMark, mut out: str) fails { YamlFault } {
+    loop {
+        let n: u64 = 0
+        while !ends_word(y.peek(n)) && !one_of(y.peek(n), "'\"\\") { n += 1 }
+        out.push(y.cut(n))
+        let c = y.peek(0)
+        if !double && c == '\'' && y.peek(1) == '\'' { out.push("'"); y.go(2); continue }
+        if double && c == '\'' || !double && (c == '"' || c == '\\') { out.push(char_text(c)); y.go(1); continue }
+        if !double || c != '\\' { return }
+        y.go(1)
+        let e = y.peek(0)
+        if is_break(e) { let _ = y.line_break(); out.push(y.quoted_breaks(start)?); continue }
+        let size: u64 = if e == 'x' { 2 } else if e == 'u' { 4 } else if e == 'U' { 8 } else { 0 }
+        if size > 0 {
+            y.go(1)
+            for k in 0..size { if !is_hex(y.peek(k)) { fail y.fault("while scanning a double-quoted scalar", .Some(start), "expected escape sequence of $size hexdecimal numbers, but found ${char_repr(y.peek(k))}", y.mark()) } }
+            let code = std.num.parse_u64_radix(y.cut(size), 16) ?? 0
+            if code > 0x10ffff { fail YamlFault { text: "chr() arg not in range(0x110000)" } }
+            if code >= 0xd800 && code < 0xe000 { fail YamlFault { text: "YAML with half a character", lacks: true } }
+            std.text.push_scalar(mut out, code.to_u32())
+            continue
+        }
+        let own: u32 = match e {
+            '0' => 0
+            'a' => 7
+            'b' => 8
+            't' | '\t' => 9
+            'n' => 10
+            'v' => 11
+            'f' => 12
+            'r' => 13
+            'e' => 27
+            ' ' | '"' | '/' | '\\' => e
+            'N' => 0x85
+            '_' => 0xa0
+            'L' => 0x2028
+            'P' => 0x2029
+            _ => fail y.fault("while scanning a double-quoted scalar", .Some(start), "found unknown escape character ${char_repr(e)}", y.mark())
+        }
+        std.text.push_scalar(mut out, own)
+        y.go(1)
+    }
+}
+
+priv fn Yaml12.plain(mut y: Yaml12) fails { YamlFault } {
+    let start = y.mark()
+    let end = start
+    let flows = y.flow.len() > 0
+    let out: str = ""
+    let blanks: str = ""
+    while y.peek(0) != '#' {
+        let n: u64 = 0
+        loop {
+            let c = y.peek(n)
+            // The items of a table are read with libyaml, which takes less inside brackets.
+            if y.items && flows && (c == ':' || c == '?') {
+                if c == ':' && !ends_word(y.peek(n + 1)) { y.go(n); fail y.fault("while scanning a plain scalar", .Some(start), "found unexpected ':'", y.mark()) }
+                break
+            }
+            if c == ':' && !ends_word(y.peek(n + 1)) || c == '?' { n += 1; continue }
+            if ends_word(c) || c == ':' || flows && is_flow_mark(c) { break }
+            n += 1
+        }
+        if n == 0 { break }
+        y.may_key = false
+        out.push(blanks)
+        out.push(y.cut(n))
+        end = y.mark()
+        let more = y.plain_blanks(start)? ?? break
+        blanks = more
+        if blanks == "" || !flows && y.column.to_i64() < y.indent + 1 { break }
+    }
+    y.tokens.push(YTok { kind: .Scalar, start, end, text: out, plain: true })
+}
+
+/// What is between the words of a plain scalar; `None` at the end of the document.
+priv fn Yaml12.tab(y: Yaml12) -> bool { y.items && y.peek(0) == '\t' }
+
+priv fn Yaml12.plain_blanks(mut y: Yaml12, start: YMark) -> Option<str> fails { YamlFault } {
+    let n: u64 = 0
+    while y.peek(n) == ' ' || y.items && y.peek(n) == '\t' { n += 1 }
+    let blanks = y.cut(n)
+    if !is_break(y.peek(0)) { return .Some(blanks) }
+    let first = y.line_break()
+    y.may_key = true
+    if y.divides('-') || y.divides('.') { return .None }
+    let more: str = ""
+    while y.peek(0) == ' ' || y.tab() || is_break(y.peek(0)) {
+        if y.tab() && y.flow.len() == 0 && y.column.to_i64() < y.indent + 1 { fail y.fault("while scanning a plain scalar", .Some(start), "found a tab character that violates indentation", y.mark()) }
+        if y.peek(0) == ' ' || y.tab() { y.go(1); continue }
+        more.push(y.line_break())
+        if y.divides('-') || y.divides('.') { return .None }
+    }
+    .Some(if first != "\n" { "$first$more" } else if more == "" { " " } else { more })
+}
+
+// The parser: a tree of nodes.
+
+priv fn Yaml12.add(mut y: Yaml12, move n: YNode) -> u64 { y.nodes.push(move n); y.nodes.len() - 1 }
+
+priv fn Yaml12.empty(mut y: Yaml12, m: YMark) -> u64 { y.add(YNode { kind: .Scalar, tag: "${CORE}null", mark: m }) }
+
+/// The one document there is; `None` when there is none.
+priv fn Yaml12.document(mut y: Yaml12) -> Option<u64> fails { YamlFault } {
+    if !y.starts(false)? { return .None }
+    let explicit = y.next()? == .DocStart
+    if explicit { let _ = y.token()? }
+    let k = y.next()?
+    let root = if explicit && (k == .Directive || k == .DocStart || k == .DocEnd || k == .StreamEnd) { let m = y.spot()?; y.empty(m) } else { y.node(true, false)? }
+    let ended = y.next()? == .DocEnd
+    if ended {
+        let end = y.token()?
+        let after = y.next()?
+        let m = y.spot()?
+        if after != .StreamEnd && end.end.line == m.line { fail y.fault("", .None, "found non-comment content after document end marker, ('${after.id()}',)", m) }
+    }
+    if y.starts(!ended)? {
+        let m = y.spot()?
+        fail y.fault("expected a single document in the stream", .Some(y.nodes[root].mark), "but found another document", m)
+    }
+    .Some(root)
+}
+
+/// Whether a document begins here, which needs `---` where `marked`, and after a directive.
+priv fn Yaml12.starts(mut y: Yaml12, marked: bool) -> bool fails { YamlFault } {
+    let k = y.next()?
+    if !marked && k != .Directive && k != .DocStart && k != .StreamEnd { return true }
+    while y.next()? == .DocEnd { let _ = y.token()? }
+    if y.next()? == .StreamEnd { return false }
+    while y.next()? == .Directive { let _ = y.token()? }
+    let own = y.next()?
+    if own != .DocStart { let m = y.spot()?; fail y.fault("", .None, "expected '<document start>', but found ('${own.id()}',)", m) }
+    true
+}
+
+priv fn Yaml12.node(mut y: Yaml12, block: bool, flush: bool) -> u64 fails { YamlFault } {
+    if y.next()? == .Alias {
+        let t = y.token()?
+        let i = y.anchors.len()
+        while i > 0 { i -= 1; if y.anchors[i].0 == t.text { return y.anchors[i].1 } }
+        fail y.fault("", .None, "found undefined alias ${py_repr(t.text)}", t.start)
+    }
+    let anchor: Option<str> = .None
+    let tag: Option<str> = .None
+    let start: Option<YMark> = .None
+    let tag_at: Option<YMark> = .None
+    let undefined: Option<str> = .None
+    // One of each, in any order.
+    for _ in 0..2u64 {
+        let k = y.next()?
+        if k == .Anchor && anchor.is_none() {
+            let t = y.token()?
+            // The mark is that of the anchor when it comes last.
+            start = .Some(t.start)
+            if tag.is_some() { tag_at = .Some(t.start) }
+            anchor = .Some(t.text)
+        } else if k == .Tag && tag.is_none() {
+            let t = y.token()?
+            if start.is_none() { start = .Some(t.start) }
+            tag_at = .Some(t.start)
+            tag = .Some(match t.handle { .None => t.text.clone(), .Some(h) => if h == "!" { "!${t.text}" } else { if h != "!!" { undefined = .Some(h.clone()) }; "$CORE${t.text}" } })
+        }
+    }
+    let mark = match start { .Some(m) => m, .None => y.spot()? }
+    if undefined is .Some(h) { fail y.fault("while parsing a node", .Some(mark), "found undefined tag handle ${py_repr(h)}", tag_at ?? mark) }
+    let k = y.next()?
+    let free = tag.is_none() || tag == .Some("!")
+    let own: str = tag ?? ""
+    let n: u64 = 0
+    if flush && k == .Entry {
+        n = y.begin(.Seq, if free { "${CORE}seq" } else { own }, mark, anchor)
+        while y.next()? == .Entry {
+            let e = y.token()?
+            let after = y.next()?
+            let x = if after == .Entry || after == .Key || after == .Value || after == .BlockEnd { y.empty(e.end) } else { y.node(true, false)? }
+            y.nodes[n].items.push(x)
+        }
+        return n
+    }
+    if k == .Scalar {
+        let t = y.token()?
+        if free {
+            own = if t.plain && tag.is_none() || tag.is_some() { "$CORE${tag_of(t.text)}" } else { "${CORE}str" }
+            // Only templates know the other words for them.
+            if y.items && own == "${CORE}bool" && std.text.lower(t.text) != "true" && std.text.lower(t.text) != "false" { own = "${CORE}str" }
+        }
+        n = y.begin(.Scalar, own, mark, anchor)
+        y.nodes[n].text = t.text.clone()
+    } else if k == .FlowSeqStart || block && k == .SeqStart {
+        n = y.begin(.Seq, if free { "${CORE}seq" } else { own }, mark, anchor)
+        if k == .SeqStart { y.block_list(n)? } else { y.flow_list(n)? }
+    } else if k == .FlowMapStart || block && k == .MapStart {
+        n = y.begin(.Map, if free { "${CORE}map" } else { own }, mark, anchor)
+        if k == .MapStart { y.block_map(n)? } else { y.flow_map(n)? }
+    } else if anchor.is_some() || tag.is_some() {
+        n = y.begin(.Scalar, if free { "${CORE}null" } else { own }, mark, anchor)
+    } else {
+        let m = y.spot()?
+        fail y.fault("while parsing a ${if block { "block" } else { "flow" }} node", .Some(mark), "expected the node content, but found '${k.id()}'", m)
+    }
+    n
+}
+
+priv fn Yaml12.begin(mut y: Yaml12, kind: YKind, tag: str, mark: YMark, anchor: Option<str>) -> u64 {
+    let n = y.add(YNode { kind, tag: tag.clone(), mark })
+    if anchor is .Some(a) { for x in y.anchors {
+        if x.0 != a { continue }
+        y.twice = true
+        y.again = "found duplicate anchor; first occurrence\n${y.shown(y.nodes[x.1].mark)}\nsecond occurrence\n${y.shown(mark)}"
+    } ; y.anchors.push((a.clone(), n)) }
+    n
+}
+
+priv fn Yaml12.block_list(mut y: Yaml12, n: u64) fails { YamlFault } {
+    let from = y.token()?.start
+    loop {
+        let k = y.next()?
+        if k != .Entry {
+            if k != .BlockEnd { let m = y.spot()?; fail y.fault("while parsing a block collection", .Some(from), "expected <block end>, but found '${k.id()}'", m) }
+            let _ = y.token()?
+            return
+        }
+        let e = y.token()?
+        let after = y.next()?
+        let x = if after == .Entry || after == .BlockEnd { y.empty(e.end) } else { y.node(true, false)? }
+        y.nodes[n].items.push(x)
+    }
+}
+
+/// What is after a `?` or a `:` in a block.
+priv fn Yaml12.block_part(mut y: Yaml12, end: YMark) -> u64 fails { YamlFault } {
+    let k = y.next()?
+    if k == .Key || k == .Value || k == .BlockEnd { y.empty(end) } else { y.node(true, true)? }
+}
+
+priv fn Yaml12.block_map(mut y: Yaml12, n: u64) fails { YamlFault } {
+    let from = y.token()?.start
+    loop {
+        let k = y.next()?
+        let m = y.spot()?
+        let key: u64 = 0
+        if k == .Key { let t = y.token()?; key = y.block_part(t.end)? }
+        else if k == .Value && !y.items { key = y.empty(m) }
+        else if k == .BlockEnd { let _ = y.token()?; return }
+        else { fail y.fault("while parsing a block mapping", .Some(from), "expected <block end>, but found '${k.id()}'", m) }
+        y.nodes[n].items.push(key)
+        let value = if y.next()? == .Value { let t = y.token()?; y.block_part(t.end)? } else { let at = y.spot()?; y.empty(at) }
+        y.nodes[n].items.push(value)
+    }
+}
+
+/// What is after a `?` or a `:` in flow that `close` ends.
+priv fn Yaml12.flow_part(mut y: Yaml12, end: YMark, close: YK, key: bool) -> u64 fails { YamlFault } {
+    let k = y.next()?
+    if key && k == .Value || k == .FlowEntry || k == close { y.empty(end) } else { y.node(false, false)? }
+}
+
+priv fn Yaml12.flow_list(mut y: Yaml12, n: u64) fails { YamlFault } {
+    let from = y.token()?.start
+    let first = true
+    while y.next()? != .FlowSeqEnd {
+        if !first {
+            let k = y.next()?
+            if k != .FlowEntry { let m = y.spot()?; fail y.fault("while parsing a flow sequence", .Some(from), "expected ',' or ']', but got '${k.id()}'", m) }
+            let _ = y.token()?
+        }
+        first = false
+        let k = y.next()?
+        if k == .FlowSeqEnd { break }
+        let x: u64 = 0
+        if k == .Key {
+            // A pair stands for a map of one.
+            let t = y.token()?
+            x = y.add(YNode { kind: .Map, tag: "${CORE}map", mark: t.start })
+            let key = y.flow_part(t.end, .FlowSeqEnd, true)?
+            y.nodes[x].items.push(key)
+            let value = if y.next()? == .Value { let v = y.token()?; y.flow_part(v.end, .FlowSeqEnd, false)? } else { let at = y.spot()?; y.empty(at) }
+            y.nodes[x].items.push(value)
+        } else { x = y.node(false, false)? }
+        y.nodes[n].items.push(x)
+    }
+    let _ = y.token()?
+}
+
+priv fn Yaml12.flow_map(mut y: Yaml12, n: u64) fails { YamlFault } {
+    let from = y.token()?.start
+    let first = true
+    while y.next()? != .FlowMapEnd {
+        if !first {
+            let k = y.next()?
+            if k != .FlowEntry { let m = y.spot()?; fail y.fault("while parsing a flow mapping", .Some(from), "expected ',' or '}', but got '${k.id()}'", m) }
+            let _ = y.token()?
+        }
+        first = false
+        let k = y.next()?
+        if k == .FlowMapEnd { break }
+        let pair = k == .Key || k == .Value
+        let key = if k == .Key { let t = y.token()?; y.flow_part(t.end, .FlowMapEnd, true)? } else if k == .Value { let m = y.spot()?; y.empty(m) } else { y.node(false, false)? }
+        y.nodes[n].items.push(key)
+        let value = if pair && y.next()? == .Value { let t = y.token()?; y.flow_part(t.end, .FlowMapEnd, false)? } else { let at = y.spot()?; y.empty(at) }
+        y.nodes[n].items.push(value)
+    }
+    let _ = y.token()?
+}
+
+// What the nodes stand for.
+
+/// What a plain scalar is, by the rules of YAML 1.2 and the booleans of 1.1.
+priv fn tag_of(s: str) -> str {
+    match s {
+        "" | "~" | "null" | "Null" | "NULL" => return "null"
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE" | "yes" | "Yes" | "YES" | "no" | "No" | "NO" | "on" | "On" | "ON" | "off" | "Off" | "OFF" => return "bool"
+        "<<" => return "merge"
+        "=" => return "value"
+        "!" | "&" | "*" => return "yaml"
+        ".nan" | ".NaN" | ".NAN" => return "float"
+        _ => {}
+    }
+    let first = s.byte(0)
+    if !(is_digit(first) || first == '-' || first == '+' || first == '.') { return "str" }
+    if yaml_number(s) == 1 { return "int" }
+    if yaml_number(s) == 2 { return "float" }
+    if is_digit(first) && is_yaml_time(s) { "timestamp" } else { "str" }
+}
+
+priv fn is_low_digit(b: u8) -> bool { is_digit(b) || b == '_' }
+
+/// 1 for an integer, 2 for a float, else 0.
+priv fn yaml_number(s: str) -> u64 {
+    let body: str = if s.starts_with("-") || s.starts_with("+") { "${s[1..]}" } else { s.clone() }
+    if body == ".inf" || body == ".Inf" || body == ".INF" { return 2 }
+    if all_of(body, 0, { b => is_low_digit(b) }) { return 1 }
+    if body.starts_with("0b") && all_of(body, 2, { b => b == '0' || b == '1' || b == '_' }) { return 1 }
+    if body.starts_with("0o") && all_of(body, 2, { b => b >= '0' && b <= '7' || b == '_' }) { return 1 }
+    if body.starts_with("0x") && all_of(body, 2, { b => is_hex(b.to_u32()) || b == '_' }) { return 1 }
+    if body == "" { return 0 }
+    let whole = is_digit(body.byte(0))
+    let i: u64 = 0
+    while i < body.len() && is_low_digit(body.byte(i)) && whole { i += 1 }
+    if i < body.len() && body.byte(i) == '.' {
+        i += 1
+        let from = i
+        while i < body.len() && is_low_digit(body.byte(i)) { i += 1 }
+        if !whole && i == from { return 0 }
+        if i == body.len() { return 2 }
+    } else if !whole { return 0 }
+    if i >= body.len() || body.byte(i) != 'e' && body.byte(i) != 'E' { return 0 }
+    i += 1
+    if i < body.len() && (body.byte(i) == '+' || body.byte(i) == '-') { i += 1 } else if !whole { return 0 }
+    if all_of(body, i, { b => is_digit(b) }) { 2 } else { 0 }
+}
+
+priv fn Yaml12.wants(y: Yaml12, n: u64, kind: YKind) fails { YamlFault } {
+    if y.nodes[n].kind != kind { fail y.fault("", .None, "expected a ${kind.id()} node, but found ${y.nodes[n].kind.id()}", y.nodes[n].mark) }
+}
+
+priv fn Yaml12.whole(y: Yaml12, text: str) -> V fails { YamlFault } {
+    let s = text.replace("_", "")
+    let minus = s.starts_with("-")
+    let body = if minus || s.starts_with("+") { "${s[1..]}" } else { s }
+    let radix: u32 = if body.starts_with("0b") { 2 } else if body.starts_with("0x") { 16 } else if body.starts_with("0o") { 8 } else { 10 }
+    let digits = if radix == 10 { py_int(body) ?? "" } else { match try std.bigint.BigInt.parse_radix(body[2..], radix) { .Ok(b) => b.to_str(), .Err(_) => "" } }
+    if digits == "" { fail YamlFault { text: "invalid literal for int() with base $radix: ${py_repr(if radix == 10 { body } else { "${body[2..]}" })}" } }
+    .Num(if minus && digits != "0" { "-$digits" } else { digits })
+}
+
+priv fn Yaml12.real(y: Yaml12, text: str) -> V fails { YamlFault } {
+    let s = std.text.lower(text.replace("_", ""))
+    let sign: f64 = if s.starts_with("-") { -1.0 } else { 1.0 }
+    let body = if s.starts_with("-") || s.starts_with("+") { "${s[1..]}" } else { s }
+    if body == ".inf" { return .Float(sign / 0.0) }
+    if body == ".nan" { return .Float(0.0 / 0.0) }
+    let f = py_parse_float(body) ?? fail YamlFault { text: "could not convert string to float: ${py_repr(body)}" }
+    .Float(sign * f)
+}
+
+/// A date as Python prints it, with a time when it has one.
+priv fn Yaml12.time(y: Yaml12, n: u64) -> V fails { YamlFault } {
+    let text = y.nodes[n].text.clone()
+    if !is_yaml_time(text) { fail y.fault("", .None, "failed to construct timestamp from \"$text\"", y.nodes[n].mark) }
+    // The numbers of it, and whether west of UTC.
+    let r: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() { let n = count_digits(text, i); if n > 0 { r.push("${text[i..i + n]}") }; i += std.num.max(n, 1) }
+    let n: Vec<i64> = []
+    for k in 0..9u64 { n.push(if k < r.len() { std.num.parse_i64(r[k]) ?? 0 } else { 0 }) }
+    let (year, month, day) = (n[0], n[1], n[2])
+    if month < 1 || month > 12 { fail YamlFault { text: "month must be in 1..12, not $month" } }
+    if year < 1 { fail YamlFault { text: "year must be in 1..9999, not $year" } }
+    if !valid_day(year, month, day) { fail YamlFault { text: "day $day must be in range 1..${last_day(year, month)} for month $month in year $year" } }
+    let days = days_of(year, month, day)
+    if r.len() == 3 { return .Num("${When { wall: days * 86400 }.iso()[..10]}") }
+    for q in [("hour", n[3], 23i64), ("minute", n[4], 59), ("second", n[5], 59)] { if q.1 > q.2 { fail YamlFault { text: "${q.0} must be in 0..${q.2}, not ${q.1}" } } }
+    let w = When { wall: days * 86400 + n[3] * 3600 + n[4] * 60 + n[5] }
+    let k: u64 = 6
+    if text.contains(".") {
+        let part: str = if text.contains(".") && is_digit(text.byte(std.num.min((text.find(".") ?? 0) + 1, text.len() - 1))) { k = 7; r[6].clone() } else { "" }
+        let six = "${part}000000"
+        let micros = std.num.parse_u64(six[..6]) ?? 0
+        if part.len() > 6 && part.byte(6) > '4' { micros += 1 }
+        if micros > 999999 { micros = 0; w.wall += 1 }
+        w.micros = micros.to_u32()
+    }
+    if text.ends_with("Z") { w.offset = .Some(0) }
+    else if k < r.len() { let ahead = n[k] * 3600 + n[k + 1] * 60; w.offset = .Some(if "${text[10..]}".contains("-") { -ahead } else { ahead }) }
+    .Num(w.iso().replace("T", " "))
+}
+
+priv fn last_day(year: i64, month: i64) -> i64 { let d: i64 = 31; while !valid_day(year, month, d) { d -= 1 }; d }
+
+/// The value of a node. `deep` fills its lists at once, for what is a key.
+priv fn Yaml12.build(mut y: Yaml12, n: u64, deep: bool) -> u64 fails { YamlFault } {
+    if y.made[n] is .Some(i) { return i }
+    if y.busy[n] { return y.heap.add(.One(.Null)) }
+    y.busy[n] = true
+    let out = y.build_new(n, deep)?
+    y.made[n] = .Some(out)
+    y.busy[n] = false
+    out
+}
+
+priv fn Yaml12.build_new(mut y: Yaml12, n: u64, deep: bool) -> u64 fails { YamlFault } {
+    let tag = y.nodes[n].tag.clone()
+    let text = y.nodes[n].text.clone()
+    if tag.starts_with("!") && !y.items { return y.build_function(n, "${tag[1..]}", deep)? }
+    let kind = if tag.starts_with(CORE) { "${tag[CORE.len()..]}" } else { "" }
+    match kind {
+        "map" | "set" if y.items => {
+            y.wants(n, .Map)?
+            let out = y.build_strict(n, deep)?
+            if kind == "set" { if y.heap.all[out] is .Map(p) { let own = p.clone(); own.ordered = true; y.heap.all[out] = .Map(own) } }
+            return out
+        }
+        "map" => {
+            y.wants(n, .Map)?
+            y.flatten(n)?
+            let items = y.nodes[n].items.clone()
+            let got: Vec<(u64, u64)> = []
+            let i: u64 = 0
+            while i < items.len() { let k = y.build(items[i], deep)?; got.push((k, y.build(items[i + 1], deep)?)); i += 2 }
+            let p = Pairs { keys: [], values: [] }
+            for g in got { y.pair(mut p, g.0, g.1)? }
+            return y.heap.add(.Map(p))
+        }
+        "seq" => {
+            let list = y.heap.add(.List([]))
+            if deep { y.fill(n, list, true)? } else { y.later.push((n, list)) }
+            return list
+        }
+        "set" | "omap" | "pairs" => fail YamlFault { text: "YAML with a !!$kind", lacks: true }
+        "null" | "bool" | "int" | "float" | "binary" | "str" | "timestamp" => {}
+        _ => fail y.fault("", .None, "could not determine a constructor for the tag ${py_repr(tag)}", y.nodes[n].mark)
+    }
+    y.wants(n, .Scalar)?
+    let v: V = match kind {
+        "null" => .Null
+        "bool" => match std.text.lower(text) { "yes" | "y" | "true" | "on" => .Bool(true), "no" | "n" | "false" | "off" => .Bool(false), other => fail YamlFault { text: py_repr(other) } }
+        "int" => y.whole(text)?
+        "float" => if y.items { .Num(text) } else { y.real(text)? }
+        "binary" => .Bytes(lenient_base64(text) ?? fail YamlFault { text: "YAML with bytes that are not base64", lacks: true })
+        "timestamp" => y.time(n)?
+        _ => .Str(text)
+    }
+    y.heap.add(.One(v))
+}
+
+/// Adds to a map, or sets what is there.
+priv fn Yaml12.pair(y: Yaml12, mut p: Pairs, key: u64, value: u64) fails { YamlFault } {
+    let k: V = match y.heap.all[key] {
+        .One(v) => v.clone()
+        .List(_) => fail YamlFault { text: "unhashable type: 'list'" }
+        .Map(m) => fail YamlFault { text: "unhashable type: '${if m.ordered { "OrderedDict" } else { "dict" }}'" }
+    }
+    for i in 0..p.keys.len() { if same_key(p.keys[i], k) { p.values[i] = value; return } }
+    p.keys.push(k)
+    p.values.push(value)
+}
+
+priv fn same_key(a: V, b: V) -> bool {
+    match a {
+        .Str(x) => b is .Str(z) && x == z
+        .Null => b is .Null
+        .Bytes(x) => b is .Bytes(z) && x == z
+        _ => !(b is .Str(_) | .Null | .Bytes(_)) && (py_show(a) == py_show(b) || !is_date(a) && !is_date(b) && number_of(a) == number_of(b))
+    }
+}
+
+priv fn number_of(v: V) -> f64 { match v { .Bool(b) => if b { 1.0 } else { 0.0 }, .Float(f) => f, .Num(n) => py_parse_float(n) ?? 0.0, _ => 0.0 } }
+
+/// `intrinsics_multi_constructor`.
+priv fn Yaml12.build_function(mut y: Yaml12, n: u64, name: str, deep: bool) -> u64 fails { YamlFault } {
+    let key = if name == "Ref" || name == "Condition" { name.clone() } else { "Fn::$name" }
+    let text = y.nodes[n].text.clone()
+    let own = match y.nodes[n].kind {
+        .Scalar => if name == "GetAtt" {
+            let cut = text.find(".") ?? text.len()
+            let parts: Vec<V> = [.Str("${text[..cut]}")]
+            if cut < text.len() { parts.push(.Str("${text[cut + 1..]}")) }
+            y.heap.take(.List(parts))
+        } else { y.heap.add(.One(.Str(text))) }
+        .Seq => { let list = y.heap.add(.List([])); y.fill(n, list, deep)?; list }
+        .Map => y.build_strict(n, deep)?
+    }
+    y.heap.add(.Map(Pairs { keys: [.Str(key)], values: [own], ordered: false }))
+}
+
+priv fn Yaml12.fill(mut y: Yaml12, n: u64, list: u64, deep: bool) fails { YamlFault } {
+    y.wants(n, .Seq)?
+    let out: Vec<u64> = []
+    for x in y.nodes[n].items.clone() { out.push(y.build(x, deep)?) }
+    y.heap.all[list] = .List(out)
+}
+
+/// A map that may have each of its own keys once.
+priv fn Yaml12.build_strict(mut y: Yaml12, n: u64, deep: bool) -> u64 fails { YamlFault } {
+    y.flatten(n)?
+    let p = Pairs { keys: [], values: [], ordered: false }
+    let merged = y.nodes[n].merged.clone()
+    let rounds: Vec<Vec<u64>> = if merged is .Some(m) { [m.clone(), y.nodes[n].items.clone()] } else { [y.nodes[n].items.clone()] }
+    for items in rounds {
+        let i: u64 = 0
+        while i < items.len() {
+            let k = y.build(items[i], true)?
+            if y.heap.all[k] is .Map(_) { fail y.fault("while constructing a mapping", .Some(y.nodes[n].mark), "found unhashable key", y.nodes[items[i]].mark) }
+            if y.heap.all[k] is .List(_) { fail YamlFault { text: "YAML with a list for a key", lacks: true } }
+            let v = y.build(items[i + 1], deep)?
+            if merged.is_none() && y.heap.all[k] is .One(own) {
+                for j in 0..p.keys.len() { if same_key(p.keys[j], own) {
+                    let note = "\nTo suppress this check see:\n    https://yaml.dev/doc/ruamel.yaml/api/#Duplicate_keys\n"
+                    fail y.fault("while constructing a mapping", .Some(y.nodes[n].mark), "found duplicate key \"${py_str(own)}\" with value \"${y.heap.repr(v, true)}\" (original value: \"${y.heap.repr(p.values[j], true)}\")", y.nodes[items[i]].mark, note)
+                } }
+            }
+            y.pair(mut p, k, v)?
+            i += 2
+        }
+    }
+    y.heap.add(.Map(p))
+}
+
+/// Puts the pairs of `<<` before those of the map itself.
+priv fn Yaml12.flatten(mut y: Yaml12, n: u64) fails { YamlFault } {
+    let items = y.nodes[n].items.clone()
+    let mark = y.nodes[n].mark
+    let merged: Vec<u64> = []
+    let own: Vec<u64> = []
+    let context = "while constructing a mapping"
+    let i: u64 = 0
+    while i < items.len() {
+        let (k, v) = (items[i], items[i + 1])
+        i += 2
+        if y.nodes[k].tag == "${CORE}value" { y.nodes[k].tag = "${CORE}str" }
+        if y.nodes[k].tag != "${CORE}merge" { own.push(k); own.push(v); continue }
+        if merged.len() > 0 { fail y.fault(context, .Some(mark), "found duplicate merge key \"<<\"", y.nodes[k].mark, "Duplicate merge keys are never allowed, not even when\n`.allow_duplicate_keys` is set to True\n") }
+        match y.nodes[v].kind {
+            .Map => { if v != n { y.flatten(v)? }; merged.append_cloned(if v == n { own } else { y.nodes[v].items.clone() }) }
+            .Seq => {
+                let parts = y.nodes[v].items.clone()
+                for x in parts {
+                    if y.nodes[x].kind != .Map { fail y.fault(context, .Some(mark), "expected a mapping for merging, but found ${y.nodes[x].kind.id()}", y.nodes[x].mark) }
+                    y.flatten(x)?
+                }
+                let j = parts.len()
+                while j > 0 { j -= 1; merged.append_cloned(y.nodes[parts[j]].items.clone()) }
+            }
+            .Scalar => fail y.fault(context, .Some(mark), "expected a mapping or list of mappings for merging, but found scalar", y.nodes[v].mark)
+        }
+    }
+    if merged.len() > 0 { y.nodes[n].merged = .Some(merged.clone()); merged.append_cloned(own); own = merged }
+    y.nodes[n].items = own
+}
+
+/// `repr`, or `str` where it is `outer`.
+pub fn Heap.repr(h: Heap, at: u64, outer: bool) -> str {
+    match h.all[at] {
+        .One(v) => if is_date(v) { "datetime.date(${date_parts(v)})" } else if outer { py_str(v) } else { py_show(v) }
+        .List(l) => { let out: Vec<str> = []; for x in l { out.push(h.repr(x, false)) }; "[${std.text.join(out, ", ")}]" }
+        .Map(p) => {
+            let out: Vec<str> = []
+            for i in 0..p.keys.len() { out.push("${py_show(p.keys[i])}: ${h.repr(p.values[i], false)}") }
+            let text = "{${std.text.join(out, ", ")}}"
+            if !p.ordered { text } else if out.len() == 0 { "OrderedDict()" } else { "OrderedDict($text)" }
+        }
+    }
+}
+
+priv fn date_parts(v: V) -> str {
+    let out: Vec<str> = []
+    for p in py_str(v).replace(" ", "-").replace(":", "-").split("-") { out.push(py_int(p) ?? p.clone()) }
+    std.text.join(out, ", ")
+}
+
+/// `yaml_parse`: JSON when it is that, else YAML. The value is where the second says.
+pub fn parse_template(text: str) -> (Heap, u64) fails { YamlFault } {
+    if (try parse_json(text, true)).ok() is .Some(v) { let h = Heap { all: [] }; let at = h.take(v); return (h, at) }
+    read_document(text, .None)?
+}
+
+/// Items for a table: a map that is ordered is a set, and a number is as it is written.
+pub fn parse_items(text: str, name: str) -> (Heap, u64) fails { YamlFault } {
+    let (h, at) = read_document(text, .Some(name.clone()))?
+    if h.loops(at) { fail YamlFault { text: "An item that has itself in it", lacks: true } }
+    (h, at)
+}
+
+priv fn read_document(text: str, name: Option<str>) -> (Heap, u64) fails { YamlFault } {
+    let y = Yaml12 { c: scalars(text), heap: Heap { all: [] }, items: name.is_some(), name: "${name ?? "<unicode string>"}" }
+    for i in 0..y.c.len() {
+        let c = y.c[i]
+        if !(c == 9 || c == 10 || c == 13 || c >= 0x20 && c <= 0x7e || c == 0x85 || c >= 0xa0 && c <= 0xfffd || c >= 0x10000) { fail YamlFault { text: "unacceptable character #x${hex_wide(c.to_u64(), 4)}: special characters are not allowed\n  in \"<unicode string>\", position $i" } }
+    }
+    y.c.push(0)
+    let read = try y.document()
+    // The reference warns of it, with a place in its own source.
+    if y.twice && y.items { fail YamlFault { text: y.again.clone() } }
+    if y.twice { fail YamlFault { text: "YAML with the same anchor twice", lacks: true } }
+    let root = read?
+    for _ in 0..y.nodes.len() { y.made.push(.None); y.busy.push(false) }
+    let .Some(n) = root else { let at = y.heap.add(.One(.Null)); return (y.heap.clone(), at) }
+    let at = y.build(n, false)?
+    while y.later.len() > 0 {
+        let now = move std.mem.replace<Vec<(u64, u64)>>(mut y.later, [])
+        for l in now { y.fill(l.0, l.1, false)? }
+    }
+    (y.heap.clone(), at)
+}
+
+// What is written, as the emitter of `ruamel.yaml` lays it out.
+
+priv struct Emit { out: str = "", column: i64 = 0, white: bool = true, dashed: bool = true, glued: bool = false, open: bool = false, indent: Option<i64> = .None, indents: Vec<(Option<i64>, bool)> = [] }
+
+/// What a scalar can be written as.
+@derive(Copy)
+priv struct Fits { empty: bool, lines: bool, plain: bool, single: bool }
+
+priv fn fits_of(c: Vec<u32>) -> Fits {
+    if c.len() == 0 { return Fits { empty: true, lines: false, plain: true, single: true } }
+    let marks = c.len() >= 3 && (c[0] == '-' && c[1] == '-' && c[2] == '-' || c[0] == '.' && c[1] == '.' && c[2] == '.')
+    let lines = false
+    let special = false
+    let edge = false
+    let break_space = false
+    let space_break = false
+    let was_space = false
+    let was_break = false
+    for i in 0..c.len() {
+        let x = c[i]
+        let after = i + 1 >= c.len() || ends_word(c[i + 1])
+        if i == 0 { if one_of(x, "#,[]{}&*!|>'\"%@`") || (x == '?' || x == ':' || x == '-') && after { marks = true } }
+        else if x == ':' && after || x == '#' && ends_word(c[i - 1]) { marks = true }
+        let broken = x == '\n' || x == 0x85 || x == 0x2028 || x == 0x2029
+        if broken { lines = true }
+        if !(x == '\n' || x >= 0x20 && x <= 0x7e || x == 0x85 || x >= 0xa0 && x <= 0xfffd && x != 0xfeff || x >= 0x10000) { special = true }
+        if (x == ' ' || broken) && (i == 0 || i + 1 == c.len()) { edge = true }
+        if x == ' ' && was_break { break_space = true }
+        if broken && was_space { space_break = true }
+        was_space = x == ' '
+        was_break = broken
+    }
+    let bad = break_space || space_break || special
+    Fits { empty: false, lines, plain: !(edge || bad || lines || marks), single: !bad }
+}
+
+priv fn Emit.write(mut e: Emit, s: str) { e.out.push(s); e.column += char_count(s).to_i64() }
+
+priv fn Emit.sign(mut e: Emit, s: str, apart: bool, white: bool = false, dash: bool = false) {
+    let text = if e.white || !apart { s.clone() } else { " $s" }
+    e.white = white
+    e.dashed = e.dashed && dash
+    e.open = false
+    e.write(text)
+}
+
+priv fn Emit.new_line(mut e: Emit) { e.white = true; e.dashed = true; e.column = 0; e.out.push("\n") }
+
+priv fn Emit.to_indent(mut e: Emit) {
+    let indent = e.indent ?? 0
+    if !e.dashed || e.column > indent || e.column == indent && !e.white { if e.glued { e.glued = false } else { e.new_line() } }
+    if e.column < indent { e.white = true; e.out.push(std.text.repeat(" ", (indent - e.column).to_u64())); e.column = indent }
+}
+
+priv fn Emit.deeper(mut e: Emit, flow: bool, list: bool, flush: bool) {
+    e.indents.push((e.indent, list))
+    e.indent = match e.indent { .None => if flow { .None } else { .Some(0) }, .Some(i) => .Some(if flush { i } else { i + 2 }) }
+}
+
+priv fn Emit.shallower(mut e: Emit) { e.indent = e.indents[e.indents.len() - 1].0; let _ = try e.indents.pop() }
+
+/// Whether both the list that has just begun and what it is in are lists.
+priv fn Emit.list_in_list(e: Emit) -> bool { let n = e.indents.len(); n > 1 && e.indents[n - 1].1 && e.indents[n - 2].1 }
+
+@derive(Copy, Eq)
+priv enum In { Root, Item, Key, Value }
+
+/// The text of a scalar and the length of its tag's short name.
+priv fn scalar_text(v: V) -> (str, u64) {
+    match v {
+        .Str(s) => (s.clone(), 5)
+        .Null => ("null", 6)
+        .Bool(b) => (if b { "true" } else { "false" }, 6)
+        .Float(f) => (match py_float(f) { "nan" => ".nan", "inf" => ".inf", "-inf" => "-.inf", x => x.clone() }, 7)
+        .Num(n) => (n.clone(), if is_date(v) { 11 } else { 5 })
+        _ => ("", 8)
+    }
+}
+
+priv fn Emit.node(mut e: Emit, h: Heap, at: u64, place: In) {
+    match h.all[at] {
+        .One(v) => e.scalar(v, place)
+        .List(l) => {
+            if l.len() == 0 {
+                let n = e.indents.len()
+                let extra: i64 = if n < 2 || !e.indents[n - 1].1 { 0 } else { (e.indents[n - 1].0 ?? 0) + 1 - e.column }
+                e.sign("${std.text.repeat(" ", std.num.max(extra, 0).to_u64())}[", true, true)
+                e.deeper(true, true, false)
+                if e.list_in_list() { e.dashed = true; e.glued = false }
+                e.shallower()
+                e.sign("]", false)
+                e.new_line()
+                return
+            }
+            e.deeper(false, true, (place == .Key || place == .Value) && !e.dashed)
+            if e.list_in_list() { e.dashed = true; e.glued = false }
+            for x in l {
+                let stays = e.glued && e.column == 0
+                e.to_indent()
+                e.sign("-", true, false, true)
+                if stays { e.glued = true }
+                e.node(h, x, .Item)
+            }
+            e.shallower()
+            e.glued = false
+        }
+        .Map(p) => {
+            if p.keys.len() == 0 {
+                let n = e.indents.len()
+                let extra: i64 = if n < 2 || !e.indents[n - 1].1 { 0 } else { (e.indents[n - 1].0 ?? 0) + 1 - e.column }
+                e.sign("${std.text.repeat(" ", std.num.max(extra, 0).to_u64())}{", true, true)
+                e.sign("}", false)
+                e.new_line()
+                return
+            }
+            e.deeper(false, false, false)
+            for i in p.order() {
+                e.to_indent()
+                let (text, tag) = scalar_text(p.keys[i])
+                let simple = char_count(text) + tag < 128 && !(p.keys[i] is .Bytes(_)) && !fits_of(scalars(text)).lines
+                if simple { e.scalar(p.keys[i], .Key); e.sign(":", false) } else {
+                    e.sign("?", true, false, true)
+                    e.scalar(p.keys[i], .Value)
+                    e.to_indent()
+                    e.sign(":", true, false, true)
+                }
+                e.node(h, p.values[i], .Value)
+            }
+            e.shallower()
+        }
+    }
+}
+
+/// The order its pairs are written in: a plain `dict` is sorted where it can be.
+priv fn Pairs.order(p: Pairs) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.keys.len() { out.push(i) }
+    if p.ordered { return out }
+    let texts = true
+    let numbers = true
+    for k in p.keys { if k is .Str(_) { numbers = false } else { texts = false; if k is .Null | .Bytes(_) || is_date(k) { numbers = false } } }
+    if texts { out.sort_by { a, b => py_str(p.keys[a]).cmp(py_str(p.keys[b])) } }
+    else if numbers { out.sort_by { a, b => if number_of(p.keys[a]) < number_of(p.keys[b]) { Ordering.Less } else if number_of(p.keys[a]) > number_of(p.keys[b]) { Ordering.Greater } else { Ordering.Equal } } }
+    out
+}
+
+priv fn Emit.scalar(mut e: Emit, v: V, place: In) {
+    if v is .Bytes(b) {
+        e.sign("!!binary", true)
+        if place == .Item { e.glued = true }
+        e.deeper(true, false, false)
+        if place == .Item { e.to_indent() }
+        e.sign("|", true)
+        e.new_line()
+        let text = to_base64(b)
+        let i: u64 = 0
+        while i < text.len() { e.to_indent(); e.out.push(text[i..std.num.min(i + 76, text.len())]); e.white = true; i += 76; if i < text.len() { e.new_line() } }
+        e.new_line()
+        e.shallower()
+        return
+    }
+    let (text, _) = scalar_text(v)
+    let c = scalars(text)
+    let fits = fits_of(c)
+    let plain = if v is .Str(_) { text != "" && tag_of(text) == "str" && fits.plain } else { true }
+    e.deeper(true, false, false)
+    if place == .Item { e.to_indent() }
+    let split = place != .Key
+    if plain { e.plain(c, split, place == .Root) }
+    else if text.contains("'") || text.contains("\n") || !fits.single || place == .Key && fits.lines { e.double(c, split) }
+    else { e.single(c, split) }
+    e.shallower()
+}
+
+priv const WIDTH: i64 = 80
+
+priv fn Emit.plain(mut e: Emit, c: Vec<u32>, split: bool, root: bool) {
+    if root { e.open = true }
+    if !e.white { e.write(" ") }
+    e.white = false
+    e.dashed = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < c.len() {
+        let blank = c[i] == ' '
+        from = i
+        while i < c.len() && (c[i] == ' ') == blank { i += 1 }
+        if blank && i == from + 1 && e.column >= WIDTH && split { e.to_indent(); e.white = false; e.dashed = false; continue }
+        // A word longer than the line gets one of its own.
+        if !blank && e.column + (i - from).to_i64() > WIDTH && e.indent is .Some(n) && e.column > n { e.to_indent() }
+        e.write(chars_text(c, from, i))
+    }
+}
+
+priv fn Emit.single(mut e: Emit, c: Vec<u32>, split: bool) {
+    e.sign("'", true)
+    let i: u64 = 0
+    while i < c.len() {
+        let from = i
+        if c[i] == ' ' {
+            while i < c.len() && c[i] == ' ' { i += 1 }
+            if i == from + 1 && e.column > WIDTH && split && from != 0 && i != c.len() { e.to_indent() } else { e.write(chars_text(c, from, i)) }
+        } else if is_break(c[i]) && c[i] != '\r' {
+            while i < c.len() && is_break(c[i]) && c[i] != '\r' { i += 1 }
+            for k in from..i { e.white = true; e.dashed = true; e.column = 0; e.out.push(char_text(c[k])) }
+            e.to_indent()
+        } else {
+            while i < c.len() && c[i] != ' ' && !(is_break(c[i]) && c[i] != '\r') { i += 1 }
+            e.write(chars_text(c, from, i))
+        }
+    }
+    e.sign("'", false)
+}
+
+priv fn Emit.double(mut e: Emit, c: Vec<u32>, split: bool) {
+    e.sign("\"", true)
+    let start: u64 = 0
+    let end: u64 = 0
+    while end <= c.len() {
+        let there = end < c.len()
+        let x: u32 = if there { c[end] } else { 0 }
+        if !there || x == '"' || x == '\\' || x == 0xfeff || x == 0x85 || x == 0x2028 || x == 0x2029 || !(x >= 0x20 && x <= 0x7e || x >= 0xa0 && x <= 0xfffd || x >= 0x10000) {
+            if start < end { e.write(chars_text(c, start, end)); start = end }
+            if there { e.write(escape_of(x)); start = end + 1 }
+        }
+        if end > 0 && end + 1 < c.len() && (x == ' ' || start >= end) && e.column + end.to_i64() - start.to_i64() > WIDTH && split {
+            if start < end { e.write(chars_text(c, start, end)); start = end }
+            e.write("\\")
+            e.to_indent()
+            e.white = false
+            e.dashed = false
+            if c[start] == ' ' { e.write("\\") }
+        }
+        end += 1
+    }
+    e.sign("\"", false)
+}
+
+priv fn escape_of(x: u32) -> str {
+    match x {
+        0 => "\\0"
+        7 => "\\a"
+        8 => "\\b"
+        9 => "\\t"
+        10 => "\\n"
+        11 => "\\v"
+        12 => "\\f"
+        13 => "\\r"
+        27 => "\\e"
+        '"' => "\\\""
+        '\\' => "\\\\"
+        0x85 => "\\N"
+        0xa0 => "\\_"
+        0x2028 => "\\L"
+        0x2029 => "\\P"
+        _ => if x <= 0xff { "\\x${upper_hex(x, 2)}" } else { "\\u${upper_hex(x, 4)}" }
+    }
+}
+
+/// `yaml_dump`.
+pub fn Heap.yaml(h: Heap, at: u64) -> str {
+    let e = Emit {}
+    e.node(h, at, .Root)
+    e.to_indent()
+    if e.open { e.sign("...", true); e.to_indent() }
+    e.out.clone()
+}
+
+/// The value as `json.dumps` takes it.
+pub fn Heap.tree(h: Heap, at: u64) -> V fails { YamlFault } {
+    match h.all[at] {
+        .One(v) => {
+            if v is .Bytes(_) { fail YamlFault { text: "Object of type bytes is not JSON serializable" } }
+            if is_date(v) { fail YamlFault { text: "Object of type ${if py_str(v).len() > 10 { "datetime" } else { "date" }} is not JSON serializable" } }
+            v.clone()
+        }
+        .List(l) => { let out: Vec<V> = []; for x in l { out.push(h.tree(x)?) }; .List(out) }
+        .Map(p) => {
+            let out = Dict.new()
+            for i in 0..p.keys.len() {
+                let key = match p.keys[i] {
+                    .Null => "null"
+                    .Bool(b) => if b { "true" } else { "false" }
+                    k => { if k is .Bytes(_) || is_date(k) { fail YamlFault { text: "keys must be str, int, float, bool or None, not ${if k is .Bytes(_) { "bytes" } else if py_str(k).len() > 10 { "datetime" } else { "date" }}" } }; if k is .Float(f) { json_float(f) } else { py_str(k) } }
+                }
+                out.push(key, h.tree(p.values[i])?)
+            }
+            .Map(out)
+        }
+    }
+}
+
+/// Whether something of `at` holds itself.
+pub fn Heap.loops(h: Heap, at: u64) -> bool { let done: Vec<bool> = []; for _ in 0..h.all.len() { done.push(false) }; let path: Vec<u64> = []; h.loops_from(at, mut path, mut done) }
+
+priv fn Heap.loops_from(h: Heap, at: u64, mut path: Vec<u64>, mut done: Vec<bool>) -> bool {
+    if path.contains(at) { return true }
+    if done[at] { return false }
+    let inner: Vec<u64> = match h.all[at] { .One(_) => return false, .List(l) => l.clone(), .Map(p) => p.values.clone() }
+    path.push(at)
+    for x in inner { if h.loops_from(x, mut path, mut done) { return true } }
+    let _ = try path.pop()
+    done[at] = true
+    false
+}

@@ -3,7 +3,7 @@
 # For the help suite copy out/help/_sums to workspace/out/help/ too, which gen/help.py makes.
 # The Blood toolchain isn't in the repository: rsync -a -e 'tesser ssh' .toolchain/ BOX:.toolchain/
 set -e
-REF=/nix/store/b11rcf4wlnqnnhzbnh5qi6y66jy3i20j-awscli2-2.27.2 CLANG=/nix/store/cm92dzavnh83rhbpj9mxi01568fxk9ba-clang-wrapper-19.1.7
+CLANG=/nix/store/cm92dzavnh83rhbpj9mxi01568fxk9ba-clang-wrapper-19.1.7
 # The tests make network namespaces of their own.
 sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
 # They also need every name below `localhost`, which nscd finds for programs of Nix.
@@ -15,7 +15,8 @@ if [ ! -x ~/.nix-profile/bin/nix ]; then
 fi
 mountpoint -q /nix || sudo mount --bind "$HOME/nix" /nix
 . ~/.nix-profile/etc/profile.d/nix.sh
-nix-store -r $REF $CLANG > /dev/null 2>&1
-mkdir -p ~/bin && ln -sf $REF/bin/aws ~/bin/aws
-grep -q BLOOD_CC ~/.profile || echo "export PATH=\$HOME/bin:\$PATH BLOOD_CC=$CLANG/bin/clang" >> ~/.profile
-~/bin/aws --version
+nix-store -r $CLANG > /dev/null 2>&1
+# gen/reference.sh installs the reference with it, the first time something asks for it.
+[ -x ~/.local/bin/uv ] || curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh > /tmp/uv.log 2>&1 || { tail /tmp/uv.log; exit 1; }
+grep -q BLOOD_CC ~/.profile || echo "export PATH=\$HOME/.local/bin:\$PATH BLOOD_CC=$CLANG/bin/clang" >> ~/.profile
+~/.local/bin/uv --version

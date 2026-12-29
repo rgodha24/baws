@@ -34,6 +34,8 @@ priv fn float_of(text: str) -> V fails { Stop } {
 }
 
 /// `Decimal(text)`: a number is said as it was given.
+priv fn as_double(v: V) -> V { match v { .Num(s) => .Float(py_parse_float(s) ?? 0.0), _ => v.clone() } }
+
 priv fn decimal_of(text: str) -> V fails { Stop } {
     let t = text.trim()
     let i: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
@@ -103,6 +105,8 @@ pub fn special_argument(t: Table, op: Op, a: Arg, command: str, name: str, value
     let kind = t.str(a.kind - 16)
     let text = match value { .Str(s) => s.clone(), .Null => "", v => py_str(v) }
     match kind {
+        // Read by `ecs_after`.
+        "MonitoringResourcesArgument" | "MonitoringModeArgument" => return
         "PositiveBooleanArgument" => {
             if is_unset(value) { return }
             let on = Dict.new()
@@ -138,14 +142,14 @@ pub fn special_argument(t: Table, op: Op, a: Arg, command: str, name: str, value
                 "metric-name" => ("MetricName", .Str(text))
                 "unit" => ("Unit", .Str(text))
                 "timestamp" => ("Timestamp", .Str(text))
-                "value" => ("Value", decimal_of(text)?)
+                "value" => ("Value", as_double(decimal_of(text)?))
                 "storage-resolution" => ("StorageResolution", int_of(text)?)
                 "dimensions" => {
                     let out: Vec<V> = []
                     for p in pairs_of(text)? { let d = Dict.new(); d.push("Name", text_of(p.0)); d.push("Value", text_of(p.1)); out.push(.Map(d)) }
                     ("Dimensions", .List(out))
                 }
-                _ => { let d = Dict.new(); for p in pairs_of(text)? { d.set(p.0, decimal_of(p.1)?) }; ("StatisticValues", .Map(d)) }
+                _ => { let d = Dict.new(); for p in pairs_of(text)? { d.set(p.0, as_double(decimal_of(p.1)?)) }; ("StatisticValues", .Map(d)) }
             }
             put_first(mut made.params, "MetricData", key, move v, none)
         }
@@ -250,7 +254,7 @@ pub fn special_argument(t: Table, op: Op, a: Arg, command: str, name: str, value
         "CreatedAfter" => made.params.set("CreatedAfter", value.clone())
         "ClusterStatesArgument" | "ActiveStateArgument" | "TerminatedStateArgument" | "FailedStateArgument" => {
             if value is .Bool(false) { return }
-            if made.params.copy_of("ClusterStates").truthy() { fail bad_params("aws: error: You can specify only one of the cluster state filters: --cluster-states, --active, --terminated, --failed.") }
+            if made.params.copy_of("ClusterStates").truthy() { fail bad_params("You can specify only one of the cluster state filters: --cluster-states, --active, --terminated, --failed.") }
             made.params.set("ClusterStates", match kind {
                 "ActiveStateArgument" => .List([.Str("STARTING"), .Str("BOOTSTRAPPING"), .Str("RUNNING"), .Str("WAITING"), .Str("TERMINATING")])
                 "TerminatedStateArgument" => .List([.Str("TERMINATED")])
@@ -313,7 +317,12 @@ pub fn special_argument(t: Table, op: Op, a: Arg, command: str, name: str, value
             d.push("values", .Map(given))
             made.params.set("parameterValues", pipeline_values(.Map(d)))
         }
-        _ => fail unsupported("The argument $option of $command $name")
+        "LaunchKeyArgument" => if text != "" {
+            let path = expand_user(expand_vars(text))
+            if !is_file(path) { fail general("priv-launch-key should be a path to the local SSH private key file used to launch the instance.") }
+            made.notes.set("launch key", .Str(path))
+        }
+        _ => fail unsupported("The argument $option of $command $name").lacks(.Late)
     }
 }
 
@@ -531,6 +540,12 @@ pub fn check_together(command: str, name: str, args: Vec<Arg>, t: Table, values:
     }
 }
 
+/// The password that `secret` is, with the key at `path`.
+priv fn opened(path: str, secret: str) -> Option<str> needs { std.sys.Fs } {
+    let key = first_rsa_key(std.sys.Fs.read(path) ?? [])?
+    (try std.text.from_utf8(key.decrypt(lenient_base64(secret)?)?)).ok()
+}
+
 /// The `after-call` handlers of those arguments.
 pub fn after_command(command: str, name: str, move v: V, made: Made) -> V needs { World } fails { Stop } {
     if command == "datapipeline" && name == "get-pipeline-definition" { return definition_of(v) }
@@ -539,7 +554,7 @@ pub fn after_command(command: str, name: str, move v: V, made: Made) -> V needs 
         let device = match v.copy_of("VirtualMFADevice") { .Map(m) => m.clone(), _ => { return v } }
         if device.copy_of(method) is .Str(s) {
             let path = made.notes.copy_of("outfile").str_of("at")
-            write_plain(path, lenient_base64(s) ?? [])?
+            write_owned(path, lenient_base64(s) ?? [])?
             let _ = device.take("QRCodePNG")
             let _ = device.take("Base32StringSeed")
             let out = match v { .Map(m) => m.clone(), _ => Dict.new() }
@@ -548,15 +563,21 @@ pub fn after_command(command: str, name: str, move v: V, made: Made) -> V needs 
         }
         return v
     }
+    if made.notes.copy_of("launch key") is .Str(path) { if v is .Map(d) { if d.copy_of("PasswordData") is .Str(secret) { if secret != "" {
+        let .Some(word) = opened(path, secret) else { fail general("Unable to decrypt password data using provided private key file.") }
+        let out = d.clone()
+        out.set("PasswordData", .Str(word))
+        return .Map(out)
+    } } } }
     for i in 0..made.notes.len() {
         let query = made.notes.values[i].str_of("query")
         if query == "" { continue }
         let found = try { parse_query(query)?.search(v)? } catch { _ => V.Null }
         let path = made.notes.values[i].str_of("at")
         let text = if found.is_null() { "" } else { py_str(found) }
-        try { write_private(path, text)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+        write_owned(path, std.bytes.of_str(text))?
     }
     v
 }
 
-pub fn too_few(command: str) -> Stop { bad_params("usage: aws [options] $command <subcommand> [parameters]\naws: error: too few arguments") }
+pub fn too_few(command: str) -> Stop { bad_params("usage: aws [options] $command <subcommand> [parameters]\naws: [ERROR]: too few arguments") }

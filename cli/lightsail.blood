@@ -1,0 +1,55 @@
+/// `aws lightsail push-container-image`, which the program `lightsailctl` does.
+namespace aws
+
+priv fn given(top: Top, key: str) -> V { top.values.copy_of(key) }
+
+/// What the program is told of the options, the profile and the region.
+priv fn plugin_settings(root: Table, top: Top) -> Dict needs { World } fails { Stop } {
+    let d = Dict.new()
+    d.push("debug", .Bool(given(top, "debug").truthy()))
+    if top.g.endpoint is .Some(u) { d.push("endpoint", text_of(u)) }
+    if !given(top, "ca_bundle").is_null() { d.push("doNotVerifySSL", .Bool(given(top, "ca_bundle") is .Str(p) && p == "")) }
+    d.push("paginate", .Bool(!(given(top, "paginate") is .Bool(false))))
+    if !given(top, "output").is_null() { d.push("output", given(top, "output")) }
+    if !given(top, "query").is_null() { fail general("Object of type ParsedResult is not JSON serializable") }
+    let profile = top.s.asked_profile() ?? ""
+    if profile != "" { d.push("profile", .Str(profile)) }
+    let place = top.s.region_or_own()? ?? ""
+    if place != "" { d.push("region", .Str(place)) }
+    d.push("doNotSignRequest", .Bool(!top.g.sign))
+    let bundle = given(top, "ca_bundle").text_or("")
+    if bundle == "" { bundle = top.s.setting("AWS_CA_BUNDLE", "ca_bundle")? ?? "" }
+    if bundle != "" { d.push("caBundle", .Str(bundle)) }
+    for q in [("read_timeout", "readTimeout"), ("connect_timeout", "connectTimeout")] {
+        // A time of 0 is no limit, and isn't told.
+        let n = if given(top, q.0).is_null() { "60" } else { py_int(py_str(given(top, q.0))) ?? "60" }
+        if n != "0" { d.push(q.1, .Num(n)) }
+    }
+    if !given(top, "cli_binary_format").is_null() { d.push("cliBinaryFormat", given(top, "cli_binary_format")) }
+    d.push("cliVersion", .Str(root.field_str(root.meta_word(0), "version")))
+    d
+}
+
+pub fn push_container_image(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let image = dict_of([("service", a.values.copy_of("service_name")), ("image", a.values.copy_of("image")), ("label", a.values.copy_of("label"))])
+    let told = dict_of([("inputVersion", .Str("1")), ("operation", .Str("PushContainerImage")), ("payload", .Map(image)), ("configuration", .Map(plugin_settings(root, top)?))])
+    let words: Vec<str> = ["lightsailctl", "--plugin", "--input-stdin"]
+    let c = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut c, words[i]) }
+    // What is typed to stop is for the program.
+    let deaf = (try std.sys.Signals.open([.Int, .Quit])).ok()
+    let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let ran: Result<std.sys.Exit, std.sys.IoKind> = try {
+        let child = std.sys.spawn_io(c, how)?
+        // It may end without reading.
+        let _ = try child.write_all(std.bytes.of_str(json_text(.Map(told), Style {})))
+        child.close_stdin()
+        .Ok(std.sys.IoChild.close_exit(move child)?)
+    } catch { std.sys.IoError { kind, .. } => .Err(kind) }
+    if move deaf is .Some(w) { let _ = try w.close() }
+    match ran {
+        .Ok(status) => if run_wrong(words, status) is .Some(why) { fail general(why) }
+        .Err(kind) => if kind == .NotFound { fail general("The Lightsail Control (lightsailctl) plugin was not found. To download and install it, see https://lightsail.aws.amazon.com/ls/docs/en_us/articles/amazon-lightsail-install-software") }
+    }
+    0
+}

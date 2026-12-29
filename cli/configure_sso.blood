@@ -2,19 +2,18 @@
 namespace aws
 
 /// What is asked for and written: the options of a session, or those of a profile without one.
-priv struct Setup { typist: Typist, sessions: Dict, urls: Vec<str>, regions: Vec<str>, name: Option<str> = .None, held: Dict }
+priv struct Setup { times: Times, typist: Typist, sessions: Dict, urls: Vec<str>, regions: Vec<str>, name: Option<str> = .None, held: Dict }
 
 priv fn Setup.open(root: Table, top: Top) -> Setup fails { Stop } {
     if top.s.broken is .Some(why) { fail general(why) }
     if top.s.credentials_broken is .Some(why) { fail general(why) }
     let urls: Vec<str> = []
     for all in [top.s.profiles.clone(), top.s.sso_sessions.clone()] { for v in all.values { let u = v.str_of("sso_start_url"); if u != "" && !urls.contains(u) { urls.push(u) } } }
-    Setup { typist: Typist {}, sessions: top.s.sso_sessions.clone(), urls, regions: root.names_in(root.field(root.meta_word(0), "sso_regions")), held: Dict.new() }
+    // The reference has a time of its own for where a start URL leads.
+    Setup { times: Times { connect: 10_000, read: 10_000, bundle: top.g.times.bundle.clone() }, typist: Typist {}, sessions: top.s.sso_sessions.clone(), urls, regions: root.names_in(root.field(root.meta_word(0), "sso_regions")), held: Dict.new() }
 }
 
 priv fn Setup.name_it(mut f: Setup, name: str) { f.name = .Some(name.clone()); f.held = match f.sessions.copy_of(name) { .Map(d) => d.clone(), _ => Dict.new() } }
-
-priv fn bare(words: Vec<str>) -> Vec<(str, str)> { let out: Vec<(str, str)> = []; for w in words { out.push((w.clone(), "")) }; out }
 
 /// Asks for an option that has a value or not, and gives the one it has then.
 priv fn Setup.option(mut f: Setup, key: str, text: str, words: Vec<(str, str)>, check: Check) -> str needs { World } fails { Stop } {
@@ -29,15 +28,36 @@ priv fn Setup.session(mut f: Setup, needed: bool) -> Option<str> needs { World }
     let names = f.sessions.keys.clone()
     names.sort()
     let prompt = match f.name { .Some(n) => "SSO session name [$n]: ", .None => if needed { "SSO session name: " } else { "SSO session name (Recommended): " } }
-    let said = f.typist.ask(Question { prompt, words: bare(names), check: if needed { .Needed } else { .Nothing }, usual: f.name.is_some(), known: .Some(f.sessions.clone()) })?
+    let said = f.typist.ask(Question { prompt, words: bare_words(names), check: if needed { .Needed } else { .Nothing }, usual: f.name.is_some(), known: .Some(f.sessions.clone()) })?
     let name: Option<str> = if said == "" { f.name.clone() } else { .Some(said) }
     if name is .Some(n) { f.name_it(n) } else { f.held = Dict.new() }
     name
 }
 
-priv fn Setup.url(mut f: Setup) -> str needs { World } fails { Stop } { let words = bare(f.urls); f.option("sso_start_url", "SSO start URL", words, .Url)? }
+priv fn Setup.url(mut f: Setup) -> str needs { World } fails { Stop } { let words = bare_words(f.urls); f.option("sso_start_url", "SSO start URL", words, .Url)? }
 
-priv fn Setup.region(mut f: Setup) -> str needs { World } fails { Stop } { let words = bare(f.regions); f.option("sso_region", "SSO region", words, .Needed)? }
+priv fn Setup.region(mut f: Setup) -> str needs { World } fails { Stop } { let words = bare_words(f.regions); f.option("sso_region", "SSO region", words, .Needed)? }
+
+/// The start URL, where it leads when it isn't one of AWS, and the region, which is asked for only if that doesn't say it.
+priv fn Setup.start(mut f: Setup) -> (str, Option<str>, str) needs { World } fails { Stop } {
+    let url = f.url()?
+    let host = url_host(url)
+    if host != "" && !is_aws_host(host) {
+        if (try resolve_start(url, "", f.times)).ok() is .Some(found) {
+            f.held.set("sso_region", text_of(found.1))
+            return (url, .Some(found.0.clone()), found.1.clone())
+        }
+    }
+    (url, .None, f.region()?)
+}
+
+/// The place of each by its key, in the order of the keys.
+priv fn sorted_places(keys: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..keys.len() { out.push(i) }
+    out.sort_by { a, b => match keys[a].cmp(keys[b]) { .Equal => a.cmp(b), other => other } }
+    out
+}
 
 priv fn Setup.scopes(mut f: Setup) -> Vec<str> needs { World } fails { Stop } {
     if !f.held.has("sso_registration_scopes") { f.held.push("sso_registration_scopes", .Str(USUAL_SCOPE)) }
@@ -57,8 +77,7 @@ priv fn Setup.write(f: Setup) needs { World } fails { Stop } { if f.name is .Som
 pub fn configure_sso_session(root: Table, top: Top) -> u8 needs { World } fails { Stop } {
     let f = Setup.open(root, top)?
     let name = f.session(true)? ?? ""
-    let _ = f.url()?
-    let _ = f.region()?
+    let _ = f.start()?
     let _ = f.scopes()?
     f.write()?
     print("\nCompleted configuring SSO session: $name\nRun the following to login and refresh access token for this session:\n\naws sso login --sso-session $name\n")
@@ -77,7 +96,7 @@ priv fn all_rows(mut c: Client, name: str, ask: Dict, key: str) -> Option<Vec<V>
                 if more == "" { return .Some(out) }
                 next.set("nextToken", text_of(more))
             }
-            .Err(f) => if f.code == "UnauthorizedException" { return .None } else { fail refused_call(f.line(name)) }
+            .Err(f) => if f.code == "UnauthorizedException" { return .None } else { fail refused_call(f, name) }
         }
     }
 }
@@ -98,9 +117,16 @@ priv fn Setup.role(mut f: Setup, mut c: Client, token: V, mut kept: Dict) -> Opt
     let which: u64 = 0
     if accounts.len() == 1 { print("The only AWS account available to you is: ${accounts[0].str_of("accountId")}\n") } else {
         print("There are ${accounts.len()} AWS accounts available to you.\n")
+        let keys: Vec<str> = []
+        // Those that only have a number come last.
+        for a in accounts {
+            let named = if a.get("accountName").is_some() { a.copy_of("accountName") } else { a.copy_of("emailAddress") }
+            keys.push(if named.is_null() { "1${a.str_of("accountId")}" } else { "0${std.text.lower(py_str(named))}" })
+        }
+        let order = sorted_places(keys)
         let lines: Vec<str> = []
-        for a in accounts { lines.push(account_line(a)) }
-        which = f.typist.pick(lines)?
+        for i in order { lines.push(account_line(accounts[i])) }
+        which = order[f.typist.pick(lines)?]
     }
     let account = accounts[which].str_of("accountId")
     print("Using the account ID $account\n")
@@ -111,9 +137,12 @@ priv fn Setup.role(mut f: Setup, mut c: Client, token: V, mut kept: Dict) -> Opt
     which = 0
     if roles.len() == 1 { print("The only role available to you is: ${roles[0].str_of("roleName")}\n") } else {
         print("There are ${roles.len()} roles available to you.\n")
+        let keys: Vec<str> = []
+        for r in roles { keys.push(std.text.lower(r.str_of("roleName"))) }
+        let order = sorted_places(keys)
         let lines: Vec<str> = []
-        for r in roles { lines.push(r.str_of("roleName")) }
-        which = f.typist.pick(lines)?
+        for i in order { lines.push(roles[i].str_of("roleName")) }
+        which = order[f.typist.pick(lines)?]
     }
     let role = roles[which].str_of("roleName")
     print("Using the role name \"$role\"\n")
@@ -123,6 +152,8 @@ priv fn Setup.role(mut f: Setup, mut c: Client, token: V, mut kept: Dict) -> Opt
 
 pub fn configure_sso(root: Table, a: Asks, mut top: Top) -> u8 needs { World } fails { Stop } {
     let f = Setup.open(root, top)?
+    let usual_place = try { top.s.region_or_own()? } catch { _ => .None }
+    let port = redirect_port(a)?
     let asked = top.s.asked_profile()
     let own = match top.s.profiles.copy_of(asked ?? "default") { .Map(d) => d.clone(), _ => Dict.new() }
     // The profile may not be there yet, and nothing of it is needed to log in.
@@ -136,19 +167,18 @@ pub fn configure_sso(root: Table, a: Asks, mut top: Top) -> u8 needs { World } f
     let portal = if name is .Some(n) && known.has(n) { kept.push("sso_session", text_of(n)); session_portal(top.s, n)? } else {
         if name is .Some(n) { kept.push("sso_session", text_of(n)); anew = true } else { print("\u{1b}[1mWARNING: Configuring using legacy format (e.g. without an SSO session).\nConsider re-running \"configure sso\" command and providing a session name.\n\u{1b}[0m") }
         for key in ["sso_start_url", "sso_region"] { if own.has(key) { f.held.set(key, own.copy_of(key)) } }
-        let url = f.url()?
-        let place = f.region()?
-        Portal { url, place, session: name.clone(), scopes: if anew { .Some(f.scopes()?) } else { .None } }
+        let (url, real, place) = f.start()?
+        Portal { url, real, place, session: name.clone(), scopes: if anew { .Some(f.scopes()?) } else { .None } }
     }
     if name.is_none() { for i in 0..f.held.len() { kept.set(f.held.keys[i], f.held.values[i].clone()) } }
-    let token = log_in(portal, top, !a.is("no_browser"), a.is("use_device_code"), anew)?
+    let token = log_in(portal, top, !a.is("no_browser"), a.is("use_device_code"), anew, port)?
     let c = inner("sso", top.s, top.g, .Some(portal.place.clone()), false, Lender.none())?
     let found = f.role(mut c, token, mut kept)?
     if found.is_none() { print("Unable to list AWS accounts and/or roles. Skipping configuring AWS credential provider for profile.\n") }
 
     for one in [("region", "Default client Region", ""), ("output", "CLI default output format (json if not specified)", "json text table yaml yaml-stream")] {
         let now = str_in(own, one.0)
-        let said = f.typist.ask(Question { prompt: "${one.1} [${if own.has(one.0) { now.clone() } else { "None" }}]: ", words: if one.2 == "" { [] } else { bare(one.2.split(" ")) } })?
+        let said = f.typist.ask(Question { prompt: "${one.1} [${if own.has(one.0) { now.clone() } else { "None" }}]: ", words: if one.2 == "" { [] } else { bare_words(one.2.split(" ")) } })?
         let v = if said == "" { now } else { said }
         if v != "" { kept.set(one.0, text_of(v)) }
     }
@@ -163,6 +193,7 @@ pub fn configure_sso(root: Table, a: Asks, mut top: Top) -> u8 needs { World } f
     print(if found.is_none() { "Successfully configured SSO for profile: $profile\n" }
         else if std.text.lower(profile) == "default" { "The AWS CLI is now configured to use the default profile.\nRun the following command to verify your configuration:\n\naws sts get-caller-identity\n" }
         else { "To use this profile, specify the profile name using --profile, as shown:\n\naws sts get-caller-identity --profile $profile\n" })
+    toolkit_hint(root, if kept.has("region") { .Some(str_in(kept, "region")) } else { usual_place }, top)?
     0
 }
 

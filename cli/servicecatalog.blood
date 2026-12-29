@@ -1,0 +1,57 @@
+/// `aws servicecatalog generate`: a product or a version of one, from a template that is uploaded first.
+namespace aws
+
+/// `get_available_regions('servicecatalog')`.
+priv const CATALOG_PLACES: str = " af-south-1 ap-east-1 ap-northeast-1 ap-northeast-2 ap-northeast-3 ap-south-1 ap-south-2 ap-southeast-1 ap-southeast-2 ap-southeast-3 ap-southeast-4 ap-southeast-6 ca-central-1 ca-west-1 eu-central-1 eu-central-2 eu-north-1 eu-south-1 eu-south-2 eu-west-1 eu-west-2 eu-west-3 il-central-1 me-central-1 me-south-1 sa-east-1 us-east-1 us-east-2 us-west-1 us-west-2 "
+
+/// `Key=a,Value=b` as an object.
+priv fn catalog_tag(text: str) -> V fails { Stop } {
+    let d = Dict.new()
+    let i: u64 = 0
+    for part in text.split(",") {
+        let ends = part.split("=")
+        if ends.len() != 2 { fail general("dictionary update sequence element #$i has length ${ends.len()}; 2 is required") }
+        d.set(ends[0], text_of(ends[1]))
+        i += 1
+    }
+    .Map(d)
+}
+
+pub fn catalog_generate(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let place = top.s.region_or_own()? ?? ""
+    if place == "" || place.contains(" ") || !CATALOG_PLACES.contains(" $place ") {
+        fail bad_params("An error occurred (InvalidParametersException) : Region ${match top.s.place { .Some(r) => r.clone(), .None => "None" }} is not supported")
+    }
+    let path = a.text("file_path") ?? ""
+    let bucket = a.text("bucket_name") ?? ""
+    let name = split_last(path)
+    let s3 = client_for(root, service_number(root, "s3api") ?? 0, top)?
+    let gone = general("$path cannot be found")
+    let size = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => s.len, .Err(_) => fail gone }
+    let data = match try std.sys.Fs.read(path) { .Ok(d) => d, .Err(_) => fail gone }
+    let bar = Bar { head: "Uploading to $name", all: size, plain: true }
+    s3.from_files = true
+    if put_managed(mut s3, bucket, name, data, mut bar)? is .Some(f) {
+        if f.0.code == "NoSuchBucket" { fail general("S3 Bucket does not exist. Execute the command to create a new bucket\naws s3 mb s3://$bucket") }
+        fail refused_call(f.0, f.1)
+    }
+
+    let url = "https://s3${if place == "us-east-1" { "" } else { "-$place" }}.amazonaws.com/$bucket/$name"
+    let version = dict_of([
+        ("Name", a.values.copy_of("provisioning_artifact_name")), ("Description", a.values.copy_of("provisioning_artifact_description")),
+        ("Info", .Map(dict_of([("LoadTemplateFromURL", .Str(url))]))), ("Type", a.values.copy_of("provisioning_artifact_type")),
+    ])
+    let c = client_for(root, service, top)?
+    let product = a.command == "servicecatalog generate product"
+    let ask = if product { dict_of([("Name", a.values.copy_of("product_name")), ("Owner", a.values.copy_of("product_owner")), ("ProductType", a.values.copy_of("product_type"))]) } else { dict_of([("ProductId", a.values.copy_of("product_id"))]) }
+    if product {
+        let tags: Vec<V> = []
+        if a.values.copy_of("tags") is .List(l) { for t in l { tags.push(catalog_tag(py_str(t))?) } }
+        ask.push("Tags", .List(tags))
+        ask.push("ProvisioningArtifactParameters", .Map(version))
+        for q in [("support_description", "SupportDescription"), ("product_description", "Description"), ("support_email", "SupportEmail"), ("product_distributor", "Distributor")] { if a.is(q.0) { ask.push(q.1, a.values.copy_of(q.0)) } }
+    } else { ask.push("Parameters", .Map(version)) }
+    let v = c.must(c.op_named(if product { "CreateProduct" } else { "CreateProvisioningArtifact" }), .Map(ask), .None)?
+    print(json_text(v, Style { indent: 2, ascii: false }))
+    0
+}

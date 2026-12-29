@@ -1,0 +1,96 @@
+/// Where an SSO start URL leads: one of AWS says it itself, any other has to redirect to one.
+namespace aws
+
+/// The host and the port of a URL.
+priv fn host_and_port(url: str) -> (str, str) {
+    let at = split_url(url).authority
+    if (try at.rfind("@")).ok() is .Some(i) { at = "${at[i + 1..]}" }
+    let colon = (try at.rfind(":")).ok()
+    if colon is .Some(i) { if !at[i..].contains("]") { return (std.text.lower(at[..i]), "${at[i + 1..]}") } }
+    (std.text.lower(at), "")
+}
+
+pub fn url_host(url: str) -> str { host_and_port(url).0 }
+
+priv fn bare_host(host: str) -> str { let h = std.text.lower(host); while h.ends_with(".") { h = "${h[..h.len() - 1]}" }; h }
+
+/// `is_aws_owned_domain`.
+pub fn is_aws_host(host: str) -> bool {
+    let h = bare_host(host)
+    match h { "identitycenter.amazonaws.com" | "identitycenter.amazonaws.com.cn" | "identitycenter.amazonaws.eu" | "identitycenter.us-gov.amazonaws.com" => { return true }, _ => {} }
+    for end in [".app.aws", ".portal.amazonaws.com", ".portal.amazonaws.com.cn", ".app.amazonwebservices.com.cn", ".portal.amazonaws.eu", ".api.amazonwebservices.eu", ".awsapps.com", ".awsapps.cn"] { if h.ends_with(end) || h == end[1..] { return true } }
+    false
+}
+
+/// The region in the host of an instance: `ID.portal.REGION.app.aws` or `ID.REGION.portal.amazonaws.com`.
+priv fn region_in_host(host: str) -> Option<str> {
+    let parts = bare_host(host).split(".")
+    if parts.len() < 5 || parts[0] == "" { return .None }
+    let rest: Vec<str> = []
+    for i in 3..parts.len() { rest.push(parts[i].clone()) }
+    let tail = std.text.join(rest, ".")
+    let place = if parts[1] == "portal" && (tail == "app.aws" || tail == "app.amazonwebservices.com.cn" || tail == "api.amazonwebservices.eu") { parts[2].clone() }
+        else if tail == "amazonaws.com" || tail == "amazonaws.com.cn" || tail == "amazonaws.eu" { if parts[2] != "portal" { return .None }; parts[1].clone() }
+        else { return .None }
+    for i in 0..place.len() { let b = place.byte(i); if !(b >= 'a' && b <= 'z' || is_digit(b) || b == '-') { return .None } }
+    if place == "" { .None } else { .Some(place) }
+}
+
+priv fn unresolved(why: str) -> Stop { bad_config("Failed to resolve start URL: $why") }
+
+/// `urllib.parse.urljoin`, as far as a redirect needs it.
+priv fn join_url(base: str, to: str) -> str {
+    let u = split_url(base)
+    if split_url(to).scheme != "" { return to.clone() }
+    if to.starts_with("//") { return "${u.scheme}:$to" }
+    if to.starts_with("/") { return "${u.scheme}://${u.authority}$to" }
+    "${u.scheme}://${u.authority}${u.path[..match try u.path.rfind("/") { .Ok(i) => i, .Err(_) => 0 }]}/$to"
+}
+
+/// Asks the URL where it leads, once.
+priv fn followed(url: str, times: Times) -> str needs { World } fails { Stop } {
+    // The name of a user is taken for part of the host, which there can't be.
+    if split_url(url).authority.contains("@") { fail unresolved("[Errno -2] Name or service not known") }
+    for method in ["HEAD", "GET"] {
+        let a = try { send_wire(Wire { method: method.clone(), url: url.clone(), headers: [("User-Agent", AGENT)], body: [] }, times)? } catch { Unsent { message } => {
+            if message.starts_with("Could not connect") { fail unresolved(if addresses_of(url_host(url)).is_some() { "[Errno 111] Connection refused" } else { "[Errno -2] Name or service not known" }) }
+            if message.starts_with("Connect timeout") || message.starts_with("Read timeout") { fail unresolved("timed out") }
+            fail unresolved(message)
+        } }
+        if a.status >= 200 && a.status < 300 { return url.clone() }
+        if method == "HEAD" && (a.status == 405 || a.status == 501) { continue }
+        match a.status {
+            301 | 302 | 303 | 307 | 308 => {
+                let to = a.header("location") ?? ""
+                if to == "" { fail bad_config("Redirect response missing Location header.") }
+                return join_url(url, to)
+            }
+            _ => fail unresolved("HTTP ${a.status}")
+        }
+    }
+    url.clone()
+}
+
+/// `resolve_start_url`: the URL of AWS, and the region.
+pub fn resolve_start(url: str, place: str, times: Times) -> (str, str) needs { World } fails { Stop } {
+    if split_url(url).scheme != "https" { fail bad_config("The sso_start_url must use the https scheme.") }
+    let host = url_host(url)
+    if host == "" { fail bad_config("Invalid sso_start_url: '$url'") }
+    if is_aws_host(host) {
+        if place == "" { fail bad_config("Missing required configuration: sso_region. Please run 'aws configure sso' to set it.") }
+        return (url.clone(), place.clone())
+    }
+    let to = followed(url, times)?
+    let u = split_url(to)
+    let (there, port) = host_and_port(to)
+    let usual: str = match u.scheme { "https" => "443", "http" => "80", _ => "" }
+    let path = u.path.clone()
+    while path.ends_with("/") { path = "${path[..path.len() - 1]}" }
+    let real = "${if u.scheme == "" { "" } else { "${u.scheme}:" }}${if there == "" { "" } else { "//$there${if port == "" || port == usual { "" } else { ":$port" }}" }}$path"
+    if there == "" || !is_aws_host(there) { fail bad_config("Could not resolve start URL '$url' to an AWS-owned endpoint. Final URL: '$real'") }
+    if u.scheme != "https" { fail bad_config("Resolved URL must use https. Got: '$real'") }
+    match region_in_host(there) {
+        .Some(r) => (real, r.clone())
+        .None => { if place == "" { fail bad_config("Cannot determine region from start URL '$url'. Please provide sso_region in your configuration.") }; (real, place.clone()) }
+    }
+}

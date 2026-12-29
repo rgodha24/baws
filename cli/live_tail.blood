@@ -1,0 +1,53 @@
+/// `aws logs start-live-tail`, but for its full screen.
+namespace aws
+
+pub fn start_live_tail(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let full = a.text("mode") == .Some("interactive")
+    let color = match top.values.copy_of("color") { .Str(s) => if s == "on" { true } else if s == "off" { false } else { std.sys.Stdio.is_tty(1) }, _ => std.sys.Stdio.is_tty(1) }
+    if full && color { fail unsupported("The interactive mode of logs start-live-tail") }
+    let c = client_for(root, service, top)?
+    let ask = Dict.new()
+    for q in [("log_group_identifiers", "logGroupIdentifiers"), ("log_stream_names", "logStreamNames"), ("log_stream_name_prefixes", "logStreamNamePrefixes"), ("log_event_filter_pattern", "logEventFilterPattern")] {
+        if !a.values.copy_of(q.0).is_null() { ask.push(q.1, a.values.copy_of(q.0)) }
+    }
+    let v = c.must(c.op_named("StartLiveTail"), .Map(ask), .None)?
+    let f = Flow.open(v, top.g.times.read, true)?
+    let began: Result<bool, Stop> = try { .Ok(f.begins()?) } catch { e => .Err(e) }
+    let said: Option<str> = .None
+    let unread = false
+    if began is .Ok(_) && !full { match try f.tail() { .Ok(all) => { unread = !all }, .Err(e) => { said = .Some(e.text.clone()) } } }
+    f.close()
+    if began is .Err(e) { fail e.clone() }
+    if full { fail bad_params("Color is not allowed by your output. Use print-only mode or enable color.") }
+    if unread { warn(UNREAD); return 120 }
+    // What ends a session that has begun is no failure of the command.
+    if said is .Some(text) { print("$text\n") }
+    0
+}
+
+/// The answer itself is the first event of the stream.
+priv fn Flow.begins(mut f: Flow) -> bool needs { World } fails { Stop } {
+    if f.next()? is .Some(e) { if e.header(":event-type") == "initial-response" { return true } }
+    if f.stopped { return true }
+    fail general("First event was not of type initial-response")
+}
+
+priv fn member_of(v: V, key: str) -> V fails { Stop } { let x = v.copy_of(key); if x.is_null() { fail general("'$key'") }; x }
+
+/// Prints what comes until there is no more. False when nobody reads it.
+priv fn Flow.tail(mut f: Flow) -> bool needs { World } fails { Stop } {
+    while f.next()? is .Some(e) {
+        if e.fault(["SessionTimeoutException", "SessionStreamingException"]) is .Some(bad) { fail general(bad.line("StartLiveTail")) }
+        if e.header(":event-type") != "sessionUpdate" { continue }
+        let v = json_or_message(e.payload)
+        let _ = member_of(member_of(v, "sessionMetadata")?, "sampled")?
+        if member_of(v, "sessionResults")? is .List(all) {
+            let out: str = ""
+            let wrong: Option<Stop> = .None
+            for x in all { match try member_of(x, "message") { .Ok(m) => { out.push(py_str(m)); out.push("\n") }, .Err(s) => { wrong = .Some(s.clone()); break } } }
+            if out != "" && (try std.sys.Stdio.write_out(std.bytes.of_str(out))) is .Err(_) { return false }
+            if wrong is .Some(s) { fail s.clone() }
+        }
+    }
+    true
+}

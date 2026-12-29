@@ -1,0 +1,231 @@
+/// Answers that are a stream of events, read as they come.
+namespace aws
+
+/// A stream of events, and the connection it comes on.
+pub linear struct Flow {
+    line: Line
+    /// What came, and what of it is of the body.
+    raw: std.bytes.Bytes
+    data: std.bytes.Bytes
+    /// How much of `data` is done with.
+    done: u64 = 0
+    chunked: bool
+    /// How much of the body is still to come, where that was said.
+    left: Option<u64>
+    got: u64 = 0
+    /// Where it comes from, as urllib3 calls it.
+    origin: str
+    over: bool = false
+    wait: u64
+    /// What ends the wait early: signals, and what waits for them and the connection together.
+    watch: Option<std.sys.SignalWatcher>
+    poll: std.sys.Poller
+    /// Whether a signal ended it.
+    pub stopped: bool = false
+}
+
+pub struct Event { pub headers: Dict, pub payload: Vec<u8> }
+
+pub fn Event.header(e: Event, name: str) -> str { py_str(e.headers.copy_of(name)) }
+
+/// The stream that `v`, the answer of [[Client.ask]], says is there. With `heeds`, SIGINT and SIGTERM end it.
+pub fn Flow.open(v: V, wait: u64, heeds: bool) -> Flow needs { World } fails { Stop } {
+    let poll = std.sys.Poll.open() ?? fail general("Too many open files")
+    let .Some(line) = move Lines.take(LIVE) else { fail general("The connection is gone") }
+    let raw = std.bytes.Bytes.new()
+    if v.get("body") is .Some(b) { if b is .Bytes(own) { raw.push_bytes(own) } }
+    let watch = if heeds { (try std.sys.Signals.open([.Int, .Term])).ok() } else { Option<std.sys.SignalWatcher>.None }
+    let _ = try std.sys.Poll.register_fd(mut poll, line.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if watch is .Some(w) { if std.sys.Signals.poll_fd(w) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) } }
+    Flow { line: move line, raw, data: std.bytes.Bytes.new(), chunked: v.copy_of("chunked").truthy(), left: (try std.num.parse_u64(v.str_of("length"))).ok(), wait, watch: move watch, poll, origin: pool_name(v.str_of("url")) }
+}
+
+pub fn Flow.close(move f: Flow) needs { World } {
+    let Flow { line, raw: _, data: _, done: _, chunked: _, left: _, got: _, origin: _, over: _, wait: _, watch, poll, stopped: _ } = move f
+    if move watch is .Some(w) { let _ = try w.close() }
+    std.sys.Poll.close(mut poll) ?? ()
+    line.close()
+}
+
+/// Moves what is of the body out of what came.
+priv fn Flow.unframe(mut f: Flow) fails { Stop } {
+    if f.chunked {
+        let part: Vec<u8> = []
+        let last = try { unchunk(mut f.raw, mut part)? } catch { _ => fail general("Response ended prematurely") }
+        if last { f.over = true }
+        f.data.push_bytes(part)
+        return
+    }
+    let n = f.raw.len()
+    if f.left is .Some(most) { n = std.num.min(n, most - f.got) }
+    f.data.push_bytes(f.raw.view_of()[..n])
+    f.raw.consume(n)
+    f.got += n
+    if f.left is .Some(most) && f.got == most { f.over = true }
+}
+
+priv fn pool_name(url: str) -> str {
+    match spot_of(url) { .Some(p) => "AWSHTTP${if p.tls { "S" } else { "" }}ConnectionPool(host='${p.host}', port=${p.port})", .None => "" }
+}
+
+/// Waits for more to come. False when a signal came first.
+priv fn Flow.heeds(mut f: Flow) -> bool needs { World } fails { Stop } {
+    let events: Vec<std.sys.PollEvent> = []
+    let n = std.sys.Poll.wait(mut f.poll, mut events, if f.wait == 0 { .None } else { .Some(f.wait * 1_000_000) }) ?? 0
+    for e in events { if e.token.raw == 2 { return false } }
+    if n == 0 { fail general("${f.origin}: Read timed out.") }
+    true
+}
+
+priv fn incomplete(got: u64, more: u64) -> Stop { let why = "IncompleteRead($got bytes read, $more more expected)"; general("('Connection broken: $why', $why)") }
+
+/// What urllib3 makes of a body that ends too soon.
+priv fn Flow.cut_short(f: Flow) -> Option<Stop> {
+    if f.chunked {
+        let b = f.raw.view_of()
+        let end: u64 = 0
+        while end < b.len && b[end] != '\n' { end += 1 }
+        if end == b.len { return .Some(general("Response ended prematurely")) }
+        let line = std.text.from_utf8_lossy(b[..end])
+        let size = std.num.parse_u64_radix("${line[..line.find(";") ?? line.len()].trim()}", 16) ?? 0
+        let has = b.len - end - 1
+        return .Some(if has < size { incomplete(has, size - has) } else { incomplete(has - size, size + 2 - has) })
+    }
+    // It reads this much at once, and is content with a last part that is less.
+    if f.left is .Some(most) && f.got % 65536 == 0 { return .Some(incomplete(f.got, most - f.got)) }
+    .None
+}
+
+/// Reads more of the body. False at its end.
+priv fn Flow.more(mut f: Flow) -> bool needs { World } fails { Stop } {
+    f.data.consume(f.done)
+    f.done = 0
+    let had = f.data.len()
+    loop {
+        f.unframe()?
+        if f.data.len() > had { return true }
+        if f.over { return false }
+        if !f.heeds()? { f.stopped = true; f.over = true; return false }
+        let more = try { f.line.listen(mut f.raw, f.wait)? } catch { e => fail general(match e {
+            .Slow => "${f.origin}: Read timed out."
+            .Tls { detail } => detail.clone()
+            _ => "(\"Connection broken: ConnectionResetError(104, 'Connection reset by peer')\", ConnectionResetError(104, 'Connection reset by peer'))"
+        }) }
+        if !more {
+            if f.cut_short() is .Some(why) { fail why.clone() }
+            f.over = true
+            return false
+        }
+    }
+}
+
+priv fn wide(b: [u8], at: u64, n: u64) -> u64 { let out: u64 = 0; for i in at..at + n { out = out << 8 | b[i].to_u64() }; out }
+
+priv fn check_sum(want: u64, part: [u8]) fails { Stop } {
+    let got = std.hash.crc32(part).to_u64()
+    if got != want { fail general("Checksum mismatch: expected 0x${hex8(want)}, calculated 0x${hex8(got)}") }
+}
+
+priv fn hex8(n: u64) -> str { let out = std.bytes.Bytes.new(); out.push_hex(n, 8, .Lower); std.text.from_utf8_lossy(out.view_of()) }
+
+/// A number of `n` bytes with a sign.
+priv fn signed(b: [u8], at: u64, n: u64) -> V {
+    let raw = wide(b, at, n)
+    let top: u64 = 1 << (n * 8 - 1)
+    if raw < top { return whole(raw) }
+    // Less by twice the top bit, in two steps, as 64 bits have no room for that.
+    let less = top - 1 - (raw - top)
+    .Num("-${if less == 9223372036854775807 { "9223372036854775808" } else { "${less + 1}" }}")
+}
+
+priv fn event_headers(b: [u8]) -> Dict fails { Stop } {
+    let out = Dict.new()
+    let at: u64 = 0
+    while at < b.len {
+        let size = b[at].to_u64()
+        if at + 1 + size >= b.len { fail short_of(1) }
+        let name = std.text.from_utf8_lossy(b[at + 1..at + 1 + size])
+        at += 1 + size
+        let kind = b[at]
+        at += 1
+        let fixed: u64 = match kind { 0 | 1 => 0, 2 => 1, 3 | 6 | 7 => 2, 4 => 4, 5 | 8 => 8, 9 => 16, _ => fail general("$kind") }
+        if at + fixed > b.len { fail short_of(fixed) }
+        let v: V = .Null
+        match kind {
+            0 => { v = .Bool(true) }
+            1 => { v = .Bool(false) }
+            6 | 7 => {
+                let end = std.num.min(b.len, at + 2 + wide(b, at, 2))
+                v = if kind == 6 { V.Bytes(b[at + 2..end].to_vec()) } else { V.Str(std.text.from_utf8_lossy(b[at + 2..end])) }
+                at = end - 2
+            }
+            9 => { v = .Bytes(b[at..at + 16].to_vec()) }
+            _ => { v = signed(b, at, fixed) }
+        }
+        at += fixed
+        if out.has(name) { fail general("Duplicate header present: \"$name\"") }
+        out.push(name, v)
+    }
+    out
+}
+
+priv fn short_of(n: u64) -> Stop { general("unpack requires a buffer of $n bytes") }
+
+/// The next event, or `None` at the end of the stream.
+pub fn Flow.next(mut f: Flow) -> Option<Event> needs { World } fails { Stop } {
+    while f.data.len() - f.done < 12 { if !f.more()? { return .None } }
+    let start = f.data.view_of()[f.done..f.done + 12].to_vec()
+    let size = wide(start, 0, 4)
+    let heads = wide(start, 4, 4)
+    check_sum(wide(start, 8, 4), start[..8])?
+    if heads > 131072 { fail general("Header length of $heads exceeded the maximum of 131072") }
+    if size < heads + 16 { fail short_of(4) }
+    while f.data.len() - f.done < size { if !f.more()? { return .None } }
+    let all = f.data.view_of()[f.done..f.done + size]
+    check_sum(wide(all, size - 4, 4), all[..size - 4])?
+    let e = Event { headers: event_headers(all[12..12 + heads])?, payload: all[12 + heads..size - 4].to_vec() }
+    f.done += size
+    .Some(e)
+}
+
+/// The error an event is, where it is one. `known` are the errors the model has for the stream.
+pub fn Event.fault(e: Event, known: Vec<str>) -> Option<Fault> {
+    let kind = e.header(":message-type")
+    if kind != "error" && kind != "exception" { return .None }
+    let name = e.header(":exception-type")
+    let own = Dict.new()
+    if known.contains(name) {
+        let v = json_or_message(e.payload)
+        own.push("Code", text_of(name))
+        own.push("Message", .Str(match v.get("message") { .Some(m) => py_str(m), .None => "" }))
+    } else {
+        for x in [("Code", ":error-code"), ("Message", ":error-message")] { own.push(x.0, .Str(match e.headers.get(x.1) { .Some(m) => py_str(m), .None => "" })) }
+    }
+    .Some(Fault { code: py_str(own.copy_of("Code")), message: py_str(own.copy_of("Message")), own })
+}
+
+/// Puts the records of `s3api select-object-content` into a file.
+pub fn save_records(v: V, path: str, operation: str, wait: u64) needs { World } fails { Stop } {
+    let f = Flow.open(v, wait, false)?
+    let r: Result<bool, Stop> = try { f.records(path, operation)?; .Ok(true) } catch { e => .Err(e) }
+    f.close()
+    if r is .Err(e) { fail e.clone() }
+}
+
+priv fn Flow.records(mut f: Flow, path: str, operation: str) needs { World } fails { Stop } {
+    let fd = try { create(path)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+    let r: Result<bool, Stop> = try {
+        while f.next()? is .Some(e) {
+            if e.fault([]) is .Some(bad) { fail refused_call(bad, operation) }
+            match e.header(":event-type") {
+                "Records" => try { std.sys.Fs.write_all(fd, e.payload)? } catch { std.sys.IoError { kind, .. } => fail general(os_error(kind)) }
+                // Nothing is done with these, but they have to be XML.
+                "Stats" | "Progress" | "Cont" | "End" => if e.payload.len() > 0 { let _ = dom_of(e.payload)? }
+                _ => {}
+            }
+        }
+        .Ok(true)
+    } catch { e => .Err(e) }
+    std.sys.Fs.close(move fd) ?? ()
+    if r is .Err(e) { fail e.clone() }
+}

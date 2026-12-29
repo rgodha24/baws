@@ -8,20 +8,20 @@ namespace aws
 pub bundle Work = { Vars, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, Web }
 
 /// [[Work]], the terminal, which only one task has, and other tasks.
-pub bundle World = { Work, std.sys.Tty, std.sys.Signals, std.tasks.Tasks }
+pub bundle World = { Work, std.sys.FsSys, std.os.Libc, std.sys.Tty, std.sys.Signals, std.tasks.Tasks }
 pub bundle Web = { Vars, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, Lines }
 
 /// No answer came.
 pub struct Unsent { pub message: str }
 
 /// The ceilings of a call in milliseconds, 0 for none, and the file of the certificates to trust
-/// when it isn't those of the machine.
-pub struct Times { pub connect: u64 = 60_000, pub read: u64 = 60_000, pub bundle: str = "" }
+/// when it isn't those of the machine. `bad` is what is wrong with a ceiling, which the first client says.
+pub struct Times { pub connect: u64 = 60_000, pub read: u64 = 60_000, pub bundle: str = "", pub bad: str = "" }
 
 /// Where a URL points.
-priv struct Spot { tls: bool, host: str, port: u16, path: str, at: str }
+struct Spot { tls: bool, host: str, port: u16, path: str, at: str }
 
-priv fn spot_of(url: str) -> Option<Spot> {
+fn spot_of(url: str) -> Option<Spot> {
     let scheme = url.find("://") ?? return .None
     let rest = url[scheme + 3..]
     let end = rest.len()
@@ -64,8 +64,14 @@ priv fn proxy_for(s: Spot) -> Option<str> needs { Vars } {
     .Some(if found.contains("://") { found.clone() } else { "http://$found" })
 }
 
+/// Whether what most requests go through is a proxy that itself wants TLS.
+pub fn proxy_has_tls() -> bool needs { Vars } { std.text.lower(either_case("https_proxy")).starts_with("https://") }
+
 /// A connection: the socket, what watches it, and TLS when there is any.
 pub linear struct Line { fd: std.os.Fd, poll: std.sys.Poller, session: Option<tls.Session>, rx: std.bytes.Bytes, tx: std.bytes.Bytes, fresh: bool }
+
+/// What [[Lines]] has a connection under whose answer is not read yet.
+pub const LIVE: str = "live"
 
 /// The connections that are open and wait for their next request, by what they lead to.
 pub shareable service Lines {
@@ -94,16 +100,16 @@ pub layer Lines.Live: Lines needs { std.sys.Net, std.sys.Poll } {
     fn give(to: str, move l: Line) -> () { held.with { mut all => all.push_linear(Idle { to: to.clone(), line: move l }) } }
 }
 
-priv enum Snag { Refused, Silent, Slow, Cut, Tls { detail: str } }
+enum Snag { Refused, Barred { reason: str }, Silent, Slow, Cut, Tls { detail: str } }
 
-priv fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
+fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
     let Line { fd, poll, session, rx: _, tx: _, fresh: _ } = move l
     if move session is .Some(s) { s.abort() }
     std.sys.Poll.close(mut poll) ?? ()
     std.sys.Net.close(move fd) ?? ()
 }
 
-priv fn Line.keep(mut l: Line, move s: tls.Session) {
+fn Line.keep(mut l: Line, move s: tls.Session) {
     if move std.mem.replace<Option<tls.Session>>(mut l.session, .Some(s)) is .Some(old) { old.abort() }
 }
 
@@ -168,7 +174,7 @@ priv fn Line.say(mut l: Line, bytes: [u8]) needs { std.sys.Net } fails { Snag } 
 }
 
 /// Appends the next bytes the server said to `plain`. False when there are no more.
-priv fn Line.listen(mut l: Line, mut plain: std.bytes.Bytes, wait_ms: u64) -> bool needs { Web } fails { Snag } {
+fn Line.listen(mut l: Line, mut plain: std.bytes.Bytes, wait_ms: u64) -> bool needs { Web } fails { Snag } {
     let had = plain.len()
     if l.session is .None {
         let more = l.hear(wait_ms)?
@@ -200,9 +206,9 @@ priv fn tls_reason(e: tls.Error, host: str) -> str {
     let failed = "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed:"
     match e {
         .Cert { fault, .. } => match fault {
-            .UnknownIssuer => "$failed unable to get local issuer certificate (_ssl.c:1010)"
-            .Expired => "$failed certificate has expired (_ssl.c:1010)"
-            .NotYetValid => "$failed certificate is not yet valid (_ssl.c:1010)"
+            .UnknownIssuer => "$failed unable to get local issuer certificate (_ssl.c:1087)"
+            .Expired => "$failed certificate has expired (_ssl.c:1087)"
+            .NotYetValid => "$failed certificate is not yet valid (_ssl.c:1087)"
             .NameMismatch => "hostname '$host' doesn't match the certificate"
             _ => "$failed $fault"
         }
@@ -217,7 +223,7 @@ priv fn trusted(times: Times) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsR
     try { tls.TrustStore.from_pem(pem)? } catch { e => fail .Tls { detail: "$e" } }
 }
 
-priv fn Line.secure(mut l: Line, host: str, times: Times) needs { Web } fails { Snag } {
+fn Line.secure(mut l: Line, host: str, times: Times) needs { Web } fails { Snag } {
     let name = try { tls.ServerName.parse(host)? } catch { _ => fail .Tls { detail: "bad server name" } }
     let roots = trusted(times)?
     let seed_bytes = try { std.sys.Random.bytes(32)? } catch { _ => fail .Tls { detail: "no random bytes" } }
@@ -291,9 +297,63 @@ priv fn first_through(at: std.sys.SocketAddr, limit: u64, mut poll: std.sys.Poll
     }
 }
 
-priv fn dial(host: str, port: u16, limit: u64) -> Line needs { Web } fails { Snag } {
+/// What asks a name server for the addresses of `host`, of the type 1 (IPv4) or 28 (IPv6).
+priv fn question(host: str, kind: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0x62, kind, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    for label in host.split(".") { if label.len() > 0 && label.len() < 64 { out.push(label.len().to_u8()); out.push_bytes(std.bytes.of_str(label)) } }
+    out.push_bytes([0, 0, kind, 0, 1])
+    out
+}
+
+/// Whether the name server of this machine, at the other end of `fd`, isn't there or says that it can't help. That libc
+/// asks such a one again and again for 5 seconds.
+priv fn refuses(fd: std.os.Fd, host: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let poll = std.sys.Poll.open() ?? return false
+    let armed = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    let bad: u64 = 0
+    while armed is .Ok(_) && bad < 2 {
+        if (try std.sys.Net.send(fd, question(host, 1))) is .Err(_) { bad = 2; break }
+        let events: Vec<std.sys.PollEvent> = []
+        if (std.sys.Poll.wait(mut poll, mut events, .Some(2_500_000_000)) ?? 0) == 0 { break }
+        let said = std.bytes.Bytes.new()
+        if (try std.sys.Net.recv(fd, mut said)) is .Err(_) { bad = 2; break }
+        // 2 is a failure of its own, 5 that it doesn't want to.
+        let code: u8 = if said.len() > 3 { said.byte(3) & 15 } else { 0 }
+        if code != 2 && code != 5 { break }
+        bad += 1
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    bad == 2
+}
+
+/// Whether there is any use in asking for the addresses of `host`. The libc of the static binaries waits 15 seconds
+/// for a name server that can't be reached, where the reference hears at once that there is none. One on this machine
+/// is asked beforehand, and has the answer at hand when it is asked again.
+priv fn can_ask(host: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if std.os.target() is .MacOs { return true }
+    let servers: Vec<str> = []
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read("/etc/resolv.conf") ?? []).replace("\t", " ").split("\n") {
+        if line.starts_with("nameserver ") && servers.len() < 3 { let name = line[11..].trim(); servers.push("${name[..name.find(" ") ?? name.len()]}") }
+    }
+    if servers.len() == 0 { servers.push("127.0.0.1") }
+    for name in servers {
+        let at = try { std.sys.SocketAddr.parse_ip(name, 53)? } catch { _ => return true }
+        let fd = try { std.sys.dial_udp(at)? } catch { _ => continue }
+        let there = !(name.starts_with("127.") || name == "::1") || !refuses(fd, host)
+        std.sys.Net.close(move fd) ?? ()
+        if there { return true }
+    }
+    if host == "localhost" || host.ends_with(".localhost") { return true }
+    let known = std.text.from_utf8_lossy(std.sys.Fs.read("/etc/hosts") ?? []).replace("\t", " ").replace("\n", " ").split(" ")
+    known.contains(std.text.lower(host)) || known.contains(host)
+}
+
+/// The addresses of `host`; `None` when it has none.
+pub fn addresses_of(host: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll } { if can_ask(host) { (try std.sys.Dns.resolve(host)).ok() } else { .None } }
+
+fn dial(host: str, port: u16, limit: u64) -> Line needs { Web } fails { Snag } {
     let bare = if host.starts_with("[") && host.ends_with("]") { "${host[1..host.len() - 1]}" } else { host.clone() }
-    let places: Vec<str> = if (try std.sys.IpAddr.parse(bare)) is .Ok(_) { [bare.clone()] } else { try { std.sys.Dns.resolve(bare)? } catch { _ => fail .Refused } }
+    let places: Vec<str> = if (try std.sys.IpAddr.parse(bare)) is .Ok(_) { [bare.clone()] } else { addresses_of(bare) ?? { fail .Refused } }
     let why: Snag = .Refused
     for p in places {
         let at = try { std.sys.SocketAddr.parse_ip(p, port)? } catch { _ => continue }
@@ -314,7 +374,7 @@ priv fn head_end(b: [u8]) -> Option<u64> {
     .None
 }
 
-priv struct Head { status: u64, lasts: bool, headers: Vec<(str, str)> }
+priv struct Head { status: u64, lasts: bool, headers: Vec<(str, str)>, reason: str = "" }
 
 priv fn head_of(b: [u8]) -> Option<Head> {
     // Headers are Latin-1 to Python, whatever they were.
@@ -322,7 +382,9 @@ priv fn head_of(b: [u8]) -> Option<Head> {
     for c in b { if c < 128 { wide.push(c) } else { wide.push(0xc0 | (c >> 6)); wide.push(0x80 | (c & 0x3f)) } }
     let text = std.text.from_utf8_lossy(wide)
     let out = Head { status: 0, lasts: false, headers: [] }
-    for line in text.split("\n") {
+    let lines = text.split("\n")
+    for n in 0..lines.len() {
+        let line = lines[n]
         let l = if line.ends_with("\r") { line[..line.len() - 1] } else { line }
         if out.status == 0 {
             if !l.starts_with("HTTP/") { return .None }
@@ -330,17 +392,21 @@ priv fn head_of(b: [u8]) -> Option<Head> {
             out.lasts = l[..space] == "HTTP/1.1"
             let code = std.text.trim(l[space..])
             out.status = std.num.parse_u64(code[..std.num.min(3, code.len())]) ?? return .None
+            out.reason = std.text.trim(code[std.num.min(3, code.len())..])
             continue
         }
         if l == "" { continue }
         if (l.starts_with(" ") || l.starts_with("\t")) && out.headers.len() > 0 {
+            // What folds a line stays in it.
             let i = out.headers.len() - 1
-            let joined = "${out.headers[i].1} ${std.text.trim(l)}"
-            out.headers[i].1 = joined
+            let joined = "${out.headers[i].1}${if lines[n - 1].ends_with("\r") { "\r\n" } else { "\n" }}$l"
+            out.headers[i].1 = if out.headers[i].1 == "" { "${joined.trim_start()}" } else { joined }
             continue
         }
-        let colon = l.find(":") ?? continue
-        out.headers.push(("${std.text.trim(l[..colon])}", "${std.text.trim(l[colon + 1..])}"))
+        // To Python the headers end where a line is none.
+        let colon = l.find(":") ?? break
+        if !is_field_name(l[..colon]) { break }
+        out.headers.push(("${std.text.trim(l[..colon])}", "${l[colon + 1..].trim_start()}"))
     }
     .Some(out)
 }
@@ -351,7 +417,7 @@ priv fn Head.get(h: Head, name: str) -> Option<str> {
 }
 
 /// Moves the whole chunks in front of `plain` to `out`. True after the last one.
-priv fn unchunk(mut plain: std.bytes.Bytes, mut out: Vec<u8>) -> bool fails { Snag } {
+fn unchunk(mut plain: std.bytes.Bytes, mut out: Vec<u8>) -> bool fails { Snag } {
     let at: u64 = 0
     let done = false
     let seen = plain.view_of()
@@ -417,10 +483,10 @@ priv fn py_bytes(s: str) -> str {
 }
 
 /// The answer to `w`, and whether the connection can take another request.
-priv fn talk(mut l: Line, w: Wire, s: Spot, target: str, proxy_auth: str, times: Times) -> (Answer, bool) needs { Web } fails { Snag } {
+fn talk(mut l: Line, w: Wire, s: Spot, target: str, proxy_auth: str, times: Times) -> (Answer, bool) needs { Web } fails { Snag } {
     let head = "${w.method} $target HTTP/1.1\r\n"
     if w.header("host").is_none() { head.push("Host: ${s.at}\r\n") }
-    if w.header("accept-encoding").is_none() { head.push("Accept-Encoding: identity\r\n") }
+    if w.header("accept-encoding").is_none() && w.header("upgrade").is_none() { head.push("Accept-Encoding: identity\r\n") }
     // `http.client` says the length of a body it doesn't expect before the other headers.
     let early = w.method == "GET" || w.method == "HEAD" || w.method == "OPTIONS"
     if early && w.body.len() > 0 { head.push("Content-Length: ${w.body.len()}\r\n") }
@@ -458,11 +524,12 @@ priv fn talk(mut l: Line, w: Wire, s: Spot, target: str, proxy_auth: str, times:
         if head_end(plain.view_of()) is .Some(end) {
             h = head_of(plain.view_of()[..end]) ?? fail .Cut
             plain.consume(end)
-            if h.status >= 200 { break }
+            if h.status >= 200 || h.status == 101 { break }
             continue
         }
         if plain.len() > 1048576 || !l.listen(mut plain, times.read)? { fail .Cut }
     }
+    if w.live && h.status < 300 { return (Answer { status: h.status, headers: h.headers, body: std.mem.replace<std.bytes.Bytes>(mut plain, std.bytes.Bytes.new()).into_vec(), refused }, true) }
     let body: Vec<u8> = []
     if w.method == "HEAD" || h.status == 204 || h.status == 304 {
     } else if std.text.lower(h.get("transfer-encoding") ?? "").contains("chunked") {
@@ -478,12 +545,12 @@ priv fn talk(mut l: Line, w: Wire, s: Spot, target: str, proxy_auth: str, times:
         lasts = false
     }
     if !h.lasts || refused || plain.len() > 0 || std.text.lower(h.get("connection") ?? "").contains("close") { lasts = false }
-    (Answer { status: h.status, headers: h.headers, body, refused }, lasts)
+    (Answer { status: h.status, headers: h.headers, body, refused, reason: h.reason }, lasts)
 }
 
 /// Asks an HTTP proxy for a way through to `s`.
-priv fn tunnel(mut l: Line, s: Spot, auth: str, times: Times) needs { Web } fails { Snag } {
-    let ask = "CONNECT ${s.host}:${s.port} HTTP/1.1\r\nHost: ${s.host}:${s.port}\r\n"
+fn tunnel(mut l: Line, s: Spot, auth: str, times: Times, more: str = "") needs { Web } fails { Snag } {
+    let ask = "CONNECT ${s.host}:${s.port} HTTP/1.1\r\nHost: ${s.host}:${s.port}\r\n$more"
     if auth != "" { ask.push("Proxy-Authorization: $auth\r\n") }
     ask.push("\r\n")
     l.say(std.bytes.of_str(ask))?
@@ -491,7 +558,7 @@ priv fn tunnel(mut l: Line, s: Spot, auth: str, times: Times) needs { Web } fail
     loop {
         if head_end(plain.view_of()) is .Some(end) {
             let h = head_of(plain.view_of()[..end]) ?? fail .Cut
-            if h.status != 200 { fail .Refused }
+            if h.status != 200 { fail .Barred { reason: "${h.status} ${h.reason}" } }
             return
         }
         if !l.listen(mut plain, times.read)? { fail .Cut }
@@ -509,6 +576,13 @@ priv fn line_to(to: str, first: Spot, times: Times) -> Line needs { Web } fails 
 }
 
 pub fn send_wire(w: Wire, times: Times) -> Answer needs { Web } fails { Unsent } {
+    try { send_or_barred(w, times)? } catch { Unsent { message } => fail Unsent { message }, Barred { via, .. } => fail Unsent { message: "Failed to connect to proxy URL: \"$via\"" } }
+}
+
+/// What a proxy says that doesn't let a call through; empty when the connection just ended.
+pub struct Barred { pub via: str, pub reason: str }
+
+pub fn send_or_barred(w: Wire, times: Times) -> Answer needs { Web } fails { Unsent, Barred } {
     for h in w.headers { if bad_value(h.1) { fail Unsent { message: "An HTTP Client raised an unhandled exception: Invalid header value ${py_bytes(h.1)}" } } }
     let s = spot_of(w.url) ?? fail Unsent { message: "Could not connect to the endpoint URL: \"${w.url}\"" }
     let proxy = proxy_for(s)
@@ -539,13 +613,16 @@ pub fn send_wire(w: Wire, times: Times) -> Answer needs { Web } fails { Unsent }
             }
             .Ok(talk(mut l, w, s, target, if s.tls { "" } else { auth }, times)?)
         } catch { e => .Err(e) }
-        if r is .Ok(x) && x.1 { Lines.give(to, move l) } else { l.close() }
+        if r is .Ok(x) && x.1 { Lines.give(if w.live && x.0.status < 300 { LIVE } else { to }, move l) } else { l.close() }
         match move r { .Ok(x) => .Ok(x.0), .Err(e) => .Err(e) }
     } catch { e => .Err(e) }
     match said {
         .Ok(a) => a,
+        .Err(.Barred { reason }) => fail Barred { via, reason: reason.clone() }
+        // `urllib3` holds the proxy to blame for any answer that doesn't come.
+        .Err(.Cut) if via != "" => fail Barred { via, reason: "" }
         .Err(e) => fail Unsent { message: match e {
-            .Refused => if via != "" { "Failed to connect to proxy URL: \"$via\"" } else { "Could not connect to the endpoint URL: \"${w.url}\"" }
+            .Refused | .Barred { .. } => if via != "" { "Failed to connect to proxy URL: \"$via\"" } else { "Could not connect to the endpoint URL: \"${w.url}\"" }
             .Slow => "Read timeout on endpoint URL: \"${w.url}\""
             .Silent => "Connect timeout on endpoint URL: \"${w.url}\""
             .Cut => "Connection was closed before we received a valid response from endpoint URL: \"${w.url}\"."

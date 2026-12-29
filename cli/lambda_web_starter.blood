@@ -1,0 +1,412 @@
+/// The application that `aws lambda-web deploy --hello-world` starts with.
+namespace aws
+
+/// Whether there is nothing at `path`, or a folder with nothing in it.
+fn web_is_empty(path: str) -> bool needs { std.sys.Fs } fails { Stop } {
+    if !kit_there(path) { return true }
+    if !is_dir(path) { return false }
+    try { std.sys.Fs.list(path)?.len() == 0 } catch { std.sys.IoError { kind, .. } => fail web_bad("Unable to inspect --code directory '$path': ${web_reason(kind)}.") }
+}
+
+/// `strerror`: without the number.
+priv fn web_reason(kind: std.sys.IoKind) -> str { let s = os_error(kind); "${s[(s.find("] ") ?? 0) + 2..]}" }
+
+/// `textwrap.fill`, 79 columns wide.
+priv fn web_filled(text: str) -> str {
+    let out: str = ""
+    let wide: u64 = 0
+    for w in text.split_whitespace() {
+        let n = char_count(w)
+        if wide > 0 && wide + 1 + n > 79 { out.push("\n"); wide = 0 } else if wide > 0 { out.push(" "); wide += 1 }
+        out.push(w)
+        wide += n
+    }
+    out
+}
+
+priv fn web_no_starter(dir: str, why: str) -> Stop { web_bad("Unable to create the starter application in '$dir': $why. The directory might contain files created before the error.") }
+
+fn web_write_starter(dir: str, name: str, kind: WebKind) needs { World } fails { Stop } {
+    let used = "--hello-world requires a --code path that does not exist or identifies an existing empty directory, but '$dir'"
+    if kit_there(dir) && !is_dir(dir) { fail web_bad("$used is a file.") }
+    if !web_is_empty(dir)? { fail web_bad("$used contains files. The command does not overwrite files. Specify a different --code directory, or remove --hello-world to deploy the existing code.") }
+    let node = kind.is(.Node)
+    let deploy = "aws lambda-web deploy --name $name --code ."
+    let about = "`$name` is an AWS Lambda Web Function, ${if node { WEB_NODE_PROJECT_SUMMARY } else { WEB_PY_PROJECT_SUMMARY }}."
+    let start: str = if node { WEB_NODE_START_COMMAND } else { WEB_PY_START_COMMAND }
+    let readme = WEB_README.replace("@WHY_BULLET@", if node { WEB_NODE_WHY_BULLET } else { WEB_PY_WHY_BULLET }).replace("@START_COMMAND@", start)
+        .replace("@ENTRY_FILE@", if node { WEB_NODE_ENTRY_FILE } else { WEB_PY_ENTRY_FILE }).replace("@DEPLOY@", if node { "$WEB_NODE_DEPLOY_ALIAS\n# or\n$deploy" } else { deploy })
+        .replace("@HOW_IT_WORKS@", if node { WEB_NODE_HOW_IT_WORKS } else { WEB_PY_HOW_IT_WORKS }).replace("@INTRO@", web_filled("$about This project was scaffolded with `aws lambda-web deploy`.")).replace("@NAME@", name)
+    let agents = WEB_AGENTS.replace("@RUNTIME_CONTRACT@", if node { WEB_NODE_RUNTIME_CONTRACT } else { WEB_PY_RUNTIME_CONTRACT }).replace("@LAYOUT@", if node { WEB_NODE_LAYOUT } else { WEB_PY_LAYOUT })
+        .replace("@DEPENDENCIES@", if node { WEB_NODE_DEPENDENCIES } else { WEB_PY_DEPENDENCIES }).replace("@PACKAGING@", if node { WEB_NODE_PACKAGING } else { WEB_PY_PACKAGING }).replace("@HIDDEN@", WEB_HIDDEN)
+        .replace("@COMMANDS@", "${pad(start, 16)} # run locally on port $WEB_PORT${if node { "\n${pad(WEB_NODE_DEPLOY_ALIAS, 16)} # deploy a new revision" } else { "" }}")
+        .replace("@INTRO@", web_filled("$about Deploy it with `aws lambda-web deploy`.")).replace("@NAME@", name)
+    let files: Vec<(str, str)> = if node { [("server.ts", WEB_SERVER), ("package.json", WEB_PACKAGE.replace("@NAME@", name))] } else { [("main.py", WEB_MAIN)] }
+    files.push(("README.md", readme))
+    files.push(("AGENTS.md", agents))
+    try { kit_make_dirs(dir)? } catch { OsFail { text } => { let why = "${text[(text.find("] ") ?? 0) + 2..]}"; fail web_no_starter(dir, "${why[..why.find(": ") ?? why.len()]}") } }
+    for f in files {
+        try {
+            let fd = create(join_path(dir, f.0))?
+            let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(f.1))
+            std.sys.Fs.close(move fd)?
+            wrote?
+        } catch { std.sys.IoError { kind, .. } => fail web_no_starter(dir, web_reason(kind)) }
+    }
+}
+
+priv const WEB_README: str = "# @NAME@
+
+@INTRO@
+
+## Why Lambda Web Functions
+
+@WHY_BULLET@
+- Each execution environment can serve concurrent requests.
+- Lambda scales the Web Function with traffic, including to zero when idle.
+- Deploy across multiple AWS Regions behind one endpoint. Lambda routes each
+  request to the Region with the lowest latency for the caller.
+- Stream responses as your application produces them.
+
+## Run locally
+
+```bash
+@START_COMMAND@
+```
+
+Open [http://localhost:3000](http://localhost:3000) in a browser, or run:
+
+```bash
+curl http://localhost:3000
+```
+
+To change the response, edit `@ENTRY_FILE@` and restart.
+
+## Deploy
+
+```bash
+@DEPLOY@
+```
+
+Run `aws lambda-web deploy help` for all deployment options.
+
+The command uploads the source code, deploys a revision, updates the endpoint,
+and prints the endpoint URL.
+
+## How it works
+
+@HOW_IT_WORKS@
+
+Each deployment uploads the directory as a new revision and updates the
+endpoint. The first deployment creates the Web Function and endpoint and can
+create an execution role and deployment bucket.
+
+## Set up an AI coding agent
+
+To configure Claude Code, Cursor, Kiro, Codex, or another AI coding agent with
+the AWS MCP Server and AWS skills, run:
+
+```bash
+aws configure agent-toolkit --region us-east-1
+```
+
+This command requires AWS CLI version 2.35.9 or later.
+The Agent Toolkit API is available only in `us-east-1`.
+
+## Learn more
+
+- [Lambda Web Functions](https://docs.aws.amazon.com/lambda/latest/dg/web-functions.html)
+  for concepts, endpoints, scaling, and monitoring
+- [`AGENTS.md`](./AGENTS.md)
+  for context for AI coding agents
+- [Agent setup guide](https://docs.aws.amazon.com/lambda/latest/dg/agent-setup-guide.html)
+  for per-agent setup steps and Lambda skills
+"
+
+priv const WEB_AGENTS: str = "# AGENTS.md
+
+Context for AI coding agents working on this AWS Lambda Web Function. For setup
+and deployment, see [`README.md`](./README.md).
+
+## Skills
+
+The `aws-lambda-web-functions` skill covers this service in more depth than this
+file. Load it before nontrivial changes, and prefer it to assumptions from
+other Lambda function types. To check whether the skill is installed and add
+it if needed, run:
+
+```bash
+aws agent-toolkit list-installed-skills
+aws configure agent-toolkit --yes --region us-east-1
+aws agent-toolkit add-skill \\
+    --skill-name aws-lambda-web-functions \\
+    --region us-east-1
+```
+
+`aws configure agent-toolkit --yes` configures detected AI coding agents with
+the AWS MCP Server and default AWS skills. These commands require AWS CLI
+version 2.35.9 or later.
+
+The Agent Toolkit API is available only in `us-east-1`. Use
+`--region us-east-1` unless that AWS Region is already configured.
+
+## Project
+
+@INTRO@
+
+Web Functions use their own API and HTTP server programming model. They are not
+a setting on handler-based Lambda functions, which the documentation calls
+Lambda Event Functions. This project has no exported handler, `event` or
+`context` argument, Amazon API Gateway API, Lambda Function URL, or adapter
+library. Read per-request context from the HTTP request headers. Lambda adds
+`lambda-web-request-id` and `lambda-web-endpoint-name`. The `x-forwarded-for`
+header contains the caller address.
+
+Before you make structural changes, confirm the behavior in the linked
+documentation or in the `aws-lambda-web-functions` skill.
+
+Do not convert this project to an exported handler, and do not manage it with
+AWS SAM, AWS CDK, or `aws lambda` commands. If the workspace also contains
+Lambda Event Functions, confirm which function to change before editing.
+
+## Runtime contract
+
+@RUNTIME_CONTRACT@
+
+## Layout
+
+@LAYOUT@
+
+## Dependencies
+
+@DEPENDENCIES@
+
+## How `deploy` packages the code
+
+These rules apply to `aws lambda-web deploy`, not to the service. Another
+deployment path, such as uploading a `.zip` file to Amazon S3, determines its
+own package contents.
+
+@PACKAGING@
+
+## Creating resources
+
+Creating a Web Function or endpoint requires confirmation. Use
+`--create` to confirm without a prompt. In an interactive terminal,
+pressing Enter at the prompt provides the same confirmation.
+
+## Commands
+
+```bash
+@COMMANDS@
+
+aws lambda-web deploy help          # show all deploy options
+aws lambda-web list-web-functions   # list Web Functions
+```
+
+The first invocation creates the `/aws/lambda/web/@NAME@` log group. To follow its logs,
+run:
+
+```bash
+aws logs tail /aws/lambda/web/@NAME@ --follow
+```
+
+Common deploys:
+
+```bash
+# Deploy the latest code
+aws lambda-web deploy --name @NAME@ --code .
+
+# Update an environment variable without uploading code
+aws lambda-web deploy --name @NAME@ --env MY_SETTING=value
+
+# Add a staging endpoint and reuse the deployed code
+aws lambda-web deploy --name @NAME@ \\
+    --endpoint-name staging --create
+```
+
+## Learn more
+
+- [Lambda Web Functions](https://docs.aws.amazon.com/lambda/latest/dg/web-functions.html)
+  for concepts, runtimes, endpoints, scaling, and monitoring
+"
+
+priv const WEB_NODE_PROJECT_SUMMARY: str = "a Node.js HTTP server that AWS Lambda runs behind an HTTPS endpoint"
+
+priv const WEB_NODE_WHY_BULLET: str = "- Deploy a standard Node.js application that listens on a port without
+  Lambda-specific adapters, wrappers, or handler changes."
+
+priv const WEB_NODE_ENTRY_FILE: str = "server.ts"
+
+priv const WEB_NODE_START_COMMAND: str = "npm start"
+
+priv const WEB_NODE_DEPLOY_ALIAS: str = "npm run deploy"
+
+priv const WEB_NODE_HOW_IT_WORKS: str = "`server.ts` is a Node.js HTTP server that listens on port 3000.
+There is no handler to export and no adapter to install. AWS Lambda starts it
+and forwards HTTPS requests to it. Frameworks such as Express, Fastify, Hono,
+and Next.js use the same HTTP server model."
+
+priv const WEB_NODE_RUNTIME_CONTRACT: str = "- Serve HTTP on port 3000. Lambda sends every request there.
+  `LOCAL_PORT` changes the port for local runs only. Do not set it
+  with `--env`.
+- Keep the `server.listen(...)` call or the framework equivalent, such as
+  `app.listen(...)`. A server on another port can still report `Active`, but
+  requests return HTTP 502 responses.
+- Responses stream as the application writes them. Use `res.write(...)` or pipe
+  a stream to the response, and end the response when complete. There is no
+  `streamifyResponse` wrapper to add."
+
+priv const WEB_NODE_LAYOUT: str = "- `server.ts`: The entry point and HTTP server. If you rename it, update `main`
+  in `package.json`.
+- `package.json`: ES module configuration and the `start` and `deploy` scripts.
+- The runtime is `nodejs24.x` and runs this TypeScript directly. There is no
+  build step. Node.js strips types instead of compiling them.
+  Transpile TypeScript features that require code generation, such as
+  enums, namespaces, and parameter properties, and point `main` to the output."
+
+priv const WEB_NODE_DEPENDENCIES: str = "- Web Functions use the `arm64` architecture. The architecture
+  is not configurable. Dependencies with native binaries need an
+  `arm64` version.
+- After adding dependencies, consider bundling the application to keep the
+  deployment package small. Uploading `node_modules` as-is also works without a
+  build step.
+- Keep secrets out of the source tree. Pass nonsecret configuration with
+  `--env`."
+
+priv const WEB_NODE_PACKAGING: str = "- `deploy` packages the `--code` directory. It does not run `npm install`,
+  bundle, or compile the application, so install dependencies first.
+@HIDDEN@
+- Symlinks are skipped instead of followed. With pnpm or a workspace, install
+  a layout of real files by using `npm install` or pnpm with
+  `node-linker=hoisted`.
+- The runtime loads `index.js` by default and does not read `package.json`.
+  For a different entry file, `deploy` adds an `index.js` wrapper that
+  imports the file. To load the file directly without a wrapper, set
+  `AWS_LAMBDA_NODEJS_ENTRYPOINT` with `--env`.
+  Use a path relative to the package root. Do not use that environment variable
+  with `--entry-point`."
+
+priv const WEB_PY_PROJECT_SUMMARY: str = "a Python web application that AWS Lambda serves behind an HTTPS endpoint"
+
+priv const WEB_PY_WHY_BULLET: str = "- Deploy a standard Python application that exposes a WSGI or ASGI
+  application object. There is no server to configure and no
+  Lambda-specific handler or adapter."
+
+priv const WEB_PY_ENTRY_FILE: str = "main.py"
+
+priv const WEB_PY_START_COMMAND: str = "python main.py"
+
+priv const WEB_PY_HOW_IT_WORKS: str = "`main.py` exposes a WSGI application object named `app`. AWS Lambda imports
+`main:app` and serves it with a managed HTTP server, so there is
+no server to run, port to bind, handler to export, or adapter to
+install. FastAPI,
+Starlette, Flask, and Django applications expose the same kind of object:
+`app = FastAPI()`, `app = Flask(__name__)`, or Django's
+`mysite.asgi:application`."
+
+priv const WEB_PY_RUNTIME_CONTRACT: str = "- Expose a WSGI or ASGI application object. The runtime imports `main:app`
+  by default and serves it with a managed server; the application
+  never binds a port. The runtime selects ASGI for a coroutine
+  callable and WSGI otherwise.
+- Do not start a server at import time. Keep `uvicorn.run(...)`,
+  `app.run(...)`, and `serve_forever()` under `if __name__ == \"__main__\":`
+  for local runs only. `LOCAL_PORT` changes the local port only. Do not set
+  it with `--env`.
+- Responses stream as the application produces them. Return an iterable from
+  a WSGI application, or send ASGI `http.response.body` messages with
+  `more_body`."
+
+priv const WEB_PY_LAYOUT: str = "- `main.py`: The entry module. It defines `app`, the object that
+  `main:app` names. If you rename the module or the object, deploy with
+  `--entry-point module:object`.
+- The runtime is `python3.15`. There is no build step. The runtime imports
+  the module directly."
+
+priv const WEB_PY_DEPENDENCIES: str = "- Web Functions use the `arm64` architecture. The architecture
+  is not configurable. Compiled packages need `aarch64` manylinux wheels.
+- Install dependencies into the project root so they deploy with the code,
+  and target the runtime platform so wheels match it:
+  ```bash
+  uv pip install -r requirements.txt --target . \\
+      --python-platform aarch64-manylinux_2_34 --python-version 3.15
+  # or
+  pip install -r requirements.txt --target . --only-binary=:all: \\
+      --platform manylinux2014_aarch64 --platform manylinux_2_28_aarch64 --platform manylinux_2_34_aarch64 \\
+      --implementation cp --python-version 3.15
+  ```
+- Keep `.venv` for local development only. `deploy` excludes it.
+- Keep secrets out of the source tree. Pass nonsecret configuration with
+  `--env`."
+
+priv const WEB_PY_PACKAGING: str = "- `deploy` packages the `--code` directory. It does not run `pip` or `uv`, so
+  install dependencies into the directory first. It warns when a manifest
+  declares dependencies that are not installed, or when installed wheels
+  target another platform or Python version.
+@HIDDEN@
+- `deploy` excludes `__pycache__`, `*.pyc`, `venv`, `.venv`, and test caches.
+- The runtime imports `main:app` by default. For another module or object,
+  pass `--entry-point module:object`, the same string you would pass to
+  uvicorn or gunicorn. `deploy` sets `AWS_LAMBDA_PYTHON_ENTRYPOINT` on the
+  revision. To force an interface, set `--env
+  AWS_LAMBDA_PYTHON_ENTRYPOINT=asgi:module:object` or `wsgi:module:object`
+  instead. Do not use that environment variable with `--entry-point`."
+
+priv const WEB_SERVER: str = "// Minimal AWS Lambda Web Function HTTP server.
+//
+// You can replace this with any code or framework that starts an HTTP server.
+import http from 'node:http';
+
+// Lambda sends requests to port 3000. Set LOCAL_PORT for local development.
+const port = Number(process.env.LOCAL_PORT ?? 3000);
+
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ message: 'Hello from Lambda Web!', path: req.url }));
+});
+
+server.listen(port, () => {
+  console.log(`listening on port $${port}`);
+});
+"
+
+priv const WEB_PACKAGE: str = "{
+  \"name\": \"@NAME@\",
+  \"version\": \"1.0.0\",
+  \"private\": true,
+  \"type\": \"module\",
+  \"main\": \"server.ts\",
+  \"scripts\": {
+    \"start\": \"node server.ts\",
+    \"deploy\": \"aws lambda-web deploy --name @NAME@ --code .\"
+  }
+}
+"
+
+priv const WEB_MAIN: str = "# Minimal AWS Lambda Web Function. Replace ``app`` with any WSGI or ASGI
+# application object, such as a FastAPI, Flask, or Django application.
+import json
+
+
+def app(environ, start_response):
+    start_response(\"200 OK\", [(\"content-type\", \"application/json\")])
+    body = {\"message\": \"Hello from Lambda Web!\", \"path\": environ[\"PATH_INFO\"]}
+    return [json.dumps(body).encode()]
+
+
+if __name__ == \"__main__\":
+    # Lambda runs ``app`` behind a managed server; this block is for
+    # local development only. LOCAL_PORT changes the local port.
+    import os
+    from wsgiref.simple_server import make_server
+
+    port = int(os.environ.get(\"LOCAL_PORT\", 3000))
+    print(f\"listening on port {port}\")
+    make_server(\"\", port, app).serve_forever()
+"
+
+priv const WEB_HIDDEN: str = "- Hidden files and directories are excluded by default, except for known
+  framework build paths. Use `--include-hidden-files` when the application
+  needs another hidden path. Exact excluded files, such as `.env` or `*.pem`,
+  require `--force-include`. Excluded directories, such as `.ssh`, remain
+  excluded."

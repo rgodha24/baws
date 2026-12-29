@@ -9,7 +9,7 @@ Amazon.com, Inc. or its affiliates, and is used here only to say what baws talks
 It contains material from these works. All of it was changed: into tables, into another
 language, or into another layout. Their licenses are in LICENSE and in licenses/.
 
-- The AWS CLI and botocore, https://github.com/aws/aws-cli, 2.27.2
+- The AWS CLI and botocore, https://github.com/aws/aws-cli, 2.44.10
   Copyright Amazon.com, Inc. or its affiliates. Apache License 2.0.
   The command tables, service models, help texts, messages and the page after `sso login`.
 - distilled, https://github.com/alchemy-run/distilled

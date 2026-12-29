@@ -9,6 +9,7 @@ if [ -z "$BIN" ]; then
     [ -e ~/.blood-fetched ] || { blood pkg fetch && touch ~/.blood-fetched; } || exit 1
     BIN=out/baws; blood build cli --release --opt z -o $BIN 2>&1 | tail -3
 fi
+gen/reference.sh > /dev/null || exit 1
 # `eks update-kubeconfig` writes down the name of the program.
 own=out/tested/$(basename "$BIN"); mkdir -p "$own"; cp "$BIN" "$own/aws"
 export OURS=$PWD/$own/aws OPENSSL=$(command -v openssl)

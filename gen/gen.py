@@ -6,13 +6,14 @@ is written by hand here or in the CLI.
 
     gen/py gen/gen.py OUT_DIR [SERVICE...]
 """
-import argparse, json, multiprocessing, os, sys
+import argparse, json, multiprocessing, os, platform, sys
 import ref
 ref.setup()
 
 from awscli.argparser import CLIArgParser, USAGE
 from awscli.clidriver import create_clidriver, ServiceCommand, ServiceOperation
 from awscli.customizations.commands import BasicCommand
+from awscli.lazy import LazyCommand
 from awscli.customizations.waiters import WaitCommand
 from botocore import xform_name
 from botocore.client import ClientEndpointBridge
@@ -64,6 +65,7 @@ def arg_row(p, key, arg, action):
     kind = p.s(name) + 16 if kind is None else kind
     model = getattr(arg, 'argument_model', None)
     extra = {k.lstrip('_'): v for k, v in vars(arg).items() if k not in SKIP and v is not None and plain(v)} if arg is not None and kind > 2 else {}
+    if getattr(arg, '_UNDOCUMENTED', False): extra['undocumented'] = True
     if getattr(arg, 'no_paramfile', False): extra['no_paramfile'] = True
     else: extra.pop('no_paramfile', None)
     if action is None:
@@ -173,6 +175,10 @@ def legacy(p, session, model):
         except NoRegionError: continue
         row = [region or '', e['region_name'] or '', e['signing_region'] or '', e['signing_name'], e['signature_version']]
         if region is None or row != [region, region, region, usual, version]: out.append(row)
+    # The client signs importexport with v4, whatever its model says (`_default_signer_to_sigv4`).
+    if prefix == 'importexport':
+        version = 'v4'
+        out = [r for r in (r[:4] + ['v4'] for r in out) if not r[0] or r != [r[0]] * 3 + [usual, 'v4']]
     return out, version, usual
 
 
@@ -210,6 +216,10 @@ def operation(p, op, session):
     more = {}
     again = [s.metadata.get('error', {}).get('code') or s.name for s in m.error_shapes if s.metadata.get('retryable') is not None]
     if again: more['retry'] = again
+    codes = [s.error_code for s in m.error_shapes]
+    if codes: more['errors'] = codes
+    slowed = [s.error_code for s in m.error_shapes if (s.metadata.get('retryable') or {}).get('throttling')]
+    if slowed: more['throttled'] = slowed
     if m.endpoint_discovery is not None: more['discovery'] = bool(m.endpoint_discovery.get('required', False))
     if m.is_endpoint_discovery_operation: more['discovers'] = True
     if checksum: more['checksum'] = checksum
@@ -227,6 +237,7 @@ def operation(p, op, session):
 
 def command(p, name, cmd, session):
     """The record of one command, whose own subcommands are records of a block after it."""
+    if isinstance(cmd, LazyCommand): cmd = cmd._resolve()
     kind, op, start, count, rows = p.s(type(cmd).__name__), 0, 0, 0, []
     if isinstance(cmd, ServiceOperation):
         op = operation(p, cmd, session) + 1
@@ -256,6 +267,13 @@ def mime():
                      [' '.join([k] + v) for k, v in ends.items()])
 
 
+def shown(table):
+    """The names of the operations that commands run."""
+    for c in table.values():
+        if isinstance(c, ServiceOperation): yield c._operation_model.name
+        elif isinstance(getattr(c, 'subcommand_table', None), dict): yield from shown(c.subcommand_table)
+
+
 def service(job):
     name = job
     driver = create_clidriver([])
@@ -267,6 +285,8 @@ def service(job):
     rows = [command(p, n, c, session) for n, c in cmd.subcommand_table.items() if n != 'help']
     at = p.counts['cmds']
     for r in rows: p.add('cmds', r)
+    # Those that no command shows are there for the commands made by hand.
+    for n in sorted(set(model.operation_names) - set(shown(cmd.subcommand_table))): operation(p, ServiceOperation(xform_name(n, '-'), name, None, model.operation_model(n), session), session)
     waiters = {}
     try:
         try: w = session.get_waiter_model(model.service_name)
@@ -285,9 +305,10 @@ def service(job):
     meta = {'name': name, 'service': model.service_name, 'prefix': model.endpoint_prefix, 'signingName': given,
             'id': model.service_id.hyphenize(), 'version': model.api_version, 'protocol': protocol,
             'jsonVersion': md.get('jsonVersion', ''), 'target': md.get('targetPrefix', ''),
-            'signature': version, 'compatible': 'awsQueryCompatible' in md, 'global': md.get('globalEndpoint', ''),
+            'auth': [a.split('#')[-1] for a in md.get('auth') or []], 'signature': version, 'compatible': 'awsQueryCompatible' in md, 'global': md.get('globalEndpoint', ''),
             'regions': odd, 'waiters': waiters, 'namespace': md.get('xmlNamespace', ''),
-            'context': [q.name for q in model.client_context_parameters]}
+            'context': [q.name for q in model.client_context_parameters],
+            'errors': {s.error_code: p.ref(s) + 1 for s in model.error_shapes if s.members}}
     if model.service_name == 's3': meta['mime'] = mime()
     p.words['meta'] = [p.value(meta), params, rules, at, len(rows)]
     return name, p.bytes()
@@ -324,7 +345,8 @@ def root():
         parts.append({'id': q['id'], 'starts': [s + '-' for s in starts], 'outputs': o,
                       'regions': [[r, {**o, **v}] if set(v) - {'description'} else [r] for r, v in q['regions'].items()]})
     import awscli, botocore.useragent
-    meta = {'version': awscli.__version__, 'partitions': parts, 'python': sys.version.split()[0], 'services': services,
+    options = list(session.get_data('cli')['options'])
+    meta = {'options': options, 'version': awscli.__version__, 'partitions': parts, 'python': platform.python_version(), 'services': services,
             'topics': list(driver.create_help_command().subcommand_table), 'sso_regions': driver.session.get_available_regions('sso-oidc')}
     p.words['meta'] = [p.value(meta), 0, 0, at, len(driver.subcommand_table), start, count]
     return services, p.bytes()

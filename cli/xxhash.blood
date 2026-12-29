@@ -1,0 +1,181 @@
+/// XXH64 and XXH3 without a seed, by the specification at https://github.com/Cyan4973/xxHash.
+namespace aws
+
+priv const P32_1: u64 = 0x9E3779B1
+priv const P32_2: u64 = 0x85EBCA77
+priv const P32_3: u64 = 0xC2B2AE3D
+priv const P64_1: u64 = 0x9E3779B185EBCA87
+priv const P64_2: u64 = 0xC2B2AE3D27D4EB4F
+priv const P64_3: u64 = 0x165667B19E3779F9
+priv const P64_4: u64 = 0x85EBCA77C2B2AE63
+priv const P64_5: u64 = 0x27D4EB2F165667C5
+priv const MX1: u64 = 0x165667919E3779F9
+priv const MX2: u64 = 0x9FB21C651E98DF25
+priv const LOW: u64 = 0xffffffff
+
+priv const SECRET: [u8; 192] = b"\xb8\xfe\x6c\x39\x23\xa4\x4b\xbe\x7c\x01\x81\x2c\xf7\x21\xad\x1c\xde\xd4\x6d\xe9\x83\x90\x97\xdb\x72\x40\xa4\xa4\xb7\xb3\x67\x1f\xcb\x79\xe6\x4e\xcc\xc0\xe5\x78\x82\x5a\xd0\x7d\xcc\xff\x72\x21\xb8\x08\x46\x74\xf7\x43\x24\x8e\xe0\x35\x90\xe6\x81\x3a\x26\x4c\x3c\x28\x52\xbb\x91\xc3\x00\xcb\x88\xd0\x65\x8b\x1b\x53\x2e\xa3\x71\x64\x48\x97\xa2\x0d\xf9\x4e\x38\x19\xef\x46\xa9\xde\xac\xd8\xa8\xfa\x76\x3f\xe3\x9c\x34\x3f\xf9\xdc\xbb\xc7\xc7\x0b\x4f\x1d\x8a\x51\xe0\x4b\xcd\xb4\x59\x31\xc8\x9f\x7e\xc9\xd9\x78\x73\x64\xea\xc5\xac\x83\x34\xd3\xeb\xc3\xc5\x81\xa0\xff\xfa\x13\x63\xeb\x17\x0d\xdd\x51\xb7\xf0\xda\x49\xd3\x16\x55\x26\x29\xd4\x68\x9e\x2b\x16\xbe\x58\x7d\x47\xa1\xfc\x8f\xf8\xb8\xd1\x7a\xd0\x31\xce\x45\xcb\x3a\x8f\x95\x16\x04\x28\xaf\xd7\xfb\xca\xbb\x4b\x40\x7e"
+
+/// A hash of 128 bits.
+@derive(Copy)
+pub struct Wide128 { pub low: u64, pub high: u64 }
+
+priv fn r64(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
+
+priv fn r32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+priv fn rotl(x: u64, n: u64) -> u64 { (x << n) | (x >> (64 - n)) }
+
+@overflow(wrap)
+priv fn round64(acc: u64, lane: u64) -> u64 { rotl(acc + lane * P64_2, 31) * P64_1 }
+
+@overflow(wrap)
+priv fn avalanche64(x: u64) -> u64 {
+    let h = (x ^ (x >> 33)) * P64_2
+    h = (h ^ (h >> 29)) * P64_3
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+pub fn xxh64(d: [u8]) -> u64 {
+    let at: u64 = 0
+    let h = P64_5
+    if d.len >= 32 {
+        let acc: [u64; 4] = [P64_1 + P64_2, P64_2, 0, 0 - P64_1]
+        while at + 32 <= d.len {
+            for i in 0u64..4 { acc[i] = round64(acc[i], r64(d, at + i * 8)) }
+            at += 32
+        }
+        h = rotl(acc[0], 1) + rotl(acc[1], 7) + rotl(acc[2], 12) + rotl(acc[3], 18)
+        for x in acc { h = (h ^ round64(0, x)) * P64_1 + P64_4 }
+    }
+    h += d.len
+    while at + 8 <= d.len { h = rotl(h ^ round64(0, r64(d, at)), 27) * P64_1 + P64_4; at += 8 }
+    if at + 4 <= d.len { h = rotl(h ^ (r32(d, at) * P64_1), 23) * P64_2 + P64_3; at += 4 }
+    while at < d.len { h = rotl(h ^ (d[at].to_u64() * P64_5), 11) * P64_1; at += 1 }
+    avalanche64(h)
+}
+
+@overflow(wrap)
+priv fn fold(a: u64, b: u64) -> u64 { (a * b) ^ std.u64.mul_hi(a, b) }
+
+@overflow(wrap)
+priv fn avalanche3(x: u64) -> u64 { let h = (x ^ (x >> 37)) * MX1; h ^ (h >> 32) }
+
+priv fn swap64(x: u64) -> u64 { let out: u64 = 0; for i in 0u64..8 { out = (out << 8) | ((x >> (i * 8)) & 255) }; out }
+
+priv fn mix16(d: [u8], at: u64, s: u64) -> u64 { fold(r64(d, at) ^ r64(SECRET, s), r64(d, at + 8) ^ r64(SECRET, s + 8)) }
+
+@overflow(wrap)
+priv fn stripe(mut acc: [u64; 8], d: [u8], at: u64, s: u64) {
+    for i in 0u64..8 {
+        let v = r64(d, at + i * 8)
+        let k = v ^ r64(SECRET, s + i * 8)
+        acc[i ^ 1] += v
+        acc[i] += (k & LOW) * (k >> 32)
+    }
+}
+
+/// The eight lanes of what is longer than 240 bytes.
+@overflow(wrap)
+priv fn lanes(d: [u8]) -> [u64; 8] {
+    let acc: [u64; 8] = [P32_3, P64_1, P64_2, P64_3, P64_4, P32_2, P64_5, P32_1]
+    for n in 0..(d.len - 1) / 64 {
+        stripe(mut acc, d, n * 64, n % 16 * 8)
+        if n % 16 == 15 { for i in 0u64..8 { acc[i] = (acc[i] ^ (acc[i] >> 47) ^ r64(SECRET, 128 + i * 8)) * P32_1 } }
+    }
+    stripe(mut acc, d, d.len - 64, 121)
+    acc
+}
+
+@overflow(wrap)
+priv fn merged(acc: [u64; 8], s: u64, start: u64) -> u64 {
+    let h = start
+    for i in 0u64..4 { h += fold(acc[i * 2] ^ r64(SECRET, s + i * 16), acc[i * 2 + 1] ^ r64(SECRET, s + i * 16 + 8)) }
+    avalanche3(h)
+}
+
+/// One to three bytes and how many they are.
+priv fn few_bytes(d: [u8]) -> u64 { (d[0].to_u64() << 16) | (d[d.len >> 1].to_u64() << 24) | d[d.len - 1].to_u64() | (d.len << 8) }
+
+@overflow(wrap)
+pub fn xxh3(d: [u8]) -> u64 {
+    let n = d.len
+    if n == 0 { return avalanche64(r64(SECRET, 56) ^ r64(SECRET, 64)) }
+    if n <= 3 { return avalanche64(few_bytes(d) ^ r32(SECRET, 0) ^ r32(SECRET, 4)) }
+    if n <= 8 {
+        let x = (r32(d, n - 4) | (r32(d, 0) << 32)) ^ r64(SECRET, 8) ^ r64(SECRET, 16)
+        let h = (x ^ rotl(x, 49) ^ rotl(x, 24)) * MX2
+        h = (h ^ ((h >> 35) + n)) * MX2
+        return h ^ (h >> 28)
+    }
+    if n <= 16 {
+        let low = r64(d, 0) ^ r64(SECRET, 24) ^ r64(SECRET, 32)
+        let high = r64(d, n - 8) ^ r64(SECRET, 40) ^ r64(SECRET, 48)
+        return avalanche3(n + swap64(low) + high + fold(low, high))
+    }
+    let h = n * P64_1
+    if n <= 128 {
+        for i in 0..(n - 1) / 32 + 1 { h += mix16(d, i * 16, i * 32) + mix16(d, n - 16 * (i + 1), i * 32 + 16) }
+        return avalanche3(h)
+    }
+    if n <= 240 {
+        for i in 0u64..8 { h += mix16(d, i * 16, i * 16) }
+        h = avalanche3(h)
+        for i in 8..n / 16 { h += mix16(d, i * 16, (i - 8) * 16 + 3) }
+        return avalanche3(h + mix16(d, n - 16, 119))
+    }
+    merged(lanes(d), 11, h)
+}
+
+@overflow(wrap)
+priv fn mix32(h: Wide128, d: [u8], a: u64, b: u64, s: u64) -> Wide128 {
+    Wide128 { low: (h.low + mix16(d, a, s)) ^ (r64(d, b) + r64(d, b + 8)), high: (h.high + mix16(d, b, s + 16)) ^ (r64(d, a) + r64(d, a + 8)) }
+}
+
+@overflow(wrap)
+priv fn end128(h: Wide128, n: u64) -> Wide128 {
+    Wide128 { low: avalanche3(h.low + h.high), high: 0 - avalanche3(h.low * P64_1 + h.high * P64_4 + n * P64_2) }
+}
+
+@overflow(wrap)
+pub fn xxh128(d: [u8]) -> Wide128 {
+    let n = d.len
+    if n == 0 { return Wide128 { low: avalanche64(r64(SECRET, 64) ^ r64(SECRET, 72)), high: avalanche64(r64(SECRET, 80) ^ r64(SECRET, 88)) } }
+    if n <= 3 {
+        let a = few_bytes(d)
+        let s = swap64(a) >> 32
+        let b = ((s << 13) | (s >> 19)) & LOW
+        return Wide128 { low: avalanche64(a ^ r32(SECRET, 0) ^ r32(SECRET, 4)), high: avalanche64(b ^ r32(SECRET, 8) ^ r32(SECRET, 12)) }
+    }
+    if n <= 8 {
+        let x = (r32(d, 0) | (r32(d, n - 4) << 32)) ^ r64(SECRET, 16) ^ r64(SECRET, 24)
+        let k = P64_1 + (n << 2)
+        let low = x * k
+        let high = std.u64.mul_hi(x, k) + (low << 1)
+        low = low ^ (high >> 3)
+        low = (low ^ (low >> 35)) * MX2
+        return Wide128 { low: low ^ (low >> 28), high: avalanche3(high) }
+    }
+    if n <= 16 {
+        let b = r64(d, n - 8)
+        let x = r64(d, 0) ^ b ^ r64(SECRET, 32) ^ r64(SECRET, 40)
+        b = b ^ r64(SECRET, 48) ^ r64(SECRET, 56)
+        let high = std.u64.mul_hi(x, P64_1) + b + (b & LOW) * (P32_2 - 1)
+        let low = (x * P64_1 + ((n - 1) << 54)) ^ swap64(high)
+        return Wide128 { low: avalanche3(low * P64_2), high: avalanche3(std.u64.mul_hi(low, P64_2) + high * P64_2) }
+    }
+    let h = Wide128 { low: n * P64_1, high: 0 }
+    if n <= 128 {
+        let i = (n - 1) / 32 + 1
+        while i > 0 { i -= 1; h = mix32(h, d, i * 16, n - 16 * (i + 1), i * 32) }
+        return end128(h, n)
+    }
+    if n <= 240 {
+        for i in 0u64..4 { h = mix32(h, d, i * 32, i * 32 + 16, i * 32) }
+        h = Wide128 { low: avalanche3(h.low), high: avalanche3(h.high) }
+        for i in 4..n / 32 { h = mix32(h, d, i * 32, i * 32 + 16, (i - 4) * 32 + 3) }
+        return end128(mix32(h, d, n - 16, n - 32, 103), n)
+    }
+    let acc = lanes(d)
+    Wide128 { low: merged(acc, 11, h.low), high: merged(acc, 117, (n * P64_2) ^ 0xffffffffffffffff) }
+}

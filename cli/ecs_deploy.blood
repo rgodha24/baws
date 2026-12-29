@@ -1,0 +1,158 @@
+/// `aws ecs deploy`: a new task definition, brought to a service through CodeDeploy.
+namespace aws
+
+/// What Python says of the first bytes that aren't UTF-8.
+priv fn undecodable(b: Vec<u8>) -> str {
+    let i: u64 = 0
+    let hex = "0123456789abcdef"
+    while i < b.len() {
+        let c = b[i]
+        if c < 0x80 { i += 1; continue }
+        let more: u64 = if c >= 0xc2 && c <= 0xdf { 1 } else if c >= 0xe0 && c <= 0xef { 2 } else if c >= 0xf0 && c <= 0xf4 { 3 } else { 0 }
+        let one = "byte 0x${hex[(c >> 4).to_u64()..(c >> 4).to_u64() + 1]}${hex[(c & 15).to_u64()..(c & 15).to_u64() + 1]} in position $i"
+        if more == 0 { return "'utf-8' codec can't decode $one: invalid start byte" }
+        for k in 1..more + 1 {
+            let spot = if k == 1 { one.clone() } else { "bytes in position $i-${i + k - 1}" }
+            if i + k >= b.len() { return "'utf-8' codec can't decode $spot: unexpected end of data" }
+            let n = b[i + k]
+            let low: u8 = if k > 1 { 0x80 } else if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 }
+            let high: u8 = if k > 1 { 0xbf } else if c == 0xed { 0x9f } else if c == 0xf4 { 0x8f } else { 0xbf }
+            if n < low || n > high { return "'utf-8' codec can't decode $spot: invalid continuation byte" }
+        }
+        i += more + 1
+    }
+    ""
+}
+
+priv fn deploy_source(path: str) -> str needs { World } fails { Stop } {
+    let at = expand_path(path)
+    let data = try { std.sys.Fs.read(at)? } catch { std.sys.IoError { kind, .. } => fail general("Unable to load file at $path: ${os_error(kind)}: ${py_repr(at)}") }
+    let why = undecodable(data)
+    if why != "" { fail general("Unable to load file at $path: $why") }
+    std.text.from_utf8_lossy(data).replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// [[parse_yaml]] refuses numbers with a point, and every appspec begins with `version: 0.0`.
+priv fn spec_yaml(text: str) -> V fails { BadYaml } {
+    let lines: Vec<str> = []
+    let key: str = ""
+    for l in (if text.starts_with("\u{feff}") { "${text[3..]}" } else { text.clone() }).split("\n") {
+        if l.len() > 8 && std.text.lower(l[..8]) == "version:" && l.byte(8) == ' ' && l[8..l.find(" #") ?? l.len()].trim() == "0.0" { key = "${l[..7]}"; lines.push("$key: '0.0'") } else { lines.push(l.clone()) }
+    }
+    let v = parse_yaml(std.text.join(lines, "\n"))?
+    match v { .Map(d) => { let out = d.clone(); if key != "" { out.set(key, .Float(0.0)) }; .Map(out) }, _ => v }
+}
+
+/// Calls for a step of the deployment, which its failure is named after.
+priv fn step(mut c: Client, name: str, ask: Dict, action: str) -> V needs { World } fails { Stop } {
+    match move c.ask(c.op_named(name), .Map(ask.clone()), .None)? { .Ok(v) => v, .Err(f) => fail general("Failed to $action:\n${f.line(name)}") }
+}
+
+/// The key that is `key` in whatever case.
+priv fn required_key(owner: str, v: V, key: str) -> str fails { Stop } {
+    match v {
+        .Null => {}
+        .Map(d) => { for k in d.keys { if std.text.lower(k) == std.text.lower(key) { return k.clone() } } }
+        _ => fail general("'${plain_type(v)}' object has no attribute 'keys'")
+    }
+    fail general("Resource '$owner' must include property '$key'")
+}
+
+/// One of the `resources`, with the task definition it is to run.
+priv fn with_task(resource: V, arn: str) -> V fails { Stop } {
+    match resource {
+        .Map(d) => {
+            let out = d.clone()
+            for i in 0..d.len() {
+                let inside = required_key(d.keys[i], d.values[i], "properties")?
+                let props = d.values[i].copy_of(inside)
+                let key = required_key(inside, props, "taskDefinition")?
+                let .Map(kept) = props else { continue }
+                kept.set(key, text_of(arn))
+                let .Map(own) = d.values[i] else { continue }
+                let changed = own.clone()
+                changed.set(inside, .Map(kept))
+                out.set(d.keys[i], .Map(changed))
+            }
+            .Map(out)
+        }
+        .Str(s) => if s == "" { resource.clone() } else { fail general("string indices must be integers, not 'str'") }
+        .List(l) => if l.len() == 0 { resource.clone() } else { fail general("list indices must be integers or slices, not ${plain_type(l[0])}") }
+        v => fail general("'${plain_type(v)}' object is not iterable")
+    }
+}
+
+/// The appspec for the new task definition.
+priv fn updated_spec(spec: V, arn: str) -> V fails { Stop } {
+    let key = required_key("codedeploy-appspec", spec, "resources")?
+    let out: Vec<V> = []
+    match spec.copy_of(key) {
+        .List(l) => for r in l { out.push(with_task(r, arn)?) }
+        // What iterating over these gives is text.
+        .Map(d) => for k in d.keys { out.push(with_task(text_of(k), arn)?) }
+        .Str(s) => if s != "" { out.push(with_task(.Str(s), arn)?) }
+        v => fail general("'${plain_type(v)}' object is not iterable")
+    }
+    let d = match spec { .Map(m) => m.clone(), _ => Dict.new() }
+    d.set(key, .List(out))
+    .Map(d)
+}
+
+/// The first 46 characters.
+priv fn short_name(s: str) -> str { let all = letters(s); let out: str = ""; for i in 0..std.num.min(all.len(), 46u64) { out.push(all[i]) }; out }
+
+priv fn minutes_in(v: V, key: str) -> i64 fails { Stop } { std.num.parse_i64(py_str(v.need_key(key)?)) ?? 0 }
+
+pub fn ecs_deploy(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let text = deploy_source(a.text("task_definition") ?? "")?
+    let task = try { parse_json(text)? } catch { BadJson { message } => fail general(message) }
+    let spec_text = deploy_source(a.text("codedeploy_appspec") ?? "")?
+    let read = try parse_json(spec_text)
+    let spec = match read { .Ok(v) => v.clone(), .Err(_) => try { spec_yaml(spec_text)? } catch { BadYaml { line, what } => fail unsupported("The YAML of line $line of the appspec ($what)").lacks(.Late) } }
+
+    let c = client_for(root, service, top)?
+    let name = a.text("service") ?? ""
+    let cluster = a.text("cluster") ?? "default"
+    let found = step(mut c, "DescribeServices", dict_of([("cluster", text_of(cluster)), ("services", .List([text_of(name)]))]), "describe ECS service")?.need_list("services")?
+    if found.len() == 0 { fail general("Service '$name' not found in cluster '$cluster'") }
+    let cluster_arn = py_str(found[0].need_key("clusterArn")?)
+    let parts = cluster_arn.split("/")
+    if parts.len() < 2 { fail general("list index out of range") }
+    let cluster_name = parts[1].clone()
+    let service_arn = py_str(found[0].need_key("serviceArn")?)
+    let service_name = py_str(found[0].need_key("serviceName")?)
+    let suffix = "${short_name(cluster_name)}-${short_name(service_name)}"
+    let app = a.text("codedeploy_application") ?? "AppECS-$suffix"
+    let group = a.text("codedeploy_deployment_group") ?? "DgpECS-$suffix"
+
+    let d = side_client(root, "deploy", top, top.s.region_or_own()?)?
+    let about = step(mut d, "GetApplication", dict_of([("applicationName", text_of(app))]), "describe Code Deploy application")?
+    let info = step(mut d, "GetDeploymentGroup", dict_of([("applicationName", text_of(app)), ("deploymentGroupName", text_of(group))]), "describe Code Deploy deployment group")?
+    if py_str(about.need_key("application")?.need_key("computePlatform")?) != "ECS" { fail general("Application '$app' must support 'ECS' compute platform") }
+    let own = info.need_key("deploymentGroupInfo")?
+    if py_str(own.need_key("computePlatform")?) != "ECS" { fail general("Deployment Group '$group' must support 'ECS' compute platform") }
+    for t in own.need_list("ecsServices")? {
+        let s = py_str(t.need_key("serviceName")?)
+        if s != service_name && s != service_arn { fail general("deployment group '$group' does not target ECS service '$service_name'") }
+        let k = py_str(t.need_key("clusterName")?)
+        if k != cluster_name && k != cluster_arn { fail general("deployment group '$group' does not target ECS cluster '$cluster_name'") }
+    }
+    let blue = own.need_key("blueGreenDeploymentConfiguration")?
+    let wait = minutes_in(blue.need_key("deploymentReadyOption")?, "waitTimeInMinutes")? + minutes_in(blue.need_key("terminateBlueInstancesOnDeploymentSuccess")?, "terminationWaitTimeInMinutes")? + 10
+    wait = std.num.max(std.num.min(wait, 360i64), 30i64)
+
+    let .Map(given) = task else { fail general("botocore.client.ClientCreator._create_api_method.<locals>._api_call() argument after ** must be a mapping, not ${plain_type(task)}") }
+    let arn = py_str(step(mut c, "RegisterTaskDefinition", given, "register ECS task definition")?.need_key("taskDefinition")?.need_key("taskDefinitionArn")?)
+    print("Successfully registered new ECS task definition $arn\n")
+
+    let content = json_text(updated_spec(spec, arn)?, Style {})
+    let body = dict_of([("content", text_of(content)), ("sha256", .Str(hex_sha256(std.bytes.of_str(content))))])
+    let revision = dict_of([("revisionType", .Str("AppSpecContent")), ("appSpecContent", .Map(body))])
+    let id = py_str(step(mut d, "CreateDeployment", dict_of([("applicationName", text_of(app)), ("deploymentGroupName", text_of(group)), ("revision", .Map(revision))]), "create deployment")?.need_key("deploymentId")?)
+    print("Successfully created deployment $id\n")
+    print("Waiting for $id to succeed (will wait up to $wait minutes)...\n")
+    let op = d.op_named("GetDeployment")
+    let _ = wait_for(mut d, op, .Map(dict_of([("deploymentId", text_of(id))])), "deployment-successful", .Some(wait * 4))?
+    print("Successfully deployed $arn to service '$service_name'\n")
+    0
+}

@@ -12,7 +12,7 @@ priv fn since_ms(text: str) -> i64 needs { std.sys.Clock } fails { Stop } {
             return std.sys.Clock.wall().ns / 1000000 - back * unit * 1000
         }
     }
-    let .Some(w) = when_of(text_of(text)) else { fail general("Invalid timestamp \"$text\": ${if text == "" { "String does not contain a date: " } else { "Unknown string format: $text" }}") }
+    let .Some(w) = when_of(text_of(text)) else { fail general("Invalid timestamp \"$text\": ${if text == "" { "String does not contain a date: " } else { "Unknown string format: $text" }}").lacks(.Late) }
     w.epoch() * 1000 + (w.micros / 1000).to_i64()
 }
 
@@ -20,7 +20,10 @@ priv struct Paint { on: bool }
 
 priv fn Paint.of(p: Paint, code: str, text: str) -> str { if p.on { "\x1b[${code}m$text\x1b[0m" } else { text.clone() } }
 
-priv fn show_event(e: V, how: str, p: Paint) needs { World } {
+/// What Python says as it ends, once nobody reads its output any more.
+pub const UNREAD: str = "Exception ignored while flushing sys.stdout:\nBrokenPipeError: [Errno 32] Broken pipe\n"
+
+priv fn show_event(e: V, how: str, p: Paint) needs { World } fails { Stop } {
     let ms = std.num.parse_i64(py_str(e.copy_of("timestamp"))) ?? 0
     let seconds = ms / 1000
     let part = ms % 1000
@@ -32,7 +35,7 @@ priv fn show_event(e: V, how: str, p: Paint) needs { World } {
         if how == "json" { if (try parse_json(text)).ok() is .Some(v) { text = "\n${json_text(v, Style { indent: 4 })}" } }
         "${p.of("32", "$day$fine+00:00")} ${p.of("36", e.str_of("logStreamName"))} $text"
     }
-    print("${std.text.trim_end(line)}\n")
+    if (try std.sys.Stdio.write_out(std.bytes.of_str("${std.text.trim_end(line)}\n"))) is .Err(_) { fail silent(120, "\naws: [ERROR]: [Errno 32] Broken pipe\n$UNREAD") }
 }
 
 pub fn logs_tail(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
@@ -50,7 +53,7 @@ pub fn logs_tail(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { Wor
     let op = c.op_named("FilterLogEvents")
     if !a.is("follow") {
         let w = Walk.open(move c, op, ask, Dict.new())?
-        while w.next()? is .Some(page) { if page.copy_of("events") is .List(l) { for e in l { show_event(e, how, p) } } }
+        while w.next()? is .Some(page) { if page.copy_of("events") is .List(l) { for e in l { show_event(e, how, p)? } } }
         if p.on && tty { print("\x1b[0m") }
         return 0
     }
@@ -73,7 +76,7 @@ priv fn follow(mut c: Client, op: Op, ask: Dict, how: str, p: Paint, watch: view
                 let key = (py_str(e.copy_of("timestamp")), e.str_of("eventId"))
                 if seen.contains(key) { continue }
                 seen.push(key)
-                show_event(e, how, p)
+                if (try show_event(e, how, p)) is .Err(s) { return .Err(s) }
             }
         }
         let newest: Option<i64> = .None

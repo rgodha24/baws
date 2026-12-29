@@ -1,0 +1,97 @@
+/// The commands of ecs, deploy, lightsail, servicecatalog, configservice and gamelift: which there are, and what runs each.
+namespace aws
+
+pub fn ecs_has(command: str) -> bool {
+    match command {
+        "ecs deploy" | "ecs monitor-express-gateway-service" | "deploy push" | "deploy register" | "deploy deregister" | "deploy install"
+        | "deploy uninstall" | "lightsail push-container-image" | "servicecatalog generate product" | "servicecatalog generate provisioning-artifact"
+        | "configservice subscribe" | "configservice get-status" | "gamelift upload-build" | "gamelift get-game-session-log" => true
+        _ => false
+    }
+}
+
+pub fn ecs_run(root: Table, service: u64, a: Asks, mut top: Top) -> u8 needs { World } fails { Stop } {
+    match a.command {
+        "ecs deploy" => ecs_deploy(root, service, a, top)?
+        "ecs monitor-express-gateway-service" => ecs_monitor(root, service, a, top)?
+        "deploy push" => deploy_push(root, service, a, top)?
+        "deploy register" => deploy_register(root, service, a, top)?
+        "deploy deregister" => deploy_deregister(root, service, a, top)?
+        "deploy install" => deploy_install(root, a, top)?
+        "deploy uninstall" => deploy_uninstall(top)?
+        "lightsail push-container-image" => push_container_image(root, a, top)?
+        "servicecatalog generate product" | "servicecatalog generate provisioning-artifact" => catalog_generate(root, service, a, top)?
+        "configservice subscribe" => config_subscribe(root, service, a, top)?
+        "configservice get-status" => config_status(root, service, top)?
+        "gamelift upload-build" => upload_build(root, service, a, top)?
+        "gamelift get-game-session-log" => session_log(root, service, a, top)?
+        _ => fail unsupported("The command ${a.command}")
+    }
+}
+
+/// `create_client(name, region_name=...)`: `--endpoint-url` is not for this client.
+pub fn side_client(root: Table, name: str, top: Top, place: Option<str>) -> Client needs { World } fails { Stop } {
+    let g = top.g.clone()
+    g.endpoint = .None
+    let lender = if g.sign { find_lender(top.s, g)? } else { Lender.none() }
+    Client.open(root, service_number(root, name) ?? 0, top.s, g, place.clone(), move lender)?
+}
+
+/// `v[key]`.
+pub fn V.need_key(v: V, key: str) -> V fails { Stop } { match v.get(key) { .Some(x) => x.to_owned(), .None => fail general("'$key'") } }
+
+/// `v[key]`, for the items of a list.
+pub fn V.need_list(v: V, key: str) -> Vec<V> fails { Stop } { match v.need_key(key)? { .List(l) => l.clone(), _ => [] } }
+
+pub fn dict_of(pairs: Vec<(str, V)>) -> Dict {
+    let d = Dict.new()
+    for p in pairs { d.push(p.0, p.1.clone()) }
+    d
+}
+
+/// What `subprocess` says of a program that ended, when that wasn't well.
+pub fn run_wrong(words: Vec<str>, status: std.sys.Exit) -> Option<str> {
+    let all: Vec<V> = []
+    for w in words { all.push(text_of(w)) }
+    let said = "Command '${py_show(.List(all))}'"
+    match status {
+        .Code { code: 0 } => .None
+        .Code { code } => .Some("$said returned non-zero exit status $code.")
+        .Signal { number } => {
+            let name = match number { 1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 4 => "SIGILL", 6 => "SIGABRT", 7 => "SIGBUS", 8 => "SIGFPE", 9 => "SIGKILL", 11 => "SIGSEGV", 13 => "SIGPIPE", 14 => "SIGALRM", 15 => "SIGTERM", _ => "" }
+            .Some(if name == "" { "$said died with unknown signal $number." } else { "$said died with <Signals.$name: $number>." })
+        }
+        _ => .Some("$said did not end as it should.")
+    }
+}
+
+/// Files below `dir`, as `os.walk` finds them but by name, with `dir` as it was given in front.
+pub fn walk_files(dir: str, no_hidden: bool, mut out: Vec<str>) needs { std.sys.Fs } fails { Stop } {
+    // `os.walk` says nothing of what it can't list.
+    let all = try { std.sys.Fs.list_lossless(dir)? } catch { _ => return }
+    if all.invalid.len() > 0 { fail unsupported("A file name in $dir that is not UTF-8") }
+    let below: Vec<str> = []
+    for e in all.entries {
+        if no_hidden && e.name.starts_with(".") { continue }
+        let path = join_path(dir, e.name)
+        if e.kind == .Dir { below.push(path) } else if !(e.kind == .Symlink && is_dir(path)) { out.push(path) }
+    }
+    for d in below { walk_files(d, no_hidden, mut out)? }
+}
+
+/// `ZipFile.write(path, name)`.
+pub fn zip_entry(path: str, name: str) -> ZipEntry needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let (s, data) = try { (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?, std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+    let at = civil((when_epoch((s.modified.ns / 1_000_000_000).to_f64()) ?? fail general("year is out of range")).wall)
+    if at.year < 1980 { fail general("ZIP does not support timestamps before 1980") }
+    let own = name.clone()
+    while own.starts_with("/") { own = "${own[1..]}" }
+    ZipEntry { name: own, data, mode: s.mode.to_u32(), year: at.year.to_u64(), month: at.month.to_u64(), day: at.day.to_u64(), hour: at.hour.to_u64(), minute: at.minute.to_u64(), second: at.second.to_u64() }
+}
+
+/// Refuses what would need an archive with 64-bit sizes.
+pub fn check_zip_size(files: Vec<str>) needs { std.sys.Fs } fails { Stop } {
+    let size: u64 = 0
+    for f in files { match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f)) { .Ok(s) => { size += s.len + 200 + 2 * f.len() }, .Err(_) => {} } }
+    if size > 4_000_000_000 || files.len() > 65000 { fail unsupported("An archive of ${files.len()} files and $size bytes") }
+}

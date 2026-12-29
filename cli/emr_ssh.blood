@@ -1,0 +1,163 @@
+/// `aws emr ssh`, `socks`, `put` and `get`, which run the programs of SSH or PuTTY.
+namespace aws
+
+/// What is printed. Where nobody looks on, all of it is written once the command ends, as Python does.
+priv struct EmrSaid { live: bool, held: str = "" }
+
+priv fn EmrSaid.line(mut s: EmrSaid, text: str) needs { std.sys.Stdio } { if s.live { print("$text\n") } else { s.held.push("$text\n") } }
+
+/// `emrutils.which`: whether a program is on the `PATH`.
+priv fn emr_on_path(name: str) -> bool needs { Vars, std.sys.Fs } fails { Stop } {
+    let .Some(path) = Vars.var("PATH") else { fail general("'PATH'") }
+    for dir in path.split(":") {
+        let s = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(join_path(emr_unquoted(dir), name)))? } catch { _ => continue }
+        if s.kind == .File && s.mode & 0o111 != 0 { return true }
+    }
+    false
+}
+
+priv fn emr_unquoted(s: str) -> str {
+    let (from, to) = (0u64, s.len())
+    while from < to && s.byte(from) == '"' { from += 1 }
+    while to > from && s.byte(to - 1) == '"' { to -= 1 }
+    "${s[from..to]}"
+}
+
+/// `NamedTemporaryFile(delete=False)`, which nothing is written to.
+priv fn emr_spare_file() -> str needs { World } fails { Stop } {
+    let dirs: Vec<str> = []
+    for key in ["TMPDIR", "TEMP", "TMP"] { if Vars.var(key) is .Some(d) { if d != "" { dirs.push(abs_path(d)) } } }
+    for d in ["/tmp", "/var/tmp", "/usr/tmp"] { dirs.push(d.clone()) }
+    dirs.push(here())
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789_"
+    for d in dirs {
+        let name: str = "tmp"
+        for b in std.sys.Random.bytes(8) ?? [] { let i = b.to_u64() % letters.len(); name.push(letters[i..i + 1]) }
+        let path = join_path(d, name)
+        let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)? } catch { _ => continue }
+        let _ = try std.sys.Fs.close(move fd)
+        return path
+    }
+    fail general("[Errno 2] No usable temporary directory found in ${py_show(emr_strs(dirs))}")
+}
+
+/// Runs a program and gives its status as Python has it. `.None` once somebody pressed ctrl-c.
+priv fn emr_run_program(words: Vec<str>, watch: view Option<std.sys.SignalWatcher>) -> Option<u8> needs { World } fails { Stop } {
+    let cmd = std.sys.command(words[0])
+    for w in words[1..] { std.sys.arg(mut cmd, w) }
+    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, how)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(words[0])}") }
+    let ended: Option<std.sys.Exit> = .None
+    let stopped = false
+    while ended.is_none() {
+        ended = child.wait_within(if stopped { 250_000_000 } else { 100_000_000 }) ?? .Some(.Unknown)
+        if stopped { break }
+        if watch is .Some(w) { if (std.sys.Signals.try_recv(w) ?? .None).is_some() { stopped = true } }
+    }
+    if ended.is_none() { let _ = try std.sys.Process.kill(child.pid().to_u64(), 9) }
+    let status = child.wait() ?? .Unknown
+    if stopped { return .None }
+    .Some(match status { .Code { code } => code, .Signal { number } => (256 - number.to_u64()).to_u8(), _ => 255 })
+}
+
+/// The `-o` options of `ssh` and `scp`.
+priv fn emr_ssh_options(given: Vec<str>) -> Vec<str> needs { World } {
+    let all: Vec<str> = []
+    let own = false
+    for g in given { if std.text.lower(g).starts_with("stricthostkeychecking=") { own = true } }
+    if !own {
+        let ask = std.sys.command("ssh")
+        for w in ["-G", "-o", "StrictHostKeyChecking=accept-new", "localhost"] { std.sys.arg(mut ask, w) }
+        let known = match try std.sys.Process.run_status(ask) { .Ok(o) => o.status is .Code { code } && code == 0, .Err(_) => false }
+        if !known { warn("WARNING: Your OpenSSH version does not support StrictHostKeyChecking=accept-new (requires OpenSSH 7.6+). Falling back to StrictHostKeyChecking=no. Upgrade to OpenSSH 7.6+ for improved security.\n") }
+        all.push("StrictHostKeyChecking=${if known { "accept-new" } else { "no" }}")
+    }
+    for g in given { all.push(g.clone()) }
+    let out: Vec<str> = []
+    for o in all { out.push("-o"); out.push(o.clone()) }
+    out
+}
+
+/// The name of the machine to reach, once the cluster runs.
+priv fn emr_master_of(mut c: Client, id: V, mut said: EmrSaid, watch: view Option<std.sys.SignalWatcher>) -> Option<str> needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("ClusterId", id.clone())
+    let op = c.op_named("DescribeCluster")
+    let now: V = c.must(op, .Map(ask.clone()), .None)?
+    for key in ["Cluster", "Status", "State"] { if now.get(key).is_none() { fail general("'$key'") }; now = now.copy_of(key) }
+    let state = py_str(now)
+    if state.starts_with("TERMINAT") { fail general("Cluster terminating or already terminated.") }
+    if state == "STARTING" || state == "BOOTSTRAPPING" { said.line("Waiting for the cluster to start.") }
+    let code = try { wait_or_stop(mut c, op, .Map(ask.clone()), "cluster-running", watch)? } catch { s => {
+        if s.text.starts_with("Waiter ") { fail general("Cannot get DNS of master node on the cluster.  Please try again after some time.") }
+        fail s.clone()
+    } }
+    if code != 0 { return .None }
+    let found = c.must(op, .Map(ask), .None)?.copy_of("Cluster")
+    if found.get("MasterPublicDnsName").is_none() { fail general("'MasterPublicDnsName'") }
+    .Some(found.str_of("MasterPublicDnsName"))
+}
+
+pub fn emr_reach(root: Table, service: u64, kind: str, v: Dict, top: Top) -> u8 needs { World } fails { Stop } {
+    let said = EmrSaid { live: std.sys.Stdio.is_tty(1) }
+    let watch = (try std.sys.Signals.open([.Int])).ok()
+    let r = try emr_reached(root, service, kind, v, top, mut said, watch)
+    if move watch is .Some(w) { let _ = try w.close() }
+    print(said.held)
+    r?
+}
+
+priv fn emr_reached(root: Table, service: u64, kind: str, v: Dict, top: Top, mut said: EmrSaid, watch: view Option<std.sys.SignalWatcher>) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let host = emr_master_of(mut c, v.copy_of("cluster_id"), mut said, watch)?
+    let code: Option<u8> = match host { .Some(name) => emr_connect(kind, "hadoop@$name", v, mut said, watch)?, .None => .None }
+    if code is .Some(n) { return n }
+    if kind == "socks" { said.line("Disabling Socks Tunnel."); return 0 }
+    said.line("")
+    fail silent(130, "")
+}
+
+priv fn emr_connect(kind: str, whom: str, v: Dict, mut said: EmrSaid, watch: view Option<std.sys.SignalWatcher>) -> Option<u8> needs { World } fails { Stop } {
+    let copies = kind == "put" || kind == "get"
+    let (open, putty): (str, str) = if copies { ("scp", "pscp") } else { ("ssh", "putty") }
+    let key = py_str(v.copy_of("key_pair_file"))
+    let has_open = emr_on_path(open)? || emr_on_path("$open.exe")?
+    if !has_open {
+        if !emr_on_path("$putty.exe")? { fail general(if copies { "SCP or Pscp not available. Please refer to the documentation at http://docs.aws.amazon.com/ElasticMapReduce/latest/DeveloperGuide/EMR_SetUp_SSH.html. " } else { "SSH or Putty not available. Please refer to the documentation at http://docs.aws.amazon.com/ElasticMapReduce/latest/DeveloperGuide/EMR_SetUp_SSH.html." }) }
+        if !key.ends_with("ppk") { fail bad_params("Key file file format is incorrect. Putty expects a ppk file. Please refer to documentation at http://docs.aws.amazon.com/ElasticMapReduce/latest/DeveloperGuide/EMR_SetUp_SSH.html. ") }
+    }
+    let spare = if copies { "" } else { emr_spare_file()? }
+    let extra: Vec<str> = []
+    if v.copy_of("ssh_options") is .List(l) { for x in l { extra.push(py_str(x)) } }
+    let words: Vec<str> = [if has_open { open } else { putty }]
+    if copies { if !has_open { words.push("-scp") }; words.push("-r") } else if !has_open { words.push("-ssh") }
+    if has_open {
+        for o in emr_ssh_options(extra) { words.push(o.clone()) }
+        if !copies { words.push("-o"); words.push("ServerAliveInterval=10") }
+        if kind == "socks" { words.push("-ND"); words.push("8157") }
+    } else if extra.len() > 0 { warn("WARNING: --ssh-options is only supported with OpenSSH. Options are ignored when using PuTTY/pscp.\n") }
+    words.push("-i")
+    words.push(key)
+    let from = match v.copy_of("src") { .Null => "", s => py_str(s) }
+    let to = match v.copy_of("dest") { .Null => "", s => py_str(s) }
+    if to == "" { to = "${from[(match try from.rfind("/") { .Ok(i) => i + 1, .Err(_) => 0 })..]}" }
+    match kind {
+        "put" => { words.push(from); words.push("$whom:$to") }
+        "get" => { words.push("$whom:$from"); words.push(to) }
+        _ => words.push(whom.clone())
+    }
+    if kind == "socks" && !has_open { for w in ["-N", "-D", "8157"] { words.push(w.clone()) } }
+    if kind == "ssh" {
+        words.push("-t")
+        let line = match v.copy_of("command") { .Null => "", s => py_str(s) }
+        if line != "" {
+            // Python can't write the text to its file, and that is where it ends.
+            if !has_open { fail general("a bytes-like object is required, not 'str'") }
+            words.push(line)
+        }
+    }
+    said.line(std.text.join(words, " "))
+    let code = emr_run_program(words, watch)?
+    if kind == "ssh" && code.is_some() { let _ = try std.sys.Fs.remove(spare) }
+    code
+}

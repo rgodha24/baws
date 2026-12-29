@@ -24,9 +24,17 @@ pub struct Board {
     /// Bytes a second, where there is a limit.
     limit: Option<u64> = .None
     paced: u64 = 0
+    /// Files that were there already.
+    skipped: u64 = 0
+    /// Seconds from one line of progress to the next, and when the last one was.
+    every: f64 = 0.0
+    shown: i64 = 0
+    first: bool = true
+    /// Whether each of them stays, on a line of its own.
+    stay: bool = false
 }
 
-pub fn Board.new(how: u64, limit: Option<u64>) -> Board { Board { how, limit } }
+pub fn Board.new(how: u64, limit: Option<u64>, every: f64, stay: bool) -> Board needs { std.sys.Clock } { Board { how, limit, every, stay, shown: std.sys.Clock.wall().ns } }
 
 /// A size as people say it.
 pub fn human_size(value: f64) -> str {
@@ -48,24 +56,33 @@ priv fn Board.total(b: Board, text: str) -> str { if b.final() { text.clone() } 
 
 priv fn Board.final(b: Board) -> bool { match b.all { .Some(n) => n == b.files_expected, .None => false } }
 
-priv fn Board.left(b: Board) -> bool { !b.final() || b.files_done != b.files_expected }
+priv fn Board.left(b: Board) -> bool { !b.final() || b.files_done + b.skipped != b.files_expected }
 
 /// Pads a line over the progress that it takes the place of.
 priv fn Board.over(b: Board, text: str) -> str { let n = char_count(text); let out = text.clone(); while n < b.length { out.push(" "); n += 1 }; out }
 
-priv fn Board.show(mut b: Board) needs { std.sys.Stdio } {
+/// Whether progress is to be shown again by now.
+priv fn Board.due(mut b: Board) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    if !b.first && b.every != 0.0 && (now - b.shown).to_f64() / 1000000000.0 < b.every { return false }
+    b.shown = now
+    b.first = false
+    true
+}
+
+priv fn Board.show(mut b: Board) needs { std.sys.Clock, std.sys.Stdio } {
     if b.how != LOUD { return }
-    let left = b.total("${b.files_expected.to_i64() - b.files_done.to_i64()}")
+    let left = b.total("${b.files_expected.to_i64() - (b.files_done + b.skipped).to_i64()}")
     let text: str = if b.bytes_expected > 0 {
         "Completed ${human_size((b.bytes_done + b.bytes_failed).to_f64())}/${b.total(human_size(b.bytes_expected.to_f64()))} (${human_size(b.speed)}/s) with $left file(s) remaining"
     } else { "Completed ${b.files_done} file(s) with $left file(s) remaining" }
     if !b.final() { text.push(" (calculating...)") }
     let line = b.over(text)
-    b.length = char_count(line)
-    print("$line\r")
+    if !b.stay { b.length = char_count(line) }
+    if b.due() { print("$line${if b.stay { "\n" } else { "\r" }}") }
 }
 
-priv fn Board.again(mut b: Board) needs { std.sys.Stdio } { b.length = 0; if b.left() { b.show() } }
+priv fn Board.again(mut b: Board) needs { std.sys.Clock, std.sys.Stdio } { b.length = 0; if b.left() { b.show() } }
 
 pub fn Board.queued(mut b: Board, size: Option<u64>) needs { std.sys.Clock } {
     if b.began.is_none() { b.began = .Some(std.sys.Clock.wall().ns) }
@@ -87,7 +104,7 @@ pub fn Board.moved(mut b: Board, bytes: i64) needs { std.sys.Clock, std.sys.Stdi
 
 priv fn where_to(src: str, dest: Option<str>) -> str { match dest { .Some(d) => "$src to $d", .None => src.clone() } }
 
-pub fn Board.done(mut b: Board, kind: str, src: str, dest: Option<str>) needs { std.sys.Stdio } {
+pub fn Board.done(mut b: Board, kind: str, src: str, dest: Option<str>) needs { std.sys.Clock, std.sys.Stdio } {
     b.files_done += 1
     if b.how >= ONLY_ERRORS { return }
     print("${b.over("$kind: ${where_to(src, dest)}")}\n")
@@ -95,7 +112,7 @@ pub fn Board.done(mut b: Board, kind: str, src: str, dest: Option<str>) needs { 
 }
 
 /// `left` is what of it was not moved.
-pub fn Board.broke(mut b: Board, kind: str, src: str, dest: Option<str>, why: str, left: i64) needs { std.sys.Stdio } {
+pub fn Board.broke(mut b: Board, kind: str, src: str, dest: Option<str>, why: str, left: i64) needs { std.sys.Clock, std.sys.Stdio } {
     b.bytes_failed += left
     b.failed += 1
     b.files_done += 1
@@ -104,11 +121,25 @@ pub fn Board.broke(mut b: Board, kind: str, src: str, dest: Option<str>, why: st
     b.again()
 }
 
-pub fn Board.warning(mut b: Board, text: str) needs { std.sys.Stdio } {
+/// [[Board.broke]] before it is known how much there is.
+pub fn Board.broke_early(mut b: Board, kind: str, src: str, dest: Option<str>, why: str, left: i64) needs { std.sys.Clock, std.sys.Stdio } {
+    let all = b.all
+    b.all = .None
+    b.broke(kind, src, dest, why, left)
+    if all is .Some(n) { b.settle(n) }
+}
+
+pub fn Board.warning(mut b: Board, text: str) needs { std.sys.Clock, std.sys.Stdio } {
     b.warned += 1
     if b.how == SILENT { return }
     warn("${b.over(text)}\n")
     b.again()
+}
+
+/// A file that was not moved, since there is one already: nothing is said of it.
+pub fn Board.skip(mut b: Board) needs { std.sys.Clock, std.sys.Stdio } {
+    b.skipped += 1
+    if b.left() { b.show() } else if b.length > 0 { print("${b.over("")}\r") }
 }
 
 /// What ends all of it.
@@ -117,7 +148,7 @@ pub fn Board.fatal(mut b: Board, why: str) needs { std.sys.Stdio } {
     if b.how != SILENT { warn("${b.over("fatal error: $why")}\n") }
 }
 
-pub fn Board.dry(b: Board, kind: str, src: str, dest: Option<str>) needs { std.sys.Stdio } { if b.how != SILENT { print("(dryrun) $kind: ${where_to(src, dest)}\n") } }
+pub fn Board.dry(b: Board, kind: str, src: str, dest: Option<str>) needs { std.sys.Stdio } { if b.how != SILENT { print("${b.over("(dryrun) $kind: ${where_to(src, dest)}")}\n") } }
 
 /// How long to wait before that many bytes more, in milliseconds.
 pub fn Board.pace(mut b: Board, bytes: u64) -> i64 needs { std.sys.Clock } {

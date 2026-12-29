@@ -1,7 +1,7 @@
 /// YAML as libyaml writes it for `ruamel.yaml`'s safe dumper, which the reference prints with.
 namespace aws
 
-priv struct Yaml { out: str, column: u64 = 0, blank: bool = true, fresh: bool = true, in_order: bool = false }
+priv struct Yaml { out: str, column: u64 = 0, blank: bool = true, fresh: bool = true, in_order: bool = false, items: bool = false }
 
 /// One document whose keys keep the order they have.
 pub fn yaml_as_is(v: V) -> str {
@@ -9,6 +9,40 @@ pub fn yaml_as_is(v: V) -> str {
     y.block(v, 0, false)
     if !y.out.ends_with("\n") { y.out.push("\n") }
     y.out
+}
+
+/// One document with values of a table: numbers are `Decimal`s, bytes are on one line, and a map that is ordered is a set.
+pub fn yaml_of_items(v: V) -> str {
+    let y = Yaml { out: "", items: true }
+    y.block(v, 0, false)
+    if !y.out.ends_with("\n") { y.out.push("\n") }
+    y.out
+}
+
+/// A `Decimal`: its tag shows where the text alone says something else.
+priv fn yaml_decimal(text: str) -> str {
+    let body = if text.starts_with("-") { "${text[1..]}" } else { text.clone() }
+    if Decimal.read(text) is .Some(d) && d.is_whole() && !is_yaml_int(body) { "!!int $text" } else if text == "NaN" { "!!float NaN" } else { text.clone() }
+}
+
+/// The members of a set, which are numbers, bytes or text by what stands with them.
+priv fn Yaml.set(mut y: Yaml, d: Dict, indent: u64) {
+    for i in 0..d.len() {
+        y.line(indent)
+        match d.values[i] {
+            .Num(_) => y.put(yaml_decimal(d.keys[i]))
+            .Bytes(_) => {
+                if d.keys[i].len() > 128 { y.put("? !!binary \"${d.keys[i]}\""); y.line(indent); y.put(": null"); continue }
+                y.put("!!binary \"${d.keys[i]}\"")
+            }
+            _ => {
+                let looks = Looks.of(d.keys[i])
+                if d.keys[i].len() > 128 || looks.lines { y.put("? "); y.scalar(d.keys[i], indent + 2, false); y.line(indent); y.put(": null"); continue }
+                y.scalar(d.keys[i], indent + 2, true)
+            }
+        }
+        y.put(": null")
+    }
 }
 
 /// One document.
@@ -46,6 +80,7 @@ priv fn Yaml.block(mut y: Yaml, v: V, indent: u64, after: bool) {
             }
         }
         .Map(d) => {
+            if y.items && d.ordered { if after { y.put(" ") }; y.put("!!set"); if d.len() == 0 { y.put(" {}") } else { y.set(d, indent) }; return }
             if d.len() == 0 { if after { y.put(" ") }; y.put("{}"); return }
             let order: Vec<u64> = []
             for i in 0..d.len() { order.push(i) }
@@ -68,6 +103,7 @@ priv fn Yaml.block(mut y: Yaml, v: V, indent: u64, after: bool) {
         .Str(s) => { if after { y.put(" ") }; y.scalar(s, indent, false) }
         .Bytes(b) => {
             if after { y.put(" ") }
+            if y.items { y.put("!!binary \"${to_base64(b)}\""); return }
             y.put("!!binary |")
             let text = to_base64(b)
             let i: u64 = 0
@@ -79,6 +115,7 @@ priv fn Yaml.block(mut y: Yaml, v: V, indent: u64, after: bool) {
                 .Null => "null"
                 .Bool(b) => if b { "true" } else { "false" }
                 .Float(f) => match py_float(f) { "nan" => ".nan", "inf" => ".inf", "-inf" => "-.inf", x => x.clone() }
+                .Num(n) => if y.items { yaml_decimal(n) } else { n.clone() }
                 _ => py_str(v)
             })
         }
@@ -88,6 +125,7 @@ priv fn Yaml.block(mut y: Yaml, v: V, indent: u64, after: bool) {
 /// What follows a `-` or a `key:`.
 priv fn Yaml.child(mut y: Yaml, v: V, indent: u64, keyed: bool) {
     if is_empty(v) { y.block(v, indent, true); return }
+    if y.items && v is .Map(d) && d.ordered { y.block(v, indent + 2, true); return }
     match v {
         // Under a key a list begins where the key does.
         .List(_) => if keyed { y.line(indent); y.block(v, indent, true) } else { y.put(" "); y.fresh = true; y.block(v, indent + 2, true) }

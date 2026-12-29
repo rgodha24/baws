@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OURS, REF = os.environ.get('OURS', ROOT + '/out/baws'), ref.find()
 HOME = tempfile.mkdtemp(prefix='help-', dir='/var/tmp')
 CAT, LESS = shutil.which('cat'), os.path.dirname(shutil.which('less') or '/')
-ENV = {'HOME': HOME, 'PATH': os.path.dirname(CAT) + ':' + os.path.dirname(shutil.which('sh')), 'PAGER': 'cat', 'AWS_EC2_METADATA_DISABLED': 'true'}
+ENV = {'HOME': HOME, 'BAWS_FALLBACK': 'off', 'PATH': os.path.dirname(CAT) + ':' + os.path.dirname(shutil.which('sh')), 'PAGER': 'cat', 'AWS_EC2_METADATA_DISABLED': 'true'}
 ODD = '''help topics|help config-vars|help s3-faq extra|help nope|help help|help topics --region x|--region x help|--output nope help|--bad help|s3 help cp|s3 help help|s3 help nope|s3 cp help help|s3 cp help x|s3 cp x help|ec2 help describe-instances
 ec2 help nope|ec2 help --bad|ec2 describe-instances help help|ec2 describe-instances help x|ec2 describe-instances --bad help|ec2 describe-instances --instance-ids help|ec2 describe-instances --dry-run help|ec2 wait help|ec2 wait help x|ec2 wait instance-running help
 ec2 wait instance-running help x|ec2 nope help|nope help|configure help|configure sso help|configure list help|configure list help x|sts get-caller-identity help --profile nope|s3 ls help --profile nope|s3 help --profile nope|ec2 help --profile nope|help --profile nope
@@ -36,8 +36,10 @@ def page(job):
 
 def both(job):
     words, env = job
-    if env and env.get('PATH'): theirs, ours = run(REF, words, {**env, 'PATH': ENV['PATH'], 'PAGER': 'nothing-here'}), run(OURS, words, env)
-    else: theirs, ours = run(REF, words, env), run(OURS, words, env)
+    # Only the reference needs groff.
+    path = {'PATH': ENV['PATH'] + ':' + ref.groff() + '/bin'}
+    if env and env.get('PATH'): theirs, ours = run(REF, words, {**env, **path, 'PAGER': 'nothing-here'}), run(OURS, words, env)
+    else: theirs, ours = run(REF, words, {**(env or {}), **path}), run(OURS, words, env)
     return theirs, ours
 
 

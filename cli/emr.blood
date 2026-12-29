@@ -1,0 +1,216 @@
+/// The commands of `aws emr` that work on a cluster there is, and what all of its commands share.
+namespace aws
+
+/// The section `emr` of the profile: what stands in for arguments that weren't given.
+priv fn emr_settings(top: Top) -> V needs { Vars } fails { Stop } { top.s.scoped()?.copy_of("emr") }
+
+/// `key in settings`, which for a text is any part of it.
+priv fn emr_holds(settings: V, key: str) -> bool { match settings { .Map(d) => d.has(key), .Str(s) => s.contains(key), _ => false } }
+
+/// Of the arguments of a command of `emr`, those the config file has. Nothing needs them on the command line.
+pub fn emr_given(command: str, top: Top) -> V needs { Vars } fails { Stop } {
+    if command != "emr" && !command.starts_with("emr ") || top.words.len() == 1 && top.words[0] == "help" { return .Null }
+    emr_settings(top)?
+}
+
+pub fn emr_gives(settings: V, name: str) -> bool { !settings.is_null() && emr_holds(settings, name.replace("-", "_")) }
+
+/// Puts the settings of the config file where the command has such an argument and nothing was given for it.
+priv fn emr_configured(a: Asks, top: Top) -> Dict needs { Vars } fails { Stop } {
+    let out = a.values.clone()
+    let settings = emr_settings(top)?
+    if settings.is_null() { return out }
+    let own = out.is_on("use_default_roles")
+    let found: Vec<(str, str, str)> = []
+    for q in [("service_role", "service_role", ""), ("log_uri", "log_uri", ""), ("instance_profile", "ec2_attributes", "InstanceProfile"), ("key_name", "ec2_attributes", "KeyName"),
+              ("enable_debugging", "enable_debugging", "?"), ("key_pair_file", "key_pair_file", "")] {
+        if !out.has(q.1) || !emr_holds(settings, q.0) { continue }
+        let there = if q.2 == "?" { out.is_on(q.1) || out.is_on("no_enable_debugging") } else if q.2 == "" { out.is_on(q.1) } else { out.copy_of(q.1).get(q.2).is_some() }
+        if there || own && (q.0 == "service_role" || q.0 == "instance_profile") { continue }
+        found.push((q.0.clone(), q.1.clone(), q.2.clone()))
+    }
+    for q in found {
+        if settings is .Str(_) { fail general("string indices must be integers, not 'str'") }
+        let v = settings.copy_of(q.0)
+        if q.2 == "" { out.set(q.1, v); continue }
+        if q.2 != "?" { let d = match out.copy_of(q.1) { .Map(d) => d.clone(), _ => Dict.new() }; d.set(q.2, v); out.set(q.1, .Map(d)); continue }
+        let on = std.text.lower(py_str(v))
+        if on != "true" && on != "false" {
+            let profile = match top.s.asked_profile() { .Some(p) => "profile.$p", .None => "default" }
+            fail bad_params("${py_str(v)} for enable_debugging in the config file is invalid. The value should be either 'True' or 'False'. Use 'aws configure set $profile.emr.enable_debugging <value>' command to set a valid value.")
+        }
+        out.set(q.1, .Bool(on == "true"))
+        out.set("no_enable_debugging", .Bool(on == "false"))
+    }
+    out
+}
+
+pub fn Dict.is_on(d: Dict, key: str) -> bool { match d.get(key) { .Some(v) => v.truthy(), .None => false } }
+
+/// `apply_dict`: sets what isn't empty.
+pub fn Dict.put_some(mut d: Dict, key: str, v: V) { if v.truthy() { d.set(key, v.clone()) } }
+
+pub fn emr_strs(all: Vec<str>) -> V { let out: Vec<V> = []; for s in all { out.push(text_of(s)) }; .List(out) }
+
+/// `session.create_client` after a look for keys, which even a call that isn't signed needs here.
+pub fn emr_client(root: Table, service: u64, top: Top) -> Client needs { World } fails { Stop } {
+    let place = top.s.region_or_own()?
+    let .Some(k) = find_lender(top.s, top.g)?.borrow(top.s, top.g)? else { fail no_credentials() }
+    Client.open(root, service, top.s, top.g, place, if top.g.sign { Lender.of(k) } else { Lender.none() })?
+}
+
+priv fn Client.emr_cluster(mut c: Client, id: V) -> V needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("ClusterId", id.clone())
+    c.must(c.op_named("DescribeCluster"), .Map(ask), .None)?.copy_of("Cluster")
+}
+
+/// A step that runs a JAR, as `build_step` makes it.
+pub fn emr_step(jar: str, name: V, failure: V, args: V) -> Dict {
+    let own = Dict.new()
+    own.push("Jar", text_of(jar))
+    own.put_some("Args", args)
+    let d = Dict.new()
+    d.put_some("Name", name)
+    d.put_some("ActionOnFailure", failure)
+    d.push("HadoopJarStep", .Map(own))
+    d
+}
+
+/// Calls an operation and shows its answer, as `call_and_display_response` does.
+priv fn emr_show(mut c: Client, name: str, ask: Dict, top: Top) needs { World } fails { Stop } {
+    let v = c.must(c.op_named(name), .Map(ask.clone()), .None)?
+    let _ = show(name, v, top)?
+}
+
+pub fn emr_command(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let v = emr_configured(a, top)?
+    let id = v.copy_of("cluster_id")
+    match a.command {
+        "emr create-cluster" => return emr_create(root, service, v, top)?
+        "emr create-default-roles" => return emr_roles(root, service, v, top)?
+        "emr ssh" | "emr socks" | "emr put" | "emr get" => return emr_reach(root, service, "${a.command[4..]}", v, top)?
+        "emr describe-cluster" => return emr_describe(emr_client(root, service, top)?, id, top)?
+        "emr modify-cluster-attributes" => return emr_modify(root, service, v, top)?
+        "emr terminate-clusters" => {
+            let ask = Dict.new()
+            ask.push("JobFlowIds", v.copy_of("cluster_ids"))
+            let c = client_for(root, service, top)?
+            emr_show(mut c, "TerminateJobFlows", ask, top)?
+            return 0
+        }
+        "emr add-instance-groups" => return emr_add_groups(root, service, v, top)?
+        _ => {}
+    }
+    // The rest adds steps to a cluster.
+    let place = top.s.region_or_own()?
+    let ask = Dict.new()
+    ask.push("JobFlowId", id.clone())
+    let c = emr_client(root, service, top)?
+    let label = c.emr_cluster(id)?.str_of("ReleaseLabel")
+    if a.command == "emr add-steps" {
+        ask.push("Steps", .List(emr_steps(v.copy_of("steps"), place, label)?))
+        if !v.copy_of("execution_role_arn").is_null() { ask.push("ExecutionRoleArn", v.copy_of("execution_role_arn")) }
+    } else {
+        let name = "${a.command[4..]}"
+        if label != "" { fail bad_params("$name is not supported with '$label' release.") }
+        ask.push("Steps", .List(if name == "install-applications" { emr_installed(v.copy_of("applications"), place)? } else { [.Map(emr_hbase(name, v)?)] }))
+    }
+    emr_show(mut c, "AddJobFlowSteps", ask, top)?
+    0
+}
+
+priv fn emr_describe(move c: Client, id: V, top: Top) -> u8 needs { World } fails { Stop } {
+    let found = c.emr_cluster(id)?
+    let ask = Dict.new()
+    ask.push("ClusterId", id.clone())
+    let kind: str = if found.str_of("InstanceCollectionType") == "INSTANCE_FLEET" { "InstanceFleets" } else { "InstanceGroups" }
+    let held = c.must(c.op_named("List$kind"), .Map(ask.clone()), .None)?.copy_of(kind)
+    let actions = c.must(c.op_named("ListBootstrapActions"), .Map(ask), .None)?.copy_of("BootstrapActions")
+    let .Map(cluster) = found else { fail general("'Cluster'") }
+    cluster.set("BootstrapActions", .List([]))
+    if !held.is_null() { cluster.set(kind, held) }
+    if !actions.is_null() { cluster.set("BootstrapActions", actions) }
+    let out = Dict.new()
+    out.push("Cluster", .Map(cluster))
+    show("describe_cluster", .Map(out), top)?
+}
+
+priv fn emr_modify(root: Table, service: u64, v: Dict, top: Top) -> u8 needs { World } fails { Stop } {
+    let all: [(str, str, str, bool); 4] = [("visible-to-all-users", "SetVisibleToAllUsers", "VisibleToAllUsers", true), ("termination-protected", "SetTerminationProtection", "TerminationProtected", true),
+        ("auto-terminate", "SetKeepJobFlowAliveWhenNoSteps", "KeepJobFlowAliveWhenNoSteps", false), ("unhealthy-node-replacement", "SetUnhealthyNodeReplacement", "UnhealthyNodeReplacement", true)]
+    let any = false
+    for q in all {
+        let key = q.0.replace("-", "_")
+        if v.is_on(key) && v.is_on("no_$key") { fail emr_not_both("--${q.0}", "--no-${q.0}", "") }
+        if v.is_on(key) || v.is_on("no_$key") { any = true }
+    }
+    if !any { fail bad_params("Must specify one of the following boolean options: --visible-to-all-users|--no-visible-to-all-users, --termination-protected|--no-termination-protected, --auto-terminate|--no-auto-terminate, --unhealthy-node-replacement|--no-unhealthy-node-replacement.") }
+    let c = client_for(root, service, top)?
+    for q in all {
+        let key = q.0.replace("-", "_")
+        if !v.is_on(key) && !v.is_on("no_$key") { continue }
+        let ask = Dict.new()
+        ask.push("JobFlowIds", .List([v.copy_of("cluster_id")]))
+        ask.push(q.2, .Bool(v.is_on(key) == q.3))
+        emr_show(mut c, q.1, ask, top)?
+    }
+    0
+}
+
+pub fn emr_not_both(a: str, b: str, more: str) -> Stop { bad_params("You cannot specify both $a and $b options together.$more") }
+
+priv fn emr_add_groups(root: Table, service: u64, v: Dict, top: Top) -> u8 needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("JobFlowId", v.copy_of("cluster_id"))
+    ask.push("InstanceGroups", .List(emr_groups(v.copy_of("instance_groups"))))
+    let c = emr_client(root, service, top)?
+    let got = c.must(c.op_named("AddInstanceGroups"), .Map(ask), .None)?
+    let out = Dict.new()
+    if got.get("JobFlowId").is_some() && got.get("InstanceGroupIds").is_some() {
+        out.push("ClusterId", got.copy_of("JobFlowId"))
+        out.push("InstanceGroupIds", got.copy_of("InstanceGroupIds"))
+        out.push("ClusterArn", got.copy_of("ClusterArn"))
+    }
+    show("add_instance_groups", .Map(out), top)?
+}
+
+// HBase.
+priv const EMR_HBASE_JAR: str = "/home/hadoop/lib/hbase.jar"
+
+pub fn emr_restore(dir: V, version: V) -> Dict {
+    let args: Vec<V> = [.Str("emr.hbase.backup.Main"), .Str("--restore"), .Str("--backup-dir"), dir.clone()]
+    if !version.is_null() { args.push(.Str("--backup-version")); args.push(version.clone()) }
+    emr_step(EMR_HBASE_JAR, .Str("Restore HBase"), .Str("CANCEL_AND_WAIT"), .List(args))
+}
+
+priv fn emr_hbase(command: str, v: Dict) -> Dict fails { Stop } {
+    if command == "restore-from-hbase-backup" { return emr_restore(v.copy_of("dir"), v.copy_of("backup_version")) }
+    let args: Vec<V> = [.Str("emr.hbase.backup.Main")]
+    if command == "create-hbase-backup" {
+        for x in ["--backup", "--backup-dir"] { args.push(text_of(x)) }
+        args.push(v.copy_of("dir"))
+        if v.is_on("consistent") { args.push(.Str("--consistent")) }
+        return emr_step(EMR_HBASE_JAR, .Str("Backup HBase"), .Str("CANCEL_AND_WAIT"), .List(args))
+    }
+    args.push(.Str("--set-scheduled-backup"))
+    if command == "disable-hbase-backups" {
+        args.push(.Str("false"))
+        if !v.is_on("full") && !v.is_on("incremental") { fail bad_params("Should specify at least one of --full and --incremental.") }
+        if v.is_on("full") { args.push(.Str("--disable-full-backups")) }
+        if v.is_on("incremental") { args.push(.Str("--disable-incremental-backups")) }
+    } else {
+        let kind = std.text.lower(py_str(v.copy_of("type")))
+        if kind != "full" && kind != "incremental" { fail bad_params("invalid type. type should be either full or incremental.") }
+        let unit = std.text.lower(py_str(v.copy_of("unit")))
+        if unit != "minutes" && unit != "hours" && unit != "days" { fail bad_params("invalid unit. unit should be one of the following values: minutes, hours or days.") }
+        for x in ["true", "--backup-dir"] { args.push(text_of(x)) }
+        args.push(v.copy_of("dir"))
+        if v.is_on("consistent") { args.push(.Str("--consistent")) }
+        args.push(.Str("--$kind-backup-time-interval"))
+        args.push(v.copy_of("interval"))
+        for x in ["--$kind-backup-time-unit", unit, "--start-time"] { args.push(text_of(x)) }
+        args.push(match v.copy_of("start_time") { .Null => .Str("now"), t => t.clone() })
+    }
+    emr_step(EMR_HBASE_JAR, .Str("Modify Backup Schedule"), .Str("CANCEL_AND_WAIT"), .List(args))
+}

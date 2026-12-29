@@ -1,0 +1,332 @@
+/// Deflate as zlib does it at level 6, byte for byte: sums of what Python packs name things in S3.
+namespace aws
+
+priv const DEFLATE_WINDOW: u64 = 32768
+/// How far back a match may be.
+priv const DEFLATE_REACH: u64 = 32506
+/// The symbols of a block.
+priv const DEFLATE_BLOCK: u64 = 16383
+
+priv struct BitsOut { out: Vec<u8>, held: u64 = 0, count: u64 = 0 }
+
+priv fn BitsOut.put(mut b: BitsOut, value: u64, n: u64) {
+    b.held |= value << b.count
+    b.count += n
+    while b.count >= 8 { b.out.push((b.held & 255).to_u8()); b.held >>= 8; b.count -= 8 }
+}
+
+priv fn BitsOut.fill(mut b: BitsOut) { if b.count > 0 { b.out.push((b.held & 255).to_u8()); b.held = 0; b.count = 0 } }
+
+/// The symbol of a length or a distance less its base, with the extra bits: how many, and what is in them.
+priv fn deflate_part(n: u64, low: u64) -> (u64, u64, u64) {
+    if n < (1 << (low + 1)) { return (n, 0, 0) }
+    let top: u64 = 0
+    while (n >> (top + 1)) > 0 { top += 1 }
+    let extra = top - low
+    ((extra << low) + (n >> extra), extra, n & ((1 << extra) - 1))
+}
+
+priv fn length_part(n: u64) -> (u64, u64, u64) { if n == 255 { (28, 0, 0) } else { deflate_part(n, 2) } }
+
+/// The extra bits of a symbol.
+priv fn extra_of(kind: u64, n: u64) -> u64 {
+    match kind {
+        0 => if n < 265 || n == 285 { 0 } else { (n - 261) / 4 }
+        1 => if n < 4 { 0 } else { n / 2 - 1 }
+        _ => match n { 16 => 2, 17 => 3, 18 => 7, _ => 0 }
+    }
+}
+
+priv fn fixed_len(n: u64) -> u64 { if n < 144 { 8 } else if n < 256 { 9 } else if n < 280 { 7 } else { 8 } }
+
+/// `kind` is 0 for literals and lengths, 1 for distances and 2 for the lengths of the codes of both.
+priv struct Huff { kind: u64, freq: Vec<u64>, len: Vec<u64>, code: Vec<u64> = [], top: u64 = 0, bits: u64 = 0, fixed: u64 = 0 }
+
+priv fn many_zeros(n: u64) -> Vec<u64> { let v: Vec<u64> = []; for _ in 0..n { v.push(0) }; v }
+
+priv fn comes_first(freq: Vec<u64>, depth: Vec<u64>, n: u64, m: u64) -> bool { freq[n] < freq[m] || freq[n] == freq[m] && depth[n] <= depth[m] }
+
+priv fn sift(mut heap: Vec<u64>, count: u64, freq: Vec<u64>, depth: Vec<u64>, from: u64) {
+    let k = from
+    let v = heap[k]
+    let j = k << 1
+    while j <= count {
+        if j < count && comes_first(freq, depth, heap[j + 1], heap[j]) { j += 1 }
+        if comes_first(freq, depth, v, heap[j]) { break }
+        heap[k] = heap[j]
+        k = j
+        j <<= 1
+    }
+    heap[k] = v
+}
+
+/// `build_tree`, with `gen_bitlen` and `gen_codes`.
+priv fn huff_of(kind: u64, counts: Vec<u64>) -> Huff {
+    let size = counts.len()
+    let most: u64 = if kind == 2 { 7 } else { 15 }
+    let h = Huff { kind, freq: counts.clone(), len: many_zeros(size * 2 + 1) }
+    let depth = many_zeros(size * 2 + 1)
+    let dad = many_zeros(size * 2 + 1)
+    let heap = many_zeros(size * 2 + 2)
+    let count: u64 = 0
+    let any = false
+    for n in 0..size { if h.freq[n] != 0 { count += 1; heap[count] = n; h.top = n; any = true } }
+    let took: u64 = 0
+    let took_fixed: u64 = 0
+    while count < 2 {
+        let n: u64 = 0
+        if !any { any = true } else if h.top < 2 { h.top += 1; n = h.top }
+        count += 1
+        heap[count] = n
+        h.freq[n] = 1
+        took += 1
+        took_fixed += if kind == 0 { fixed_len(n) } else { 5 }
+    }
+    let leaves = h.freq.clone()
+    while h.freq.len() < size * 2 + 1 { h.freq.push(0) }
+    let k = count / 2
+    while k >= 1 { sift(mut heap, count, h.freq, depth, k); k -= 1 }
+    // Those taken from the heap, the last first.
+    let order: Vec<u64> = []
+    let node = size
+    loop {
+        let n = heap[1]
+        heap[1] = heap[count]
+        count -= 1
+        sift(mut heap, count, h.freq, depth, 1)
+        let m = heap[1]
+        order.push(n)
+        order.push(m)
+        h.freq[node] = h.freq[n] + h.freq[m]
+        depth[node] = std.num.max(depth[n], depth[m]) + 1
+        dad[n] = node
+        dad[m] = node
+        heap[1] = node
+        node += 1
+        sift(mut heap, count, h.freq, depth, 1)
+        if count < 2 { break }
+    }
+    order.push(heap[1])
+    let per = many_zeros(17)
+    let over: u64 = 0
+    let i = order.len() - 1
+    h.len[order[i]] = 0
+    while i > 0 {
+        i -= 1
+        let n = order[i]
+        let bits = h.len[dad[n]] + 1
+        if bits > most { bits = most; over += 1 }
+        h.len[n] = bits
+        if n > h.top { continue }
+        per[bits] += 1
+        h.bits += h.freq[n] * (bits + extra_of(kind, n))
+        if kind != 2 { h.fixed += h.freq[n] * ((if kind == 0 { fixed_len(n) } else { 5 }) + extra_of(kind, n)) }
+    }
+    if over > 0 {
+        while over > 0 {
+            let bits = most - 1
+            while per[bits] == 0 { bits -= 1 }
+            per[bits] -= 1
+            per[bits + 1] += 2
+            per[most] -= 1
+            over = if over > 2 { over - 2 } else { 0 }
+        }
+        let at: u64 = 0
+        let bits = most
+        while bits > 0 {
+            let n = per[bits]
+            while n > 0 {
+                let m = order[at]
+                at += 1
+                if m > h.top { continue }
+                if h.len[m] != bits { h.bits = h.bits + bits * h.freq[m] - h.len[m] * h.freq[m]; h.len[m] = bits }
+                n -= 1
+            }
+            bits -= 1
+        }
+    }
+    // The symbols that are there only so that there are two cost nothing.
+    h.bits -= took
+    if kind != 2 { h.fixed -= took_fixed }
+    h.freq = leaves
+    h.code = codes_of(h.len, size)
+    h
+}
+
+/// The codes of these lengths, the first bit the lowest.
+priv fn codes_of(len: Vec<u64>, size: u64) -> Vec<u64> {
+    let per = many_zeros(17)
+    for n in 0..size { if len[n] > 0 { per[len[n]] += 1 } }
+    let next = many_zeros(17)
+    for b in 1..16u64 { next[b] = (next[b - 1] + per[b - 1]) << 1 }
+    let out = many_zeros(size)
+    for n in 0..size {
+        if len[n] == 0 { continue }
+        let c = next[len[n]]
+        next[len[n]] += 1
+        let turned: u64 = 0
+        for _ in 0..len[n] { turned = (turned << 1) | (c & 1); c >>= 1 }
+        out[n] = turned
+    }
+    out
+}
+
+/// The lengths of a tree as symbols, each with what is in its extra bits: `scan_tree` and `send_tree`.
+priv fn runs_of(h: Huff, mut out: Vec<(u64, u64)>) {
+    let before: u64 = 99
+    let n: u64 = 0
+    while n <= h.top {
+        let own = h.len[n]
+        let most: u64 = if own == 0 { 138 } else if own == before { 6 } else { 7 }
+        let least: u64 = if own == 0 || own == before { 3 } else { 4 }
+        let count: u64 = 1
+        while count < most && n + count <= h.top && h.len[n + count] == own { count += 1 }
+        n += count
+        if count < least { for _ in 0..count { out.push((own, 0)) } }
+        else if own != 0 {
+            if own != before { out.push((own, 0)); count -= 1 }
+            out.push((16, count - 3))
+        } else if count <= 10 { out.push((17, count - 3)) }
+        else { out.push((18, count - 11)) }
+        before = own
+    }
+}
+
+priv const LENGTH_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// `_tr_flush_block`. A symbol is a byte, or `length - 3 << 16 | distance`. `raw` is what the block is of, when that is still at hand.
+priv fn BitsOut.block(mut b: BitsOut, symbols: Vec<u64>, raw: Option<Vec<u8>>, last: bool) {
+    let end: u64 = if last { 1 } else { 0 }
+    let (many, far) = (many_zeros(286), many_zeros(30))
+    many[256] = 1
+    for s in symbols {
+        if s < 0x1000000 { many[s >> 16] += 1; continue }
+        many[257 + length_part((s >> 16) - 256).0] += 1
+        far[deflate_part((s & 0xffff) - 1, 1).0] += 1
+    }
+    let l = huff_of(0, many)
+    let d = huff_of(1, far)
+    let runs: Vec<(u64, u64)> = []
+    runs_of(l, mut runs)
+    runs_of(d, mut runs)
+    let counts = many_zeros(19)
+    for r in runs { counts[r.0] += 1 }
+    let t = huff_of(2, counts)
+    let shown: u64 = 18
+    while shown >= 3 && t.len[LENGTH_ORDER[shown]] == 0 { shown -= 1 }
+    let size = (l.bits + d.bits + t.bits + 3 * (shown + 1) + 14 + 10) >> 3
+    let fixed = (l.fixed + d.fixed + 10) >> 3
+    if raw is .Some(r) && r.len() + 4 <= std.num.min(size, fixed) {
+        b.put(end, 3)
+        b.fill()
+        b.put(r.len(), 16)
+        b.put(r.len() ^ 0xffff, 16)
+        b.out.append_cloned(r)
+        return
+    }
+    let (llen, lcode, dlen, dcode) = (l.len.clone(), l.code.clone(), d.len.clone(), d.code.clone())
+    if fixed <= size {
+        b.put(2 + end, 3)
+        llen = []
+        for n in 0..288u64 { llen.push(fixed_len(n)) }
+        lcode = codes_of(llen, 288)
+        dlen = []
+        for _ in 0..30u64 { dlen.push(5) }
+        dcode = codes_of(dlen, 30)
+    } else {
+        b.put(4 + end, 3)
+        b.put(l.top - 256, 5)
+        b.put(d.top, 5)
+        b.put(shown - 3, 4)
+        for i in 0..shown + 1 { b.put(t.len[LENGTH_ORDER[i]], 3) }
+        for r in runs { b.put(t.code[r.0], t.len[r.0]); b.put(r.1, extra_of(2, r.0)) }
+    }
+    for s in symbols {
+        if s < 0x1000000 { b.put(lcode[s >> 16], llen[s >> 16]); continue }
+        let (n, extra, rest) = length_part((s >> 16) - 256)
+        b.put(lcode[257 + n], llen[257 + n])
+        b.put(rest, extra)
+        let (far_n, far_extra, far_rest) = deflate_part((s & 0xffff) - 1, 1)
+        b.put(dcode[far_n], dlen[far_n])
+        b.put(far_rest, far_extra)
+    }
+    b.put(lcode[256], llen[256])
+}
+
+/// `data` deflated: `deflate_slow` with what level 6 sets.
+pub fn zlib_deflate(data: [u8]) -> Vec<u8> {
+    let b = BitsOut { out: [] }
+    let n = data.len
+    // The last place of each hash, and the one before each place; none is 0, which zlib can't tell from the first place either.
+    let head = many_zeros(DEFLATE_WINDOW)
+    let before = many_zeros(DEFLATE_WINDOW)
+    let symbols: Vec<u64> = []
+    // Where the window begins, the block, and where we are.
+    let (base, start, at): (u64, u64, u64) = (0, 0, 0)
+    let (length, found): (u64, u64) = (2, 0)
+    let waiting = false
+    loop {
+        let ahead = std.num.min(n, base + 2 * DEFLATE_WINDOW) - at
+        if ahead < 262 {
+            if at - base >= DEFLATE_WINDOW + DEFLATE_REACH { base += DEFLATE_WINDOW }
+            ahead = std.num.min(n, base + 2 * DEFLATE_WINDOW) - at
+            if ahead == 0 { break }
+        }
+        let first: u64 = 0
+        if ahead >= 3 {
+            let h = hash_at(data, at)
+            first = head[h]
+            before[at & 32767] = first
+            head[h] = at
+        }
+        let (old, old_found) = (length, found)
+        length = 2
+        if first > base && old < 16 && at - first <= DEFLATE_REACH {
+            // `longest_match`
+            let least = if at - base > DEFLATE_REACH { at - DEFLATE_REACH } else { base }
+            let most = std.num.min(ahead, 258)
+            let nice = std.num.min(ahead, 128)
+            let chain: u64 = if old >= 8 { 32 } else { 128 }
+            let c = first
+            length = old
+            while chain > 0 {
+                if length < most && data[c + length] == data[at + length] {
+                    let k: u64 = 0
+                    while k < most && data[c + k] == data[at + k] { k += 1 }
+                    if k > length { found = c; length = k; if k >= nice { break } }
+                }
+                c = before[c & 32767]
+                if c <= least { break }
+                chain -= 1
+            }
+            length = std.num.min(length, ahead)
+            if length == 3 && at - found > 4096 { length = 2 }
+        }
+        if old >= 3 && length <= old {
+            symbols.push(((old + 253) << 16) | (at - 1 - old_found))
+            let stop = at - 1 + old
+            at += 1
+            while at < stop {
+                if at + 3 <= n { let h = hash_at(data, at); before[at & 32767] = head[h]; head[h] = at }
+                at += 1
+            }
+            waiting = false
+            length = 2
+        } else {
+            if waiting { symbols.push(data[at - 1].to_u64() << 16) }
+            if waiting && symbols.len() == DEFLATE_BLOCK { b.block(symbols, block_bytes(data, base, start, at), false); symbols = []; start = at }
+            waiting = true
+            at += 1
+            continue
+        }
+        if symbols.len() == DEFLATE_BLOCK { b.block(symbols, block_bytes(data, base, start, at), false); symbols = []; start = at }
+    }
+    if waiting { symbols.push(data[at - 1].to_u64() << 16) }
+    b.block(symbols, block_bytes(data, base, start, at), true)
+    b.fill()
+    b.out
+}
+
+priv fn hash_at(d: [u8], i: u64) -> u64 { ((d[i].to_u64() << 10) ^ (d[i + 1].to_u64() << 5) ^ d[i + 2].to_u64()) & 32767 }
+
+priv fn block_bytes(data: [u8], base: u64, start: u64, end: u64) -> Option<Vec<u8>> { if start < base { .None } else { .Some(data[start..end].to_vec()) } }

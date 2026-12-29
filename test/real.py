@@ -82,7 +82,7 @@ class Runner:
         with tempfile.TemporaryDirectory(dir=self.o.out) as cwd:
             t = time.monotonic()
             try: p = subprocess.run([binary, *words], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=self.o.timeout,
-                                    env={'PATH': os.environ['PATH'], 'HOME': self.o.home, 'LANG': 'C.UTF-8', 'AWS_EC2_METADATA_DISABLED': 'true', **env})
+                                    env={'PATH': os.environ['PATH'], 'BAWS_FALLBACK': 'off', 'HOME': self.o.home, 'LANG': 'C.UTF-8', 'AWS_EC2_METADATA_DISABLED': 'true', **env})
             except subprocess.TimeoutExpired: return 'timeout', b'', b'', {}, self.o.timeout
             t = time.monotonic() - t
             return p.returncode, mask(p.stdout), mask(p.stderr), {f: open(os.path.join(cwd, f), 'rb').read() for f in sorted(os.listdir(cwd))}, t
@@ -111,7 +111,7 @@ class Runner:
                 if verdict != 'undecided': break
             if verdict == 'same' and first[1][0] != first[0][0]: verdict, (r, c) = 'different at first', first  # It comes and goes.
         if verdict != 'different' and words[:2] == ['s3', 'presign'] and r[0] == 0:
-            plain = [subprocess.run([b, *words], capture_output=True, text=True, env={'PATH': os.environ['PATH'], 'HOME': self.o.home, **env}).stdout.strip() for b in (self.o.reference, self.o.ours)]
+            plain = [subprocess.run([b, *words], capture_output=True, text=True, env={'PATH': os.environ['PATH'], 'BAWS_FALLBACK': 'off', 'HOME': self.o.home, **env}).stdout.strip() for b in (self.o.reference, self.o.ours)]
             codes = [status(u) for u in plain]
             if codes[0] != codes[1]: return 'different', (r, c, f'GET gives {codes}')
         return verdict, (r, c, '')

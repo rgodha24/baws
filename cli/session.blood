@@ -5,29 +5,42 @@ priv const PLUGIN: str = "session-manager-plugin"
 
 priv fn no_plugin() -> Stop { general("SessionManagerPlugin is not found. Please refer to SessionManager Documentation here: http://docs.aws.amazon.com/console/systems-manager/session-manager-plugin-not-found") }
 
-/// Runs the plugin as `check_call` does. False when there is none; `.None` as a whole when it can't be run.
-priv fn run_plugin(args: Vec<str>, env: Option<Vec<str>>, reads: bool) -> Result<str, std.sys.IoKind> needs { World } fails { Stop } {
-    let c = std.sys.command(PLUGIN)
-    for a in args { std.sys.arg(mut c, a) }
-    if !reads { c.stdout = .Inherit }
-    c.stderr = .Inherit
+/// Runs a program that has our input, output and terminal, and leaves the signals in `not_ours` to it.
+pub fn run_inside(words: Vec<str>, env: Option<Vec<str>>, not_ours: Vec<std.sys.Signal>) -> Result<std.sys.Exit, std.sys.IoKind> needs { World } {
+    let c = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut c, words[i]) }
     c.env = env.clone()
-    // What is typed to stop or suspend is for the other end.
-    let deaf = (try std.sys.Signals.open([.Int, .Quit])).ok()
-    let out = try std.sys.Process.run_status(c)
+    let deaf = (try std.sys.Signals.open(not_ours.clone())).ok()
+    let r: Result<std.sys.Exit, std.sys.IoKind> = try {
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        .Ok(std.sys.IoChild.wait(move child)?)
+    } catch { std.sys.IoError { kind, .. } => .Err(kind) }
     if move deaf is .Some(w) { let _ = try w.close() }
-    match move out {
-        .Ok(o) => {
-            let words: Vec<V> = [.Str(PLUGIN)]
-            for a in args { words.push(text_of(a)) }
-            match o.status {
-                .Code { code: 0 } => .Ok(o.stdout.clone())
-                .Code { code } => fail general("Command '${py_show(.List(words))}' returned non-zero exit status $code.")
-                .Signal { number } => fail general("Command '${py_show(.List(words))}' died with signal $number.")
-                _ => fail general("Command '${py_show(.List(words))}' did not end as it should.")
-            }
-        }
-        .Err(e) => .Err(e.kind)
+    r
+}
+
+/// Runs the plugin as `check_call` does, or with `reads` as `check_output`. `Err` when it can't be run.
+priv fn run_plugin(args: Vec<str>, env: Option<Vec<str>>, reads: bool) -> Result<str, std.sys.IoKind> needs { World } fails { Stop } {
+    let words: Vec<str> = [PLUGIN]
+    for a in args { words.push(a.clone()) }
+    let said: str = ""
+    let status: std.sys.Exit = .Unknown
+    if reads {
+        let c = std.sys.command(PLUGIN)
+        for a in args { std.sys.arg(mut c, a) }
+        c.stderr = .Inherit
+        match move try std.sys.Process.run_status(c) { .Ok(o) => { status = o.status; said = o.stdout.clone() }, .Err(e) => return .Err(e.kind) }
+    } else {
+        // What is typed to stop or suspend is for the other end.
+        match run_inside(words, env, [.Int, .Quit]) { .Ok(s) => { status = s }, .Err(kind) => return .Err(kind) }
+    }
+    let shown: Vec<V> = []
+    for w in words { shown.push(text_of(w)) }
+    match status {
+        .Code { code: 0 } => .Ok(said)
+        .Code { code } => fail general("Command '${py_show(.List(shown))}' returned non-zero exit status $code.")
+        .Signal { number } => fail general("Command '${py_show(.List(shown))}' died with signal $number.")
+        _ => fail general("Command '${py_show(.List(shown))}' did not end as it should.")
     }
 }
 
@@ -36,17 +49,18 @@ pub fn plugin_there() -> bool needs { World } fails { Stop } {
     match run_plugin([], .None, false)? { .Ok(_) => true, .Err(kind) => if kind == .NotFound { fail no_plugin() } else { false } }
 }
 
-/// Whether the version of the plugin is above 1.2.497.0, from where on it reads the environment.
-priv fn reads_env(said: str) -> bool {
+priv const OUTDATED: str = "\nWARNING: An outdated SessionManagerPlugin version detected. Please upgrade it to the latest version. \nFor more information, refer:\n  https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html\n\n"
+
+/// How the version of the plugin compares to `least`; `None` where it is no version.
+priv fn plugin_against(said: str, least: [u64; 4]) -> Option<std.Ordering> {
     let own: str = ""
     for i in 0..said.len() { let b = said.byte(i); if b != ' ' && b != '\n' && b != '\r' && b != '\t' { own.push(said[i..i + 1]) } }
     let parts = own.split(".")
-    if parts.len() > 4 { return false }
+    if parts.len() > 4 { return .None }
     let have: Vec<u64> = []
-    for p in parts { have.push(std.num.parse_u64(p) ?? return false) }
-    let least: [u64; 4] = [1, 2, 497, 0]
-    for i in 0..4 { let n: u64 = if i < have.len() { have[i] } else { 0 }; if n != least[i] { return n > least[i] } }
-    false
+    for p in parts { have.push(std.num.parse_u64(p) ?? return .None) }
+    for i in 0..4 { let n: u64 = if i < have.len() { have[i] } else { 0 }; if n != least[i] { return .Some(n.cmp(least[i])) } }
+    .Some(.Equal)
 }
 
 pub fn ssm_session(mut c: Client, op: Op, params: Dict, top: Top) -> u8 needs { World } fails { Stop } {
@@ -58,7 +72,9 @@ pub fn ssm_session(mut c: Client, op: Op, params: Dict, top: Top) -> u8 needs { 
     match run_plugin(["--version"], .None, true)? {
         .Ok(version) => {
             let env: Option<Vec<str>> = .None
-            if reads_env(version) {
+            if plugin_against(version, [1, 2, 764, 0]) is .Some(.Less) { warn(OUTDATED) }
+            // From the version after this one on it reads the environment.
+            if plugin_against(version, [1, 2, 497, 0]) is .Some(.Greater) {
                 let all: Vec<str> = []
                 for e in Vars.all() { if !e.starts_with("AWS_SSM_START_SESSION_RESPONSE=") { all.push(e.clone()) } }
                 all.push("AWS_SSM_START_SESSION_RESPONSE=$told")

@@ -8,18 +8,20 @@ pub shareable service Vars {
     fn all() -> Vec<str>;
     /// The directory the command runs in.
     fn here() -> str;
+    /// The name the program was called by.
+    fn called() -> str;
     /// The kernel's name and release, and the machine, as `uname` has them.
     fn kernel() -> (str, str, str);
 }
 
-pub struct Kept { all: Vec<(str, str)>, here: str, uname: std.os.UtsName }
+pub struct Kept { all: Vec<(str, str)>, here: str, called: str, uname: std.os.UtsName }
 
 pub fn kept_vars() -> Kept needs { std.sys.Env, std.sys.FsSys, std.os.UnameSys } {
     let all: Vec<(str, str)> = []
     for v in std.sys.Env.vars_bytes() { all.push((std.text.from_utf8_lossy(v.key.view_of()), std.text.from_utf8_lossy(v.value.view_of()))) }
     let uname = std.os.UtsName { bytes: [0u8; 1536] }
     let _ = std.os.UnameSys.uname(mut uname)
-    Kept { all, here: std.sys.cwd() ?? "/", uname }
+    Kept { all, here: std.sys.cwd() ?? "/", called: match std.os.argv0_bytes() { .Some(b) => std.text.from_utf8_lossy(b.view_of()), .None => "aws" }, uname }
 }
 
 pub layer Vars.Live(move kept: Kept): Vars {
@@ -33,6 +35,7 @@ pub layer Vars.Live(move kept: Kept): Vars {
         out
     }
     fn here() -> str { kept.here.clone() }
+    fn called() -> str { kept.called.clone() }
     fn kernel() -> (str, str, str) { (uname_field(kept.uname, 0), uname_field(kept.uname, 2), uname_field(kept.uname, 4)) }
 }
 

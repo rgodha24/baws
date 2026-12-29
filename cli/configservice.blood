@@ -1,0 +1,76 @@
+/// `aws configservice subscribe` and `get-status`.
+namespace aws
+
+pub fn config_subscribe(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let place = top.s.region_or_own()?
+    let s3 = side_client(root, "s3api", top, place)?
+    let sns = side_client(root, "sns", top, place)?
+    let c = client_for(root, service, top)?
+
+    let (bucket, prefix) = find_bucket_key(a.text("s3_bucket") ?? "")?
+    let own = dict_of([("Bucket", text_of(bucket))])
+    let old = match s3.ask(s3.op_named("HeadBucket"), .Map(own.clone()), .None)? {
+        .Ok(_) => true
+        .Err(f) => match py_int(f.code) { .Some(n) => n != "404", .None => fail general("invalid literal for int() with base 10: ${py_repr(f.code)}") }
+    }
+    if !old {
+        let home = s3.own.clone() ?? ""
+        if home != "us-east-1" { own.push("CreateBucketConfiguration", .Map(dict_of([("LocationConstraint", .Str(home))]))) }
+        let _ = s3.must(s3.op_named("CreateBucket"), .Map(own), .None)?
+    }
+    print("Using ${if old { "existing" } else { "new" }} S3 bucket: $bucket\n")
+
+    let topic = a.text("sns_topic") ?? ""
+    if topic.contains(":") { print("Using existing SNS topic: $topic\n") } else {
+        topic = py_str(sns.must(sns.op_named("CreateTopic"), .Map(dict_of([("Name", text_of(topic))])), .None)?.need_key("TopicArn")?)
+        print("Using new SNS topic: $topic\n")
+    }
+
+    let recorder = dict_of([("name", .Str("default")), ("roleARN", a.values.copy_of("iam_role"))])
+    let _ = c.must(c.op_named("PutConfigurationRecorder"), .Map(dict_of([("ConfigurationRecorder", .Map(recorder))])), .None)?
+    let channel = dict_of([("name", .Str("default")), ("s3BucketName", text_of(bucket)), ("snsTopicARN", text_of(topic))])
+    if prefix != "" { channel.push("s3KeyPrefix", text_of(prefix)) }
+    let _ = c.must(c.op_named("PutDeliveryChannel"), .Map(dict_of([("DeliveryChannel", .Map(channel))])), .None)?
+    let _ = c.must(c.op_named("StartConfigurationRecorder"), .Map(dict_of([("ConfigurationRecorderName", .Str("default"))])), .None)?
+
+    print("Subscribe succeeded:\n\nConfiguration Recorders: ")
+    let recorders = c.must(c.op_named("DescribeConfigurationRecorders"), .Map(Dict.new()), .None)?.need_key("ConfigurationRecorders")?
+    print("${json_text(recorders, Style { indent: 4 })}\n\nDelivery Channels: ")
+    let channels = c.must(c.op_named("DescribeDeliveryChannels"), .Map(Dict.new()), .None)?.need_key("DeliveryChannels")?
+    print("${json_text(channels, Style { indent: 4 })}\n")
+    0
+}
+
+priv fn last_status(v: V, what: str) needs { World } fails { Stop } {
+    let s = py_str(v.need_key("lastStatus")?)
+    print("last ${what}status: $s\n")
+    if s != "FAILURE" { return }
+    print("error code: ${py_str(v.need_key("lastErrorCode")?)}\n")
+    print("message: ${py_str(v.need_key("lastErrorMessage")?)}\n")
+}
+
+pub fn config_status(root: Table, service: u64, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let recorders = c.must(c.op_named("DescribeConfigurationRecorderStatus"), .Map(Dict.new()), .None)?
+    print("Configuration Recorders:\n\n")
+    for r in recorders.need_list("ConfigurationRecordersStatus")? {
+        print("name: ${py_str(r.need_key("name")?)}\n")
+        let on = r.need_key("recording")?.truthy()
+        print("recorder: ${if on { "ON" } else { "OFF" }}\n")
+        if on { last_status(r, "")? }
+        print("\n")
+    }
+    let channels = c.must(c.op_named("DescribeDeliveryChannelStatus"), .Map(Dict.new()), .None)?
+    print("Delivery Channels:\n\n")
+    for d in channels.need_list("DeliveryChannelsStatus")? {
+        print("name: ${py_str(d.need_key("name")?)}\n")
+        let stream = d.need_key("configStreamDeliveryInfo")?
+        let history = d.need_key("configHistoryDeliveryInfo")?
+        let snapshot = d.need_key("configSnapshotDeliveryInfo")?
+        if stream.truthy() { last_status(stream, "stream delivery ")? }
+        if history.truthy() { last_status(history, "history delivery ")? }
+        if snapshot.truthy() { last_status(snapshot, "snapshot delivery ")? }
+        print("\n")
+    }
+    0
+}

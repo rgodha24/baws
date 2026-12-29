@@ -1,0 +1,551 @@
+/// `aws cloudformation deploy` and `package`.
+namespace aws
+
+/// `compat_open(path).read()`: text, with every break as `\n`.
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+    let text = match try std.text.from_utf8(data) { .Ok(s) => s, .Err(_) => fail general(not_utf8(data)) }
+    if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text }
+}
+
+/// What Python says of bytes that are not UTF-8.
+pub fn not_utf8(b: [u8]) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= b.len { return "" }
+        let c = b[i]
+        if c < 0x80 { i += 1; continue }
+        let n: u64 = if c >= 0xc2 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else if c >= 0xf0 && c < 0xf5 { 4 } else { 0 }
+        if n == 0 { return "'utf-8' codec can't decode byte 0x${hex_wide(c.to_u64(), 2)} in position $i: invalid start byte" }
+        let good: u64 = 1
+        while good < n && i + good < b.len {
+            let x = b[i + good]
+            let least: u8 = if good > 1 { 0x80 } else if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 }
+            let most: u8 = if good > 1 { 0xbf } else if c == 0xed { 0x9f } else if c == 0xf4 { 0x8f } else { 0xbf }
+            if x < least || x > most { break }
+            good += 1
+        }
+        if good == n { i += n; continue }
+        let why = if i + good == b.len { "unexpected end of data" } else { "invalid continuation byte" }
+        return if good == 1 { "'utf-8' codec can't decode byte 0x${hex_wide(c.to_u64(), 2)} in position $i: $why" } else { "'utf-8' codec can't decode bytes in position $i-${i + good - 1}: $why" }
+    }
+}
+
+// Uploads: `S3Uploader`.
+
+pub struct Uploader { c: Client, bucket: str, prefix: str, kms: str, force: bool, metadata: V }
+
+/// The client of a store has nothing of the endpoint that was asked for.
+pub fn Uploader.open(root: Table, a: Asks, top: Top) -> Uploader needs { World } fails { Stop } {
+    let own = top.clone()
+    own.g.endpoint = .None
+    let c = client_for(root, s3_number(root), own)?
+    c.from_files = true
+    Uploader { c, bucket: a.text("s3_bucket") ?? "", prefix: a.text("s3_prefix") ?? "", kms: a.text("kms_key_id") ?? "", force: a.is("force_upload"), metadata: a.values.copy_of("metadata") }
+}
+
+/// Puts `data` under the name that its sum gives, unless it is there, and says where that is.
+pub fn Uploader.put(mut u: Uploader, data: Vec<u8>, extension: str) -> str needs { World } fails { Stop } {
+    let key = "${if u.prefix == "" { "" } else { "${u.prefix}/" }}${std.enc.hex_str(std.crypto.md5(data))}$extension"
+    let own = Dict.new()
+    own.push("Bucket", text_of(u.bucket))
+    own.push("Key", text_of(key))
+    let place = "s3://${u.bucket}/$key"
+    if !u.force { let op = u.c.op_named("HeadObject"); if u.c.ask(op, .Map(own.clone()), .None)?.is_ok() { return place } }
+    let params = Dict.new()
+    params.push("ServerSideEncryption", .Str(if u.kms == "" { "AES256" } else { "aws:kms" }))
+    if u.kms != "" { params.push("SSEKMSKeyId", text_of(u.kms)) }
+    if u.metadata.truthy() { params.push("Metadata", u.metadata.clone()) }
+    params.push("ChecksumAlgorithm", .Str("CRC64NVME"))
+    let told = std.sync.Mutex.new(0u64)
+    let sent = try u.send(data, own, move params, key, told)
+    let _ = std.sync.Mutex.into_inner(move told)
+    sent?
+    place
+}
+
+/// Sends `data`, in parts when it is long.
+priv fn Uploader.send(mut u: Uploader, data: Vec<u8>, own: Dict, move params: Dict, key: str, told: view std.sync.Mutex<u64>) needs { World } fails { Stop } {
+    if data.len() < 8388608 {
+        for i in 0..own.len() { params.push(own.keys[i], own.values[i].clone()) }
+        params.push("Body", .Bytes(data.clone()))
+        let op = u.c.op_named("PutObject")
+        let r = u.c.ask(op, .Map(params), .None)?
+        if r.is_ok() || !u.c.refused { note_upload(told, key, data.len(), data.len()) }
+        if r is .Err(f) { fail if f.code == "NoSuchBucket" { no_bucket(u.bucket) } else { refused_call(f, "PutObject") } }
+        return
+    }
+    let step = part_size(8388608, data.len())
+    let shared = u.c.clone()
+    try {
+        let id = begin_parts(mut u.c, params, own)?
+        let bad = std.sync.Atomic.new(false)
+        let parts = std.tasks.for_n_bounded((data.len() + step - 1) / step, 10) { k =>
+            if bad.load(.Acquire) { untried() } else {
+                let part = data[k * step..std.num.min((k + 1) * step, data.len())].to_vec()
+                let ask = own.clone()
+                ask.push("ChecksumAlgorithm", .Str("CRC64NVME"))
+                ask.push("UploadId", text_of(id))
+                ask.push("PartNumber", whole(k + 1))
+                let size = part.len()
+                ask.push("Body", .Bytes(part))
+                let mine = shared.clone()
+                let done = match try mine.call("UploadPart", ask) { .Ok(v) => Part { row: part_row(v, k + 1, "CRC64NVME") }, .Err(e) => Part { row: Dict.new(), why: .Some(e.message) } }
+                if done.why.is_none() { note_upload(told, key, size, data.len()) }
+                marked(done, bad)
+            }
+        }
+        let _ = finish_parts(mut u.c, params, own, id, parts)?
+    } catch { Broke { message, .. } => fail if message.starts_with("An error occurred (NoSuchBucket)") { no_bucket(u.bucket) } else { Stop { code: if message.starts_with("An error occurred (") { 254 } else { 255 }, text: message } } }
+}
+
+priv fn no_bucket(name: str) -> Stop { general("S3 Bucket does not exist. Execute the command to create a new bucket\naws s3 mb s3://$name") }
+
+priv fn note_upload(told: view std.sync.Mutex<u64>, key: str, bytes: u64, size: u64) needs { std.sys.Stdio } {
+    let left = bytes
+    while left > 0 {
+        let n = std.num.min(left, STEP)
+        left -= n
+        told.with { mut seen =>
+            seen += n
+            let hundredths = std.f64.round_ties_even(seen.to_f64() / size.to_f64() * 10000.0).to_u64()
+            warn("\rUploading to $key  $seen / ${py_float(size.to_f64())}  (${hundredths / 100}.${padded(hundredths % 100, 2)}%)")
+        }
+    }
+}
+
+/// `to_path_style_s3_url` of what [[Uploader.put]] gave.
+pub fn Uploader.link(mut u: Uploader, place: str) -> str needs { World } fails { Stop } {
+    let op = u.c.op_named("ListBuckets")
+    "${u.c.home(op, Dict.new())?}/${place[5..]}"
+}
+
+// Deploying.
+
+priv fn yaml_stop(e: YamlFault) -> Stop { if e.lacks { unsupported(e.text) } else { general(e.text) } }
+
+/// `KEY=VALUE`, each.
+priv fn dict_of_words(rows: Vec<V>, name: str) -> Dict fails { Stop } {
+    let out = Dict.new()
+    for r in rows {
+        let text = py_str(r)
+        let cut = text.find("=") ?? text.len()
+        if cut == text.len() { fail general("[${py_repr(text)}] value passed to --$name must be of format Key=Value") }
+        out.set("${text[..cut]}", .Str("${text[cut + 1..]}"))
+    }
+    out
+}
+
+/// `parse_parameter_overrides`: words, or JSON in one of three forms.
+priv fn overrides_of(v: V) -> V fails { Stop } {
+    let rows: Vec<V> = match v { .List(l) => l.clone(), _ => [] }
+    let data: V = .Null
+    if v is .Str(s) && s != "" { data = try { parse_json(s)? } catch { BadJson { message } => fail general(message) } }
+    if rows.len() > 0 { data = try { parse_json(py_str(rows[0]))? } catch { _ => V.Null } }
+    if data.is_null() { return .Map(dict_of_words(rows, "parameter-overrides")?) }
+    let items: Vec<V> = match data {
+        .List(l) => l.clone()
+        .Map(d) => { let out: Vec<V> = []; for k in d.keys { out.push(text_of(k)) }; out }
+        .Str(s) => { let out: Vec<V> = []; for c in letters(s) { out.push(text_of(c)) }; out }
+        _ => fail general("'${type_name(data)}' object is not iterable")
+    }
+    let cloud = true
+    for x in items {
+        if !(x is .Str(_) | .List(_) | .Map(_)) { fail general("argument of type '${type_name(x)}' is not a container or iterable") }
+        if !(x is .Map(d) && d.len() == 2 && d.has("ParameterKey") && d.has("ParameterValue")) { cloud = false; break }
+    }
+    let out = Dict.new()
+    if cloud { for x in items { out.set(py_str(x.copy_of("ParameterKey")), x.copy_of("ParameterValue")) }; return .Map(out) }
+    if data.get("Parameters").is_some() { return data.copy_of("Parameters") }
+    for x in items { if !(x is .Str(s) && s.contains("=")) { fail bad_params("JSON passed to --parameter-overrides must be one of the formats: [\"Key1=Value1\",\"Key2=Value2\", ...] , [{\"ParameterKey\": \"Key1\", \"ParameterValue\": \"Value1\"}, ...] , [\"Parameters\": {\"Key1\": \"Value1\", \"Key2\": \"Value2\", ...}]") } }
+    .Map(dict_of_words(items, "")?)
+}
+
+/// The value a parameter is given, `parameter_overrides[name]` where it has the name.
+priv fn given_to(given: V, name: V) -> Option<V> fails { Stop } {
+    match given {
+        .Map(d) => if name is .Str(k) && d.has(k) { return .Some(given.copy_of(k)) }
+        .List(l) => for x in l { if py_show(x) == py_show(name) { fail general("list indices must be integers or slices, not ${type_name(name)}") } }
+        .Str(s) => {
+            let .Str(k) = name else { fail general("'in <string>' requires string as left operand, not ${type_name(name)}") }
+            if s.contains(k) { fail general("string indices must be integers, not 'str'") }
+        }
+        _ => fail general("argument of type '${type_name(given)}' is not a container or iterable")
+    }
+    .None
+}
+
+/// `type(v).__name__`.
+pub fn type_name(v: V) -> str { let t = py_type(v); let name = "${t[8..t.len() - 2]}"; if name == "collections.OrderedDict" { "OrderedDict" } else { name } }
+
+/// What a value of a template is called when something is asked of it that it hasn't.
+priv fn Heap.kind(h: Heap, at: u64) -> str {
+    match h.all[at] { .One(v) => if is_date(v) { if py_str(v).len() > 10 { "datetime.datetime" } else { "datetime.date" } } else { type_name(v) }, .List(_) => "list", .Map(p) => if p.ordered { "OrderedDict" } else { "dict" } }
+}
+
+priv fn Heap.lacks(h: Heap, at: u64, name: str) -> Stop { general("'${h.kind(at)}' object has no attribute '$name'") }
+
+/// What waiting for something came to: why it failed, with the last answer.
+priv fn wait_until(mut c: Client, name: str, waiter: str, params: Dict, delay: i64) -> Option<(str, V)> needs { World } fails { Stop } {
+    let op = c.op_named(name)
+    let acceptors: Vec<V> = match c.meta.copy_of("waiters").copy_of(waiter).copy_of("acceptors") { .List(l) => l.clone(), _ => [] }
+    let last: str = ""
+    for turn in 0..120u64 {
+        if turn > 0 { std.sys.Clock.sleep(std.time.seconds(delay)) }
+        let answer = c.ask(op, .Map(params.clone()), .None)?
+        let state: str = ""
+        for a in acceptors { if fits(a, answer)? { state = a.str_of("state"); last = told(a); break } }
+        if state == "success" { return .None }
+        let v = match answer { .Ok(v) => v.clone(), .Err(f) => { if state == "" { return .Some(("Waiter $waiter failed: An error occurred (${f.code}): ${f.message}", .Null)) }; V.Null } }
+        if state == "failure" { return .Some(("Waiter $waiter failed: Waiter encountered a terminal failure state: $last", v)) }
+        if turn == 119 { return .Some(("Waiter $waiter failed: Max attempts exceeded${if last == "" { "" } else { ". Previously accepted state: $last" }}", v)) }
+    }
+    .None
+}
+
+/// Whether the stack is there, and more than an idea.
+priv fn has_stack(mut c: Client, name: str) -> bool needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("StackName", text_of(name))
+    let op = c.op_named("DescribeStacks")
+    match c.ask(op, .Map(ask), .None)? {
+        .Ok(v) => {
+            let .List(l) = v.copy_of("Stacks") else { fail general("'Stacks'") }
+            l.len() == 1 && l[0].str_of("StackStatus") != "REVIEW_IN_PROGRESS"
+        }
+        .Err(f) => if f.line("DescribeStacks").contains("Stack with id $name does not exist") { false } else { fail refused_call(f, "DescribeStacks") }
+    }
+}
+
+pub fn cloudformation_deploy(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let path = expand_user(a.text("template_file") ?? "")
+    if !is_file(path) { fail general("Invalid template path $path") }
+    let text = read_text_file(path)?
+    let (h, at) = try { parse_template(text)? } catch { e => fail yaml_stop(e) }
+    let stack = a.text("stack_name") ?? ""
+    let given = overrides_of(a.values.copy_of("parameter_overrides"))?
+    let tags: Vec<V> = []
+    if a.values.copy_of("tags") is .List(l) { let d = dict_of_words(l, "tags")?; for i in 0..d.len() { tags.push(two_of("Key", text_of(d.keys[i]), "Value", d.values[i])) } }
+    if !(h.all[at] is .Map(_)) { fail h.lacks(at, "get") }
+    // Each with its value, or that it stays as it was.
+    let params: Vec<(V, Option<V>)> = []
+    if h.at(at, "Parameters") is .Some(own) { if h.all[own] is .Map(p) { for k in p.keys { params.push((k.clone(), given_to(given, k)?)) } } }
+    let bucket = a.text("s3_bucket") ?? ""
+    let size = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => s.len, .Err(_) => 0 }
+    if size > 51200 && bucket == "" { fail general("Templates with a size greater than 51,200 bytes must be deployed via an S3 Bucket. Please add the --s3-bucket parameter to your command. The local template will be copied to that S3 bucket and then deployed.") }
+    let store: Option<Uploader> = if bucket == "" { .None } else { .Some(Uploader.open(root, a, top)?) }
+
+    let now = std.sys.Clock.wall().ns
+    let when = When { wall: now / 1_000_000_000, micros: (now % 1_000_000_000 / 1000).to_u32() }.iso()
+    let there = has_stack(mut c, stack)?
+    let known: Vec<str> = []
+    if there {
+        let ask = Dict.new()
+        ask.push("StackName", text_of(stack))
+        let .List(l) = c.must(c.op_named("GetTemplateSummary"), .Map(ask), .None)?.copy_of("Parameters") else { fail general("'Parameters'") }
+        for x in l { known.push(x.str_of("ParameterKey")) }
+    }
+    let rows: Vec<V> = []
+    for p in params {
+        match p.1 {
+            .Some(v) => rows.push(two_of("ParameterKey", p.0, "ParameterValue", v))
+            .None => if there && p.0 is .Str(k) && known.contains(k) { rows.push(two_of("ParameterKey", p.0, "UsePreviousValue", .Bool(true))) }
+        }
+    }
+    let ask = Dict.new()
+    ask.push("ChangeSetName", .Str("awscli-cloudformation-package-deploy-${now / 1_000_000_000}"))
+    ask.push("StackName", text_of(stack))
+    if store.is_none() { ask.push("TemplateBody", text_of(text)) }
+    ask.push("ChangeSetType", .Str(if there { "UPDATE" } else { "CREATE" }))
+    ask.push("Parameters", .List(rows))
+    ask.push("Capabilities", match a.values.copy_of("capabilities") { .Null => .List([]), v => v.clone() })
+    ask.push("Description", .Str("Created by AWS CLI at $when UTC"))
+    ask.push("Tags", .List(tags))
+    if move store is .Some(u) { let place = u.put(std.bytes.of_str(text), ".template")?; ask.push("TemplateURL", .Str(u.link(place)?)) }
+    if !a.values.copy_of("role_arn").is_null() { ask.push("RoleARN", a.values.copy_of("role_arn")) }
+    if !a.values.copy_of("notification_arns").is_null() { ask.push("NotificationARNs", a.values.copy_of("notification_arns")) }
+    let made = c.must(c.op_named("CreateChangeSet"), .Map(ask), .None)?
+    if made.get("Id").is_none() { fail general("'Id'") }
+    let id = made.str_of("Id")
+
+    print("\nWaiting for changeset to be created..\n")
+    let change = Dict.new()
+    change.push("ChangeSetName", text_of(id))
+    change.push("StackName", text_of(stack))
+    if wait_until(mut c, "DescribeChangeSet", "ChangeSetCreateComplete", change, 5)? is .Some(bad) {
+        for key in ["Status", "StatusReason"] { if bad.1.get(key).is_none() { fail general("'$key'") } }
+        let (status, reason) = (bad.1.str_of("Status"), bad.1.str_of("StatusReason"))
+        if !(status == "FAILED" && reason.contains("The submitted information didn't contain changes.") || reason.contains("No updates are to be performed")) { fail general("Failed to create the changeset: ${bad.0} Status: $status. Reason: $reason") }
+        let same = "No changes to deploy. Stack $stack is up to date"
+        if a.is("fail_on_empty_changeset") { fail general(same) }
+        print("\n$same\n")
+        return 0
+    }
+    if !a.is("execute_changeset") {
+        print("Changeset created successfully. Run the following command to review changes:\naws cloudformation describe-change-set --change-set-name $id\n")
+        return 0
+    }
+    change.push("DisableRollback", .Bool(a.is("disable_rollback")))
+    let _ = c.must(c.op_named("ExecuteChangeSet"), .Map(change), .None)?
+    print("Waiting for stack create/update to complete\n")
+    let own = Dict.new()
+    own.push("StackName", text_of(stack))
+    if wait_until(mut c, "DescribeStacks", if there { "StackUpdateComplete" } else { "StackCreateComplete" }, own, 30)?.is_some() {
+        fail general("Failed to create/update the stack. Run the following command\nto fetch the list of events leading up to the failure\naws cloudformation describe-stack-events --stack-name $stack")
+    }
+    print("Successfully created/updated stack - $stack\n")
+    0
+}
+
+// Packaging.
+
+@derive(Copy, Eq)
+priv enum Puts { Url, Parts, Nested }
+
+/// A property that may name a file or a folder here, and what becomes of it.
+priv struct Artifact {
+    kind: str
+    property: str
+    /// Without the property, the folder of the template is meant.
+    usual: bool = false
+    /// Whether a file goes into an archive.
+    zips: bool = false
+    puts: Puts = .Url
+    names: [str; 3] = ["", "", ""]
+}
+
+priv fn artifacts() -> Vec<Artifact> {
+    let bare: [str; 3] = ["Bucket", "Key", "Version"]
+    [
+        Artifact { kind: "AWS::Serverless::Function", property: "CodeUri", usual: true, zips: true },
+        Artifact { kind: "AWS::Serverless::Api", property: "DefinitionUri" },
+        Artifact { kind: "AWS::AppSync::GraphQLSchema", property: "DefinitionS3Location" },
+        Artifact { kind: "AWS::AppSync::Resolver", property: "RequestMappingTemplateS3Location" },
+        Artifact { kind: "AWS::AppSync::Resolver", property: "ResponseMappingTemplateS3Location" },
+        Artifact { kind: "AWS::AppSync::FunctionConfiguration", property: "RequestMappingTemplateS3Location" },
+        Artifact { kind: "AWS::AppSync::FunctionConfiguration", property: "ResponseMappingTemplateS3Location" },
+        Artifact { kind: "AWS::ApiGateway::RestApi", property: "BodyS3Location", puts: .Parts, names: bare.clone() },
+        Artifact { kind: "AWS::Lambda::Function", property: "Code", usual: true, zips: true, puts: .Parts, names: ["S3Bucket", "S3Key", "S3ObjectVersion"] },
+        Artifact { kind: "AWS::ElasticBeanstalk::ApplicationVersion", property: "SourceBundle", usual: true, puts: .Parts, names: ["S3Bucket", "S3Key", ""] },
+        Artifact { kind: "AWS::CloudFormation::Stack", property: "TemplateURL", usual: true, puts: .Nested },
+        Artifact { kind: "AWS::Serverless::Application", property: "Location", usual: true, puts: .Nested },
+        Artifact { kind: "AWS::Serverless::LayerVersion", property: "ContentUri", usual: true, zips: true },
+        Artifact { kind: "AWS::Lambda::LayerVersion", property: "Content", usual: true, zips: true, puts: .Parts, names: ["S3Bucket", "S3Key", "S3ObjectVersion"] },
+        Artifact { kind: "AWS::Glue::Job", property: "Command.ScriptLocation", usual: true },
+        Artifact { kind: "AWS::StepFunctions::StateMachine", property: "DefinitionS3Location", puts: .Parts, names: bare.clone() },
+        Artifact { kind: "AWS::Serverless::StateMachine", property: "DefinitionUri", puts: .Parts, names: bare },
+        Artifact { kind: "AWS::CodeCommit::Repository", property: "Code.S3", zips: true, puts: .Parts, names: ["Bucket", "Key", "ObjectVersion"] },
+    ]
+}
+
+/// The bucket, the key and the version a URL of S3 names.
+priv fn s3_parts(url: str) -> Option<(str, str, Option<str>)> {
+    if !url.starts_with("s3://") { return .None }
+    let rest = "${url[5..]}"
+    let end = rest.len()
+    for i in 0..rest.len() { let b = rest.byte(i); if b == '/' || b == '?' || b == '#' { end = i; break } }
+    let bucket = "${rest[..end]}"
+    let path = "${rest[end..]}"
+    path = "${path[..path.find("#") ?? path.len()]}"
+    let mark = path.find("?") ?? path.len()
+    let versions: Vec<str> = []
+    if mark < path.len() { for p in form_pairs(path[mark + 1..]) { if p.0 == "versionId" && p.1 != "" { versions.push(p.1.clone()) } }; path = "${path[..mark]}" }
+    // What is after a `;` of the last part is no part of the path.
+    let slash = path.rfind("/") ?? 0
+    let semi = path.find_from(";", slash) ?? path.len()
+    path = "${path[..semi]}"
+    if bucket == "" || path == "" { return .None }
+    let from: u64 = 0
+    while from < path.len() && path.byte(from) == '/' { from += 1 }
+    .Some((bucket, "${path[from..]}", if versions.len() == 1 { .Some(versions[0].clone()) } else { .None }))
+}
+
+/// The `n` bytes at `i`, the low one first.
+priv fn low_word(b: [u8], i: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v |= b[i + k].to_u64() << (8 * k) }
+    v
+}
+
+/// `zipfile.is_zipfile`.
+priv fn is_archive(b: [u8]) -> bool {
+    if b.len < 22 { return false }
+    let at = b.len - 22
+    let least: u64 = if at > 65535 { at - 65535 } else { 0 }
+    while !(low_word(b, at, 4) == 0x06054b50 && (at + 22 == b.len && low_word(b, at + 20, 2) == 0 || at + 22 <= b.len)) { if at == least { return false }; at -= 1 }
+    let (count, size, from) = (low_word(b, at + 10, 2), low_word(b, at + 12, 4), low_word(b, at + 16, 4))
+    if count == 0 && size == 0 && from == 0 { return true }
+    // What was put before the archive moves all of it.
+    low_word(b, at + 4, 2) == low_word(b, at + 6, 2) && size >= 46 && at >= size && at - size + 46 <= b.len && low_word(b, at - size, 4) == 0x02014b50
+}
+
+priv fn cfn_zip_entry(path: str, name: str, at: Option<i64>) -> ZipEntry needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let s = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+    let w = when_epoch((at ?? floor_div(s.modified.ns, 1_000_000_000)).to_f64()) ?? When { wall: 0 }
+    let c = civil(w.wall)
+    if c.year < 1980 { fail general("ZIP does not support timestamps before 1980") }
+    ZipEntry { name: name.clone(), data, mode: 0o100000 | s.mode.to_u32() & 0o7777, year: c.year.to_u64(), month: c.month.to_u64(), day: c.day.to_u64(), hour: c.hour.to_u64(), minute: c.minute.to_u64(), second: c.second.to_u64() }
+}
+
+/// What a folder has, in the order the system gives it: Python doesn't sort it, and the sum of the archive hangs on it.
+priv fn listed_as_is(dir: str) -> Vec<std.sys.DirEntry> needs { World } {
+    match try std.os.list_dir(dir) { .Ok(l) => l, .Err(_) => std.sys.Fs.list(dir) ?? [] }
+}
+
+/// The files of a folder in the order the folder has them, then those of each folder in it.
+priv fn walk_folder(dir: str, below: str, mut out: Vec<ZipEntry>) needs { World } fails { Stop } {
+    let inner: Vec<str> = []
+    for e in listed_as_is(dir) {
+        if is_dir("$dir/${e.name}") { inner.push(e.name.clone()) } else { out.push(cfn_zip_entry("$dir/${e.name}", "$below${e.name}", .None)?) }
+    }
+    for name in inner { walk_folder("$dir/$name", "$below$name/", mut out)? }
+}
+
+/// Uploads what a path names: a file, or the archive of a folder.
+priv fn Uploader.artifact(mut u: Uploader, id: str, own: Artifact, value: Option<V>, dir: str, archived: Option<Vec<u8>>) -> str needs { World } fails { Stop } {
+    let path = match value { .Some(v) => py_str(v), .None => dir.clone() }
+    if s3_parts(path).is_some() { return path }
+    if archived is .Some(z) { return u.put(z, "")? }
+    let there = value.is_none() || value is .Some(v) && v is .Str(_)
+    if there && !path.starts_with("/") { path = norm_path(join_path(dir, path)) }
+    if there && is_dir(path) {
+        let all: Vec<ZipEntry> = []
+        walk_folder(abs_path(path), "", mut all)?
+        return u.put(zip_of(all, true), "")?
+    }
+    if there && is_file(path) { return u.put(try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }, "")? }
+    fail general("Parameter ${own.property} of resource $id refers to a file or folder that does not exist $path")
+}
+
+/// Does with the property `own` of a resource what its kind asks for. `props` are its properties.
+priv fn Uploader.export(mut u: Uploader, mut h: Heap, id: str, props: u64, dir: str, own: Artifact) needs { World } fails { Stop } {
+    if h.all[props] is .One(v) && v.is_null() { return }
+    // The map that has it, and its last name.
+    let cut = own.property.find(".") ?? own.property.len()
+    let last = if cut == own.property.len() { own.property.clone() } else { "${own.property[cut + 1..]}" }
+    let holder: Option<u64> = if cut == own.property.len() { .Some(props) } else { h.at(props, own.property[..cut]) }
+    let found: Option<u64> = match holder { .Some(m) => h.at(m, last), .None => .None }
+    let value: Option<V> = .None
+    if found is .Some(at) {
+        match h.all[at] {
+            .Map(p) => { if p.keys.len() > 0 || own.usual { return } }
+            .List(l) => { if l.len() > 0 || own.usual { value = .Some(.Num(h.repr(at, false))) } }
+            .One(v) => { if !v.is_null() && (v.truthy() || own.usual) { value = .Some(v.clone()) } }
+        }
+    }
+    if value.is_none() && !own.usual { return }
+    if own.puts == .Nested {
+        let .Some(v) = value else { return }
+        if !(v is .Str(_)) { fail not_exported(v, own, id, general("'${h.kind(found ?? 0)}' object has no attribute 'startswith'")) }
+        let r = try u.nested(id, own, v, dir)
+        match r { .Ok(url) => { let n = h.add(.One(.Str(url))); h.put(props, last, n) }, .Err(e) => fail not_exported(v, own, id, e) }
+        return
+    }
+    let archived: Option<Vec<u8>> = .None
+    // Seen from where the command runs, not from the template.
+    if own.zips && value is .Some(v) && v is .Str(path) && is_file(path) {
+        let data = std.sys.Fs.read(path) ?? []
+        if !is_archive(data) { archived = .Some(zip_of([cfn_zip_entry(path, split_path(path).1, .Some(std.sys.Clock.wall().ns / 1_000_000_000))?], true)) }
+    }
+    let url = match try u.artifact(id, own, value, dir, archived) { .Ok(url) => url, .Err(e) => fail not_exported(value ?? V.Null, own, id, e) }
+    let made: Thing = .One(text_of(url))
+    if own.puts == .Parts {
+        let (bucket, key, version) = s3_parts(url) ?? ("", "", .None)
+        let d = Dict.new()
+        d.push(own.names[0], .Str(bucket))
+        d.push(own.names[1], .Str(key))
+        if version is .Some(t) && own.names[2] != "" { d.push(own.names[2], text_of(t)) }
+        made = h.all[h.take(.Map(d))].clone()
+    }
+    let n = h.add(made)
+    let map: u64 = match holder { .Some(m) => m, .None => { let m = h.add(.Map(Pairs { keys: [], values: [], ordered: false })); h.put(props, "${own.property[..cut]}", m); m } }
+    h.put(map, last, n)
+}
+
+priv fn not_exported(v: V, own: Artifact, id: str, e: Stop) -> Stop { general("Unable to upload artifact ${py_str(v)} referenced by ${own.property} parameter of $id resource.\n${bare_reason(e.text)}") }
+
+/// Packages the template that a stack in a stack names.
+priv fn Uploader.nested(mut u: Uploader, id: str, own: Artifact, v: V, dir: str) -> str needs { World } fails { Stop } {
+    let path = py_str(v)
+    if s3_parts(path).is_some() || path.starts_with("http://") || path.starts_with("https://") { return path }
+    let full = if path.starts_with("/") { path } else { norm_path(join_path(dir, path)) }
+    if !is_file(full) { fail general("${own.property} parameter of $id resource is invalid. It must be a S3 URL or path to CloudFormation template file. Actual: $full") }
+    let (h, at) = u.package(full)?
+    let place = u.put(std.bytes.of_str(h.yaml(at)), ".template")?
+    u.link(place)?
+}
+
+/// `export_global_artifacts`: the files that `AWS::Include` names.
+priv fn Uploader.includes(mut u: Uploader, mut h: Heap, at: u64, dir: str) needs { World } fails { Stop } {
+    let .Map(p) = h.all[at].clone() else { return }
+    for i in 0..p.keys.len() {
+        let v = p.values[i]
+        if p.keys[i] is .Str(k) && k == "Fn::Transform" {
+            if !(h.all[v] is .Map(_)) { fail h.lacks(v, "get") }
+            if !(h.at(v, "Name") is .Some(n) && h.all[n] is .One(name) && name is .Str(s) && s == "AWS::Include") { continue }
+            let .Some(params) = h.at(v, "Parameters") else { continue }
+            if !(h.all[params] is .Map(_)) { fail h.lacks(params, "get") }
+            let .Some(l) = h.at(params, "Location") else { continue }
+            let place: str = if h.all[l] is .One(x) && x is .Str(s) { s.clone() } else { "" }
+            if place == "" || s3_parts(place).is_some() { continue }
+            let full = join_path(dir, place)
+            if !is_file(full) { fail general("Parameter Location of resource AWS::Include refers to a file or folder that does not exist $full") }
+            let n = h.add(.One(.Str(u.put(std.sys.Fs.read(full) ?? [], "")?)))
+            h.put(params, "Location", n)
+        } else if h.all[v] is .Map(_) { u.includes(mut h, v, dir)? }
+        else if h.all[v] is .List(l) { for x in l.clone() { u.includes(mut h, x, dir)? } }
+    }
+}
+
+priv fn Uploader.resources(mut u: Uploader, mut h: Heap, at: u64, dir: str) needs { World } fails { Stop } {
+    let .Map(p) = h.all[at].clone() else { fail h.lacks(at, "items") }
+    for i in 0..p.keys.len() {
+        let .Str(id) = p.keys[i] else { fail general("'${type_name(p.keys[i])}' object has no attribute 'startswith'") }
+        let own = p.values[i]
+        if id.starts_with("Fn::ForEach::") {
+            let inner: Vec<u64> = if h.all[own] is .List(l) { l.clone() } else { [] }
+            if inner.len() != 3 { fail general("The value of $id has an invalid \"Fn::ForEach::\" format: Must be a list of three entries") }
+            u.resources(mut h, inner[2], dir)?
+            continue
+        }
+        if !(h.all[own] is .Map(_)) { fail h.lacks(own, "get") }
+        let kind: str = if h.at(own, "Type") is .Some(t) && h.all[t] is .One(v) && v is .Str(s) { s.clone() } else { "" }
+        let .Some(props) = h.at(own, "Properties") else { continue }
+        for x in artifacts() { if x.kind == kind { u.export(mut h, id, props, dir, x)? } }
+    }
+}
+
+/// `Template.export`: the template with what it names in the store.
+priv fn Uploader.package(mut u: Uploader, path: str) -> (Heap, u64) needs { World } fails { Stop } {
+    let text = read_text_file(path)?
+    let (h, at) = try { parse_template(text)? } catch { e => fail yaml_stop(e) }
+    if h.loops(at) { fail unsupported("A template that has itself in it") }
+    let dir = split_path(path).0
+    let own = h.all[at].clone()
+    if own is .One(v) && !(v is .Str(_)) { fail general("argument of type '${h.kind(at)}' is not a container or iterable") }
+    if !(own is .Map(_)) { return (h, at) }
+    if h.at(at, "Metadata") is .Some(m) {
+        let .Map(p) = h.all[m].clone() else { fail h.lacks(m, "items") }
+        for i in 0..p.keys.len() { if p.keys[i] is .Str(k) && k == "AWS::ServerlessRepo::Application" { for name in ["ReadmeUrl", "LicenseUrl"] { u.export(mut h, k, p.values[i], dir, Artifact { kind: k.clone(), property: name.clone() })? } } }
+    }
+    if h.at(at, "Resources") is .Some(r) {
+        u.includes(mut h, at, dir)?
+        u.resources(mut h, r, dir)?
+    }
+    (h, at)
+}
+
+pub fn cloudformation_package(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let u = Uploader.open(root, a, top)?
+    let path = a.text("template_file") ?? ""
+    if !is_file(path) { fail general("Invalid template path $path") }
+    let (h, at) = u.package(abs_path(path))?
+    let text = if a.is("use_json") { json_text(try { h.tree(at)? } catch { e => fail yaml_stop(e) }, PRETTY) } else { h.yaml(at) }
+    print("\n")
+    let .Some(out) = a.text("output_template_file") else { print(text); return 0 }
+    write_plain(out, std.bytes.of_str(text))?
+    if out != "" { print("Successfully packaged artifacts and wrote output template to file $out.\nExecute the following command to deploy the packaged template\naws cloudformation deploy --template-file ${abs_path(out)} --stack-name <YOUR STACK NAME>\n") }
+    0
+}

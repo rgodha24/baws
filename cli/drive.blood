@@ -9,31 +9,81 @@ pub struct Top {
     pub query: Option<Query> = .None
     pub paginate: bool = true
     pub words: Vec<str> = []
+    /// Whether `--help` was among them.
+    pub help: bool = false
 }
 
 priv fn asked(d: Dict, key: str) -> Option<str> { match d.copy_of(key) { .Str(s) => .Some(s.clone()), .Num(s) => .Some(s.clone()), _ => .None } }
 
-priv const NOT_HERE: str = "is not supported by baws"
+priv fn asked_profile_of(d: Dict) -> Option<str> { match asked(d, "profile") { .Some("") => .None, other => other } }
 
-/// Runs a command line, and says how it ended.
-pub fn run(words: Vec<str>) -> u8 needs { World } {
-    try { drive(words)? } catch { Stop { code, text } => { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)); code } }
+/// Whether Python would colour what goes to the output. Its own `PYTHON_COLORS` has no effect in the installed `aws`.
+priv fn colours() -> bool needs { World } {
+    if (Vars.var("NO_COLOR") ?? "") != "" { return false }
+    if (Vars.var("FORCE_COLOR") ?? "") != "" { return true }
+    Vars.var("TERM") != .Some("dumb") && std.sys.Stdio.is_tty(1)
 }
 
-priv fn drive(words: Vec<str>) -> u8 needs { World } fails { Stop } {
+/// Runs a command line, and says how it ended.
+pub fn run(words: Vec<str>) -> u8 needs { World, std.sys.Env, std.sys.ProcSys } {
+    let told = Told {}
+    try { drive(words, mut told)? } catch { s => {
+        hand_over(words, s.lack)
+        if !told.early {
+            let session = Session.load(told.profile, .None)
+            told.usual = try { .Some(session.setting("AWS_CLI_ERROR_FORMAT", "cli_error_format")? ?? "enhanced") } catch { _ => .None }
+        }
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str((if s.kind == "ParamValidation" && colours() { s.coloured() } else { s.clone() }).shown(told)))
+        s.code
+    } }
+}
+
+priv fn drive(words: Vec<str>, mut told: Told) -> u8 needs { World } fails { Stop } {
     let root = root_table()
+    first_pass(words, mut told)?
     check_prompt(words)?
     let aliases = load_aliases()
     let (actions, names) = top_actions(root, aliases)
-    let p = try { parse_args(actions, words)? } catch { e => fail usage_stop(e) }
+    let p = try { parse_args(actions, words)? } catch { e => help_asked(actions, words) ?? fail usage_stop(e) }
     if p.version { print("${version_line(root)}\n"); return 0 }
-    let command = py_str(p.values.copy_of("command"))
+    let command = asked(p.values, "command") ?? "help"
+    told.format = asked(p.values, "cli_error_format")
+    told.color = asked(p.values, "color") == .Some("on")
+    told.profile = asked_profile_of(p.values)
     let top = top_of(p.values)?
     top.words = p.rest.clone()
     if aliases.copy_of("toplevel") is .Map(own) {
         if own.copy_of(command) is .Str(line) { return run_alias(root, actions, names, command, line.trim(), mut top)? }
     }
+    // The real one goes through a proxy that speaks TLS. Without it, `send_wire` says so once the proxy is needed.
+    if proxy_has_tls() && other_aws().is_some() && command != "configure" && command != "help" && !top.words.contains("help") { fail unsupported("An HTTPS proxy") }
     dispatch(root, names, command, mut top)?
+}
+
+/// The reference first looks for these two, with a parser of its own and before any setting is read.
+priv fn first_pass(words: Vec<str>, mut told: Told) fails { Stop } {
+    let two: Vec<Action> = [Action { option: "--profile", dest: "profile", nargs: ONE }, Action { option: "--debug", dest: "debug", nargs: NONE, action: STORE_TRUE }]
+    try { let _ = parse_args(two, words)? } catch { e => { told.early = true; fail bad_params("${e.message}\n\nusage: $FIRST_USAGE") } }
+}
+
+/// `--help` shows help even where the rest of the line is wrong, or there is no command.
+priv fn help_asked(actions: Vec<Action>, words: Vec<str>) -> Option<Parsed> {
+    let eased: Vec<Action> = []
+    for a in actions { let b = a.clone(); if b.nargs == ONE { b.nargs = MAYBE }; b.required = false; eased.push(b) }
+    let p = try { parse_args(eased, words)? } catch { _ => return .None }
+    if p.version || p.values.copy_of("help").truthy() { .Some(move p) } else { .None }
+}
+
+/// The names an option could have been meant to have.
+pub fn known_options(t: Table, args: Vec<Arg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        if a.extra != 0 && t.field_is(a.extra, "undocumented") { continue }
+        if a.option != 0 { out.push("${t.str(a.option)[2..]}") } else if a.nargs == 99 { out.push(t.str(a.name)) }
+    }
+    let root = root_table()
+    for n in root.names_in(root.field(root.meta_word(0), "options")) { out.push(n.clone()) }
+    out
 }
 
 /// The arguments before a command, and the names of all commands.
@@ -60,7 +110,7 @@ priv fn dispatch(root: Table, names: Vec<str>, command: str, mut top: Top) -> u8
     special_command(root, root, 0, c, command, mut top)?
 }
 
-pub fn unsupported(what: str) -> Stop { general("$what $NOT_HERE.") }
+pub fn unsupported(what: str) -> Stop { general("$what is not supported by baws. Where the AWS CLI is installed too, baws passes this on to it.").lacks(.Early) }
 
 pub fn print(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text)) }
 
@@ -70,7 +120,7 @@ priv fn check_prompt(words: Vec<str>) needs { World } fails { Stop } {
     let on = words.contains("--cli-auto-prompt")
     let off = words.contains("--no-cli-auto-prompt")
     if on && off { fail bad_params("Both --cli-auto-prompt and --no-cli-auto-prompt cannot be specified at the same time.") }
-    if words.contains("help") || words.contains("--version") || off { return }
+    if words.contains("help") || words.contains("--help") || words.contains("--version") || off { return }
     if on { fail unsupported("Auto-prompt") }
     if std.text.lower(Vars.var("AWS_CLI_AUTO_PROMPT") ?? "") == "on" { fail unsupported("Auto-prompt") }
 }
@@ -82,7 +132,7 @@ priv fn version_line(root: Table) -> str needs { Vars, std.sys.Fs } {
     let ran = match env { .Some(e) => " exec-env/$e", .None => "" }
     let begin = "aws-cli/${root.field_str(meta, "version")} Python/${root.field_str(meta, "python")}"
     let (system, release, arch) = Vars.kernel()
-    if std.os.target() is .MacOs { return "$begin $system/$release$ran source/$arch" }
+    if std.os.target() is .MacOs { return "$begin $system/$release$ran exe/$arch" }
     let distro: str = "unknown"
     let major: str = ""
     for line in std.text.from_utf8_lossy(std.sys.Fs.read("/etc/os-release") ?? []).split("\n") {
@@ -93,7 +143,7 @@ priv fn version_line(root: Table) -> str needs { Vars, std.sys.Fs } {
         if line.starts_with("ID=") { distro = std.text.lower(plain).replace(" ", "_") }
         if line.starts_with("VERSION_ID=") { major = "${plain[..plain.find(".") ?? plain.len()]}" }
     }
-    "$begin $system/$release$ran source/$arch.$distro${if major == "" { "" } else { ".$major" }}"
+    "$begin $system/$release$ran exe/$arch.$distro${if major == "" { "" } else { ".$major" }}"
 }
 
 /// The handlers of `top-level-args-parsed` and `session-initialized`.
@@ -109,17 +159,25 @@ priv fn top_of(values: Dict) -> Top needs { World } fails { Stop } {
     }
     g.sign = values.copy_of("sign_request").truthy() || values.copy_of("sign_request").is_null()
     if values.copy_of("verify_ssl") is .Bool(false) { fail unsupported("--no-verify-ssl") }
-    if asked(values, "ca_bundle") is .Some(path) { g.times.bundle = path.clone() }
-    if asked(values, "read_timeout") is .Some(t) { g.times.read = 1000 * seconds_of(t)? }
-    if asked(values, "connect_timeout") is .Some(t) { g.times.connect = 1000 * seconds_of(t)? }
-    let s = Session.load(asked(values, "profile"), asked(values, "region"))
+    if asked(values, "read_timeout") is .Some(t) { g.times.read = 1000 * seconds_of(t)?; g.times.bad = bad_time("read", t) }
+    if asked(values, "connect_timeout") is .Some(t) { g.times.connect = 1000 * seconds_of(t)?; let bad = bad_time("connect", t); if bad != "" { g.times.bad = bad } }
+    let s = Session.load(asked_profile_of(values), asked(values, "region"))
     let own: V = try { s.scoped()? } catch { _ => .Null }
-    if g.times.bundle == "" { g.times.bundle = Vars.var("AWS_CA_BUNDLE") ?? own.copy_of("ca_bundle").text_or("") }
+    let bundle = asked(values, "ca_bundle")
+    if bundle.is_none() { bundle = Vars.var("AWS_CA_BUNDLE") }
+    if bundle.is_none() && own.copy_of("ca_bundle") is .Str(p) { bundle = .Some(p.clone()) }
+    if bundle.is_none() { bundle = Vars.var("REQUESTS_CA_BUNDLE") }
+    if bundle is .Some(p) { g.times.bundle = if p == "" { " " } else { p.clone() } }
     let format = own.copy_of("cli_timestamp_format").text_or("iso8601")
     match format { "wire" => g.wire_times = true, "iso8601" => {}, _ => fail bad_config("Unknown cli_timestamp_format value: $format, valid values are \"wire\" or \"iso8601\"") }
     let blobs = asked(values, "cli_binary_format") ?? own.copy_of("cli_binary_format").text_or("base64")
     match blobs { "raw-in-base64-out" => g.raw_blobs = true, "base64" => {}, _ => fail general(py_repr(blobs)) }
-    Top { values: values.clone(), s, g, query, paginate: !(values.copy_of("paginate") is .Bool(false)) }
+    Top { values: values.clone(), help: values.copy_of("help").truthy(), s, g, query, paginate: !(values.copy_of("paginate") is .Bool(false)) }
+}
+
+/// What is wrong with a timeout below nothing.
+priv fn bad_time(name: str, t: str) -> str {
+    match py_int(t) { .Some(n) => if n.starts_with("-") { "Attempted to set $name timeout to $n, but the timeout cannot be set to a value less than or equal to 0." } else { "" }, .None => "" }
 }
 
 priv fn seconds_of(t: str) -> u64 fails { Stop } {
@@ -143,13 +201,16 @@ pub fn shell_quoted(s: str) -> str {
 priv fn run_shell(line: str, words: Vec<str>) -> u8 needs { World } fails { Stop } {
     let text = "${line[1..]}"
     for w in words { text.push(" ${shell_quoted(w)}") }
-    let c = std.sys.command("/bin/sh")
-    std.sys.arg(mut c, "-c")
-    std.sys.arg(mut c, text)
-    c.stdout = .Inherit
-    c.stderr = .Inherit
-    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: '/bin/sh'") }
-    match out.status { .Code { code } => code, .Signal { number } => 128 + number, _ => 1 }
+    match run_inside(["/bin/sh", "-c", text], .None, []) {
+        .Ok(status) => match status { .Code { code } => code, .Signal { number } => 128 + number, _ => 1 }
+        .Err(kind) => fail general("${os_error(kind)}: '/bin/sh'")
+    }
+}
+
+priv fn run_alias_line(line: str, top: Top) -> u8 needs { World } fails { Stop } {
+    let words = top.words.clone()
+    if top.help { words.push("--help") }
+    run_shell(line, words)?
 }
 
 /// What an alias stands for: a command, and `top` with its options and words.
@@ -174,7 +235,7 @@ priv fn alias_top(actions: Vec<Action>, before: Vec<str>, name: str, line: str, 
 }
 
 priv fn run_alias(root: Table, actions: Vec<Action>, names: Vec<str>, name: str, line: str, mut top: Top) -> u8 needs { World } fails { Stop } {
-    if line.starts_with("!") { return run_shell(line, top.words)? }
+    if line.starts_with("!") { return run_alias_line(line, top)? }
     let (command, next) = alias_top(actions, [], name, line, top)?
     // An alias may stand for another, but not for itself.
     if command != name && load_aliases().copy_of("toplevel") is .Map(own) {
@@ -194,7 +255,7 @@ priv fn service_command(root: Table, i: u64, service: str, mut top: Top) -> u8 n
     let t = service_table(i)
     let from = t.meta_word(3)
     let count = t.meta_word(4)
-    let which = sub_action(t, from, count, "operation", ONE)
+    let which = sub_action(t, from, count, "operation", if top.help { MAYBE } else { ONE })
     let aliases = load_aliases()
     let mine: V = .Null
     for i in 0..aliases.len() { if std.text.join(aliases.keys[i].split_whitespace(), " ") == "command $service" { mine = aliases.values[i].clone() } }
@@ -202,12 +263,12 @@ priv fn service_command(root: Table, i: u64, service: str, mut top: Top) -> u8 n
     if mine is .Map(d) { for k in d.keys { if !which.choices.contains(k) { which.choices.push(k.clone()) } } }
     which.choices.push("help")
     let p = try { parse_args([which], top.words)? } catch { e => fail usage_stop(e) }
-    let name = py_str(p.values.copy_of("operation"))
-    if name == "help" { return help(service)? }
+    let name = asked(p.values, "operation") ?? "help"
+    if name == "help" { return help(service, true, top)? }
     top.words = p.rest.clone()
     if mine.copy_of(name) is .Str(text) {
         let line = "${text.trim()}"
-        if line.starts_with("!") { return run_shell(line, top.words)? }
+        if line.starts_with("!") { return run_alias_line(line, top)? }
         let (_, next) = alias_top(top_actions(root, aliases).0, [service.clone()], name, line, top)?
         if !real.contains(name) {
             if next.words.len() > 0 && next.words[0] == name { fail general("maximum recursion depth exceeded") }
@@ -233,23 +294,29 @@ pub fn operation(root: Table, t: Table, service: u64, c: Cmd, command: str, name
     let args: Vec<Arg> = []
     for i in c.args..c.args + c.arg_count { args.push(t.arg(i)) }
     let actions: Vec<Action> = []
-    for a in args { if a.nargs != 99 { actions.push(action_of(t, a, a.required && !eased)) } }
+    let given = if waiter.is_some() { V.Null } else { emr_given(command, top)? }
+    for a in args { if a.nargs != 99 { actions.push(action_of(t, a, a.required && !eased && !emr_gives(given, t.str(a.name)))) } }
     if c.sub_count > 0 {
         let sub = sub_words(t, c, args, words)?
         if sub is .Some(found) { top.words = found.1.clone(); let k = c.subs; while !t.is(t.cmd(k).name, found.0) { k += 1 }; return special_command(root, t, service, t.cmd(k), "$command $name ${found.0}", mut top)? }
     }
     let page = if waiter.is_some() { "$command wait $name" } else { "$command $name" }
-    if words.len() == 1 && words[0] == "help" { return help(page)? }
+    if top.help || words.len() == 1 && words[0] == "help" { return help(page, false, top)? }
     if c.sub_count > 0 { actions.push(sub_action(t, c.subs, c.sub_count, "subcommand", MAYBE)) }
     actions.push(Action { option: "", dest: "help", nargs: MAYBE })
     let p = try { parse_args(actions, words)? } catch { e => fail usage_stop(e) }
     let rest = p.rest.clone()
-    if asked(p.values, "help") is .Some(h) { if h == "help" { return help(page)? }; if h != "" { rest.push(h.clone()) } }
-    if rest.len() > 0 { fail unknown_options(rest) }
+    if asked(p.values, "help") is .Some(h) { if h == "help" { return help(page, false, top)? }; if h != "" { rest.push(h.clone()) } }
+    if rest.len() > 0 { fail unknown_options(rest, known_options(t, args)) }
+    let skeleton = asked(p.values, "generate_cli_skeleton") ?? ""
+    if skeleton == "yaml-input" { fail unsupported("--generate-cli-skeleton yaml-input") }
+    let live = skeleton == "" && waiter.is_none() && op.flags & OP_EVENTS_OUT != 0
+    if live && command != "s3api" { fail unsupported("Event stream output of $command $name") }
 
     if op.pages != 0 { check_paging(t, op, args, p.values, mut top)? }
     if op.more != 0 && t.field(op.more, "exclusive") != 0 { check_exclusive(t.value(t.field(op.more, "exclusive")), p.values)? }
     check_together(command, name, args, t, p.values)?
+    let watch: Option<EcsAfter> = if command == "ecs" && waiter.is_none() { ecs_after(name, p.values, skeleton != "input")? } else { .None }
     let made = Made { params: Dict.new(), paging: Dict.new() }
     for a in args {
         let value = p.values.copy_of(t.str(a.py_name))
@@ -260,9 +327,7 @@ pub fn operation(root: Table, t: Table, service: u64, c: Cmd, command: str, name
         let own = page_inputs(t, op)
         for k in made.params.keys { if own.contains(k) { top.paginate = false } }
     }
-    let skeleton = asked(p.values, "generate_cli_skeleton") ?? ""
     if skeleton == "input" { print(json_text(if op.input == 0 { V.Map(Dict.new()) } else { skeleton_of(t, op.input - 1, false, "", []) }, Style { indent: 4 })); print("\n"); return 0 }
-    if skeleton == "yaml-input" { fail unsupported("--generate-cli-skeleton yaml-input") }
     if !top.g.raw_blobs && op.input != 0 { if decoded_blobs(t, op.input - 1, .Map(made.params.clone()))? is .Map(d) { made.params = d.clone() } }
 
     let session = if skeleton == "output" { "" } else { match "$command $name" { "ssm start-session" => "ssm", "ecs execute-command" => "ecs", _ => "" } }
@@ -282,18 +347,21 @@ pub fn operation(root: Table, t: Table, service: u64, c: Cmd, command: str, name
         client.rehearse(op, .Map(made.params.clone()))?
         let v = if op.output == 0 { V.Map(Dict.new()) } else { skeleton_of(t, op.output - 1, true, "", []) }
         if op.output != 0 { validate(t, op.output - 1, v)? }
+        if made.notes.has("launch key") { v = after_command(command, name, move v, made)? }
+        if watch is .Some(w) { v = w.run(root, service, move v, top)? }
         return show(t.str(op.name), v, top)?
     }
     if session == "ssm" { return ssm_session(mut client, op, made.params, top)? }
     if session == "ecs" { return ecs_session(mut client, op, made.params, top)? }
     if waiter is .Some(w) { return wait_for(mut client, op, .Map(made.params.clone()), w)? }
-    if op.flags & OP_EVENTS_OUT != 0 { fail unsupported("Event stream output of $command $name") }
     if op.pages != 0 && top.paginate {
         let walk = Walk.open(move client, op, made.params, made.paging)?
         return show_pages(t.str(op.name), mut walk, top)?
     }
     let v = client.must(op, .Map(made.params.clone()), made.outfile)?
+    if live { save_records(v, made.outfile ?? "", t.str(op.name), top.g.times.read)?; v = .Map(Dict.new()) }
     let left = after_command(command, name, move v, made)?
+    if watch is .Some(w) { left = w.run(root, service, move left, top)? }
     show(t.str(op.name), left, top)?
 }
 
@@ -375,7 +443,7 @@ priv fn add_argument(t: Table, op: Op, a: Arg, command: str, name: str, given: V
         made.paging.set(key, move value)
         return
     }
-    if t.is_class(a, "StreamingOutputArgument") { if value is .Str(path) { made.outfile = .Some(path.clone()) }; return }
+    if t.is_class(a, "StreamingOutputArgument") || t.is_class(a, "S3SelectStreamOutputArgument") { if value is .Str(path) { made.outfile = .Some(path.clone()) }; return }
     if t.is_class(a, "CliInputJSONArgument") || t.is_class(a, "CliInputYAMLArgument") || t.is_class(a, "GenerateCliSkeletonArgument") { return }
     special_argument(t, op, a, command, name, value, all, mut made)?
 }
@@ -389,7 +457,7 @@ priv fn load_input(values: Dict, mut made: Made) needs { World } fails { Stop } 
     let given = if yaml.is_some() { yaml } else { json }
     let .Some(text) = given else { return }
     if try { param_file(text)? } catch { Unloadable { message } => fail general(message) } is .Some(v) { text = match v { .Bytes(b) => std.text.from_utf8_lossy(b), v => py_str(v) } }
-    let v: V = if kind == "yaml" { try { parse_yaml(text)? } catch { BadYaml { line, what } => fail bad_param("cli-input-yaml", "Invalid YAML received, or more of it than baws reads: $what in line $line.") } }
+    let v: V = if kind == "yaml" { try { parse_yaml(text)? } catch { BadYaml { line, what } => fail bad_param("cli-input-yaml", "Invalid YAML received, or more of it than baws reads: $what in line $line.").lacks(.Late) } }
         else { try { parse_json(text)? } catch { _ => fail bad_param("cli-input-json", "Invalid JSON received.") } }
     let .Map(d) = v else { fail bad_param("--cli-input-$kind", "Invalid type: expecting map, received ${py_type(v)}") }
     for i in 0..d.len() { if !made.params.has(d.keys[i]) { made.params.push(d.keys[i], d.values[i].clone()) } }
@@ -430,24 +498,32 @@ priv fn searched(top: Top, move v: V) -> V fails { Stop } {
     match top.query { .Some(q) => try { q.search(v)? } catch { BadQuery { message } => fail general(message) }, .None => v }
 }
 
-priv fn known_output(o: str) fails { Stop } { match o { "json" | "text" | "table" | "yaml" | "yaml-stream" => {}, _ => fail general("Unknown output type: $o") } }
+priv fn known_output(o: str) fails { Stop } { match o { "json" | "text" | "table" | "yaml" | "yaml-stream" | "off" => {}, _ => fail general("Unknown output type: $o") } }
 
 /// Prints an answer as `--output` and `--query` say.
 pub fn show(name: str, move v: V, top: Top) -> u8 needs { World } fails { Stop } {
     let o = output_of(top)?
     known_output(o)?
+    if o == "off" { return 0 }
     let out = searched(top, move v)?
     match o {
         "json" => if !(out is .Map(d) && d.len() == 0) { put(top, "${json_text(out, PRETTY)}\n")? }
         "yaml" => if !(out is .Map(d) && d.len() == 0) { put(top, yaml_text(out))? }
         "yaml-stream" => if !(out is .Map(d) && d.len() == 0) { put(top, yaml_text(.List([out])))? }
-        "text" => put(top, text_output(out))?
+        "text" => put_text(top, out)?
         _ => {
             let color = match asked(top.values, "color") ?? "auto" { "on" => true, "off" => false, _ => std.sys.Stdio.is_tty(1) }
             put(top, table_output(name, out, color, terminal_width())?)?
         }
     }
     0
+}
+
+priv fn put_text(top: Top, v: V) needs { World } fails { Stop } {
+    let out: str = ""
+    let done = try text_output(mut out, v)
+    put(top, out)?
+    done?
 }
 
 pub fn terminal_width() -> u64 needs { std.sys.Tty } {
@@ -460,19 +536,20 @@ pub fn terminal_width() -> u64 needs { std.sys.Tty } {
 priv fn show_pages(name: str, mut w: Walk, top: Top) -> u8 needs { World } fails { Stop } {
     let o = output_of(top)?
     known_output(o)?
+    if o == "off" { while w.next()? is .Some(_) {}; return 0 }
     if o == "text" {
         let first = true
         while w.next()? is .Some(page) {
             let part = w.part(page, first)?
             first = false
-            put(top, text_output(searched(top, part)?))?
+            put_text(top, searched(top, part)?)?
         }
         if w.resume is .Some(token) {
             let inner = Dict.new()
             inner.push("NextToken", text_of(token))
             let outer = Dict.new()
             outer.push("NextToken", .Map(inner))
-            put(top, text_output(searched(top, .Map(outer))?))?
+            put_text(top, searched(top, .Map(outer))?)?
         }
         return 0
     }

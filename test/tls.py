@@ -101,6 +101,7 @@ def main():
     make_certificates()
     PORTS.update(good=serve(Server, 'good'), other=serve(Server, 'other'), proxy=serve(Proxy), ending=Ending().port, pages=serve(Pages, 'good'), plain=serve(Pages))
     open(HOME + '/up', 'wb').write(b'q' * 3000000)
+    os.makedirs(HOME + '/.aws', exist_ok=True); open(HOME + '/.aws/config', 'w').write('[default]\ns3 =\n  preferred_transfer_client = classic\n')
     ca, at = {'AWS_CA_BUNDLE': D + '/ca.pem'}, lambda n: ['--endpoint-url', f'https://s.localhost:{PORTS[n]}']
     via = {**ca, 'HTTPS_PROXY': f'http://127.0.0.1:{PORTS["proxy"]}'}
     tables, bases = ['dynamodb', 'list-tables'], ['timestream-write', 'list-databases']
@@ -119,8 +120,8 @@ def main():
         for binary in (REFERENCE, OURS):
             SEEN.clear(); Pages.count = 0
             p = subprocess.run([binary, *words, '--region', 'us-east-1'], cwd=HOME, capture_output=True, text=True, timeout=60,
-                               env={'PATH': os.environ['PATH'], 'HOME': HOME, 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE', 'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_MAX_ATTEMPTS': '1', **env})
-            sides.append((p.returncode, p.stdout, re.sub(r"doesn't match .*", "doesn't match", p.stderr), list(SEEN)))
+                               env={'PATH': os.environ['PATH'], 'BAWS_FALLBACK': 'off', 'HOME': HOME, 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE', 'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_MAX_ATTEMPTS': '1', **env})
+            sides.append((p.returncode, p.stdout, re.sub(r"doesn't match .*", "doesn't match", p.stderr).replace('_ssl.c:1085', '_ssl.c:1087'), list(SEEN)))
         if sides[0] != sides[1]: bad += 1; print('#', *words, Server.failing or '', {k: v for k, v in env.items() if k not in via}, '\n  reference:', repr(sides[0])[:900], '\n  ours:     ', repr(sides[1])[:900])
     shutil.rmtree(D)
     print(f'{len(cases)} commands, {len(cases) - bad} the same, {bad} different')
@@ -152,6 +153,8 @@ class Ending:
         pump(s.do_handshake); flush()
         ask = b''
         while b'\r\n\r\n' not in ask: ask += pump(lambda: s.read(65536))
+        # All of it: what is left unread when the connection closes takes the answer away with it.
+        while len(ask) < ask.index(b'\r\n\r\n') + 4 + int(re.search(rb'(?i)content-length: (\d+)', ask)[1]): ask += pump(lambda: s.read(65536))
         how, bad = Ending.how, 'bad' in Ending.how
         body = b'{"__type": "ClusterNotFoundException", "message": "No."}' if bad else b'{"serviceArns": ["' + b'x' * (300000 if 'big' in how else 5) + b'"]}'
         head = b'HTTP/1.1 %d X\r\nContent-Length: %d\r\nConnection: close\r\n\r\n' % (400 if bad else 200, len(body))

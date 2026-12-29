@@ -56,11 +56,13 @@ def go(url, **k):
     r = urllib.request.Request(url, **k)
     try: a = urllib.request.urlopen(r); open(os.environ['HOME'] + '/shown', 'ab').write(b'%d ' % a.status + a.read())
     except urllib.error.HTTPError as e: open(os.environ['HOME'] + '/shown', 'ab').write(b'%d\\n' % e.code)
+busy = os.environ['HOME'] + '/busy'; open(busy, 'w').close()
 if os.fork(): sys.exit()
 if how == 'agree': go(back + '?code=the%2Bcode+1&state=' + state)
-if how == 'deny': go(back + '?error=access_denied&error_description=no')
-if how == 'forged': go(back + '?code=c&state=other')
+if how == 'deny': go(back + '?error=access_denied&error_description=no'); go(back + '?error=access_denied&error_description=no&state=' + state)
+if how == 'forged': go(back + '?code=c&state=other'); go(back + '?code=c&state=' + state)
 if how == 'slow': go(back.replace('/oauth/callback', '/favicon.ico')); go(back + '?code=c'); go(back + '?code=&state=x'); go(back, method='POST', data=b'x'); go(back + '?x=1&state=' + state + '&code=c&code=d#f')
+os.remove(busy)
 '''
 
 def later(n): return int(time.time()) + n
@@ -134,6 +136,16 @@ CHANCE = [(re.compile(rb'(?<=state=)[0-9a-f-]{36}'), b'STATE'), (re.compile(rb'(
 def tidy(b):
     for find, put in CHANCE: b = find.sub(put, b)
     return b
+
+
+def settled(run):
+    """The browser has all of its answer a moment after the command ends."""
+    def whole(*a, **k):
+        out, until = run(*a, **k), time.time() + 5
+        while os.path.exists(HOME + '/busy') and time.time() < until: time.sleep(.01)
+        return out
+    return whole
+diff.run_reference, diff.run_ours = settled(diff.run_reference), settled(diff.run_ours)
 
 
 def one(i):

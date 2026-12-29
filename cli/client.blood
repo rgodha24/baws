@@ -11,6 +11,8 @@ pub struct Globals {
     pub wire_times: bool = false
     /// The profiles that got here through a `credential_process`, for the next one to know.
     pub chain: str = ""
+    /// How often a call is sent at most, where the settings have no say in it: 0 leaves it to them.
+    pub tries: u64 = 0
 }
 
 pub struct Client {
@@ -38,8 +40,22 @@ pub struct Client {
     found: Dict
     /// Whether the bodies it is given are parts of files.
     pub from_files: bool = false
+    /// Whether a streamed body is written out as it comes, before it is known whether it is right.
+    pub to_out: bool = false
+    /// The tag that such a body has to have, or "".
+    pub wanted: str = ""
+    /// Whether it says what goes wrong as the new client for transfers does.
+    pub fresh: bool = false
+    /// Whether the last answer was an error that began as a success.
+    pub late: bool = false
+    /// Whether the sum of a body goes in front of it even where it could follow.
+    pub sums_first: bool = false
     /// Whether the last request was answered before its body was sent.
     pub refused: bool = false
+    /// The key that says whose the token of a login is.
+    pub proof: Option<ProofKey> = .None
+    /// The token that all calls go with, whatever the profile prefers.
+    pub bearer: Option<str> = .None
 }
 
 pub fn root_table() -> Table { Table.open(ROOT.to_vec()) }
@@ -107,9 +123,11 @@ pub fn Client.open(root: Table, i: u64, s: Session, g: Globals, place: Option<st
         if plain != name { fips = true; asked = .Some(plain) }
     }
     let prefix = meta.str_of("prefix")
+    if s.scoped()?.get("s3") is .Some(v) && v is .Str(t) && t == "" { fail general(NO_SECTION) }
     let dual = if (prefix == "s3" || prefix == "s3-control") && is_true(s.s3_setting("use_dualstack_endpoint")?) { true } else { is_true(s.setting("AWS_USE_DUALSTACK_ENDPOINT", "use_dualstack_endpoint")?) }
     let endpoint: Option<str> = match g.endpoint { .Some(u) => .Some(u.clone()), .None => configured_endpoint(s, id)? }
     if endpoint is .Some(u) { let parts = split_url(u); if parts.authority == "" || !is_host(parts.authority) { fail general("Invalid endpoint: $u") } }
+    if g.times.bad != "" { fail general(g.times.bad) }
     let c = Client {
         service: id, partitions: root.value(root.field(root.meta_word(0), "partitions")), s: s.clone(), g: g.clone(),
         own: asked.clone(), signing_place: asked.clone(), asked, signing_name: meta.str_of("signingName"), signature: meta.str_of("signature"),
@@ -118,7 +136,7 @@ pub fn Client.open(root: Table, i: u64, s: Session, g: Globals, place: Option<st
     let want = c.asked.clone() ?? ""
     let listed = false
     if c.meta.copy_of("regions") is .List(rows) { for row in rows { if row is .List(r) && py_str(r[0]) == want { listed = true; c.signing_name = py_str(r[3]); c.signature = py_str(r[4]); break } } }
-    if c.asked.is_none() && !listed { fail bad_config("You must specify a region. You can also configure your region by running \"aws configure\".") }
+    if c.asked.is_none() && !listed { fail no_region() }
     if c.endpoint.is_none() || prefix == "s3" && c.asked.is_none() {
         let seen = c.asked.is_some()
         if c.meta.copy_of("regions") is .List(rows) {
@@ -132,8 +150,10 @@ pub fn Client.open(root: Table, i: u64, s: Session, g: Globals, place: Option<st
                 }
             }
         }
-        if !seen { fail bad_config("You must specify a region. You can also configure your region by running \"aws configure\".") }
+        if !seen { fail no_region() }
     }
+    if g.times.bundle != "" && g.times.bundle.trim() == "" { fail general("Invalid CA bundle: the configured value (ca_bundle, AWS_CA_BUNDLE, REQUESTS_CA_BUNDLE, or verify) resolved to an empty or whitespace-only string. Provide a valid path to a CA bundle file.") }
+    let _ = c.plain_express()?
     c
 }
 
@@ -196,6 +216,12 @@ priv fn Client.known(mut c: Client, name: str, op: Op, params: Dict) -> V needs 
     }
 }
 
+/// Whether the sessions of directory buckets are turned off, where something says so.
+priv fn Client.plain_express(c: Client) -> Option<bool> needs { Vars } fails { Stop } {
+    let .Some(v) = c.s.setting("AWS_S3_DISABLE_EXPRESS_SESSION_AUTH", "s3_disable_express_session_auth")? else { return .None }
+    match std.text.lower(v) { "true" => .Some(true), "false" => .Some(false), _ => fail general("Invalid value \"$v\" for s3_disable_express_session_auth. Value must be a boolean") }
+}
+
 priv fn snake(name: str) -> str {
     let out: str = ""
     for i in 0..name.len() {
@@ -225,6 +251,7 @@ priv fn Client.rule_params(mut c: Client, op: Op, params: Dict) -> Dict needs { 
         if v.is_null() && paths.get(name).is_some() {
             v = try { parse_query(paths.str_of(name))?.search(.Map(params.clone()))? } catch { _ => .Null }
         }
+        if v.is_null() && c.service == "s3" && name == "DisableS3ExpressSessionAuth" { if c.plain_express()? is .Some(b) { v = .Bool(b) } }
         if v.is_null() && c.service == "s3" { let key = snake(name); if c.s.s3_setting(key)? is .Some(x) { if c.meta.copy_of("context") is .List(own) { for o in own { if py_str(o) == name { v = .Bool(std.text.lower(x) == "true") } } } } }
         if v.is_null() { v = c.known(c.t.str(c.t.node(at, p + 2)), op, params)? }
         if !v.is_null() { out.push(name, move v) }
@@ -272,16 +299,31 @@ priv fn Client.discovered(mut c: Client, op: Op) -> Option<str> needs { Work } f
     if !needed && how != "true" { return .None }
     if c.found.copy_of("place") is .Str(known) { return .Some(known.clone()) }
     let other = c.op_named("DescribeEndpoints")
-    let r = try { c.ask(other, .Map(Dict.new()), .None)? } catch { Stop { text, code } =>
-        if text.contains("Could not connect") || text.contains("timeout") { if needed { fail general("Endpoint Discovery failed to refresh the required endpoints.") } else { return .None } } else { fail Stop { text, code } }
+    let r = try { c.ask(other, .Map(Dict.new()), .None)? } catch { s =>
+        if s.text.contains("Could not connect") || s.text.contains("timeout") { if needed { fail general("Endpoint Discovery failed to refresh the required endpoints.") } else { return .None } } else { fail s }
     }
-    let v = match move r { .Ok(v) => v, .Err(f) => fail Stop { code: 254, text: "\n${f.line("DescribeEndpoints")}\n" } }
+    let v = match move r { .Ok(v) => v, .Err(f) => fail refused_call(f, "DescribeEndpoints") }
     let .List(all) = v.copy_of("Endpoints") else { return .None }
     if all.len() == 0 { return .None }
     let at = all[0].str_of("Address")
     if !at.starts_with("http") { at = "https://$at" }
     c.found.set("place", text_of(at))
     .Some(at)
+}
+
+/// How the profile wants calls signed, of the ways the service takes; empty where nothing is said.
+priv fn Client.preferred(c: Client, name: str) -> str needs { Vars } fails { Stop } {
+    let all: Vec<str> = []
+    if c.meta.copy_of("auth") is .List(l) { for x in l { all.push(py_str(x)) } }
+    if name == "bedrock" && all.contains("httpBearerAuth") && Vars.var("AWS_BEARER_TOKEN_BEDROCK").is_some() { return "bearer" }
+    let said = c.s.setting("AWS_AUTH_SCHEME_PREFERENCE", "auth_scheme_preference")? ?? ""
+    if said == "" || all.len() == 0 { return "" }
+    for x in "$said,${std.text.join(all, ",")}".split(",") {
+        let one = x.replace(" ", "").replace("\t", "")
+        if !all.contains(one) { continue }
+        match one { "sigv4" => return "v4", "sigv4a" => return "v4a", "httpBearerAuth" => return "bearer", "noAuth" => return "none", _ => {} }
+    }
+    ""
 }
 
 /// Where a call goes and how it is signed.
@@ -307,6 +349,11 @@ priv fn Client.aim(mut c: Client, op: Op, params: Dict) -> Aim needs { Work } fa
         if kind == "" { fail general("Unknown Signature Version: ${py_str(all)}.") }
     }
     if !c.g.sign { kind = "none" }
+    else if c.bearer.is_some() { kind = "bearer" }
+    else if kind == "" {
+        kind = c.preferred(out.name)?
+        if kind == "v4a" { out.place = "*" }
+    }
     if op.flags & OP_UNSIGNED != 0 || kind == "v4-unsigned-body" { out.body = false }
     let s3 = match out.name { "s3" | "s3-outposts" | "s3-object-lambda" | "s3express" => true, _ => false }
     out.version = match kind {
@@ -347,6 +394,12 @@ priv fn form_pairs(body: str) -> Vec<(str, str)> {
 
 priv fn pair_of(pairs: Vec<(str, str)>, key: str) -> Option<str> { for p in pairs { if p.0 == key { return .Some(p.1.clone()) } }; .None }
 
+/// Sets a pair where it is, or adds it.
+priv fn put_pair(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..pairs.len() { if pairs[i].0 == key { pairs[i].1 = value.clone(); return } }
+    pairs.push((key.clone(), value.clone()))
+}
+
 /// A copy across regions carries a signed URL of the same call to where the copy is from.
 priv fn Client.across(mut c: Client, mut w: Wire, name: str, how: Signing) needs { Work } fails { Stop } {
     let ec2 = c.service == "ec2" && name == "CopySnapshot"
@@ -365,26 +418,65 @@ priv fn Client.across(mut c: Client, mut w: Wire, name: str, how: Signing) needs
     if pair_of(pairs, key).is_none() {
         let .Some(keys) = c.own_keys()? else { fail no_credentials() }
         let asked = pairs.clone()
-        asked.push(("DestinationRegion", to.clone()))
+        put_pair(mut asked, "DestinationRegion", to)
         let there = Wire { method: "GET", url: if to == "" { w.url.clone() } else { w.url.replace(to, from) }, headers: [], body: [] }
         pairs.push((key, presign_v4(there, asked, keys, Signing { version: how.version.clone(), place: from, name: how.name.clone() }, "3600", std.sys.Clock.wall())))
-        if ec2 { pairs.push(("DestinationRegion", to)) }
+        if ec2 { put_pair(mut pairs, "DestinationRegion", to) }
     }
     w.body = std.bytes.of_str(form(pairs))
 }
 
-pub fn no_credentials() -> Stop { bad_config("Unable to locate credentials. You can configure credentials by running \"aws configure\".") }
+pub fn no_credentials() -> Stop { Stop { code: 253, text: "Unable to locate credentials. You can configure credentials by running \"aws login\".", kind: "NoCredentials" } }
 
-priv fn is_retried(f: Fault, more: Vec<str>) -> bool {
-    match f.status { 500 | 502 | 503 | 504 => { return true }, _ => {} }
+/// Printable ASCII without a colon, as RFC 5322 has it.
+pub fn is_field_name(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b < '!' || b > '~' || b == ':' { return false } }
+    s.len() > 0
+}
+
+priv fn no_region() -> Stop { Stop { code: 253, text: "You must specify a region. You can also configure your region by running \"aws configure\".", kind: "NoRegion" } }
+
+priv fn op_names(t: Table, op: Op, key: str, code: str) -> bool { op.more != 0 && t.names_in(t.field(op.more, key)).contains(code) }
+
+@derive(Copy, Eq)
+priv enum Again { No, Throttled, Broken }
+
+/// `validate_region_name`.
+priv fn is_region_name(s: str) -> bool {
+    let digits = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_digit(b) { digits = false }
+        if !(is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-') { return false }
+    }
+    s.len() > 0 && !digits && s.len() <= 63 && !s.starts_with("-") && !s.ends_with("-")
+}
+
+/// Whether an error is worth another try, by what is known of all errors and what the model says of this one.
+priv fn retry_of(t: Table, op: Op, f: Fault, service: str) -> Again {
+    if service == "sts" && f.code == "IDPCommunicationError" { return .Broken }
     match f.code {
-        "RequestTimeout" | "RequestTimeoutException" | "PriorRequestNotComplete" | "Throttling" | "ThrottlingException" | "ThrottledException"
-        | "RequestThrottledException" | "TooManyRequestsException" | "ProvisionedThroughputExceededException" | "TransactionInProgressException"
-        | "RequestLimitExceeded" | "BandwidthLimitExceeded" | "LimitExceededException" | "RequestThrottled" | "SlowDown" | "EC2ThrottledException" => { return true }
+        "Throttling" | "ThrottlingException" | "ThrottledException" | "RequestThrottledException" | "TooManyRequestsException"
+        | "ProvisionedThroughputExceededException" | "TransactionInProgressException" | "RequestLimitExceeded" | "BandwidthLimitExceeded"
+        | "LimitExceededException" | "RequestThrottled" | "SlowDown" | "PriorRequestNotComplete" | "EC2ThrottledException" => { return .Throttled }
         _ => {}
     }
-    for m in more { if m == f.code { return true } }
-    false
+    let known = op_names(t, op, "errors", f.code)
+    if op_names(t, op, "throttled", f.code) || f.status == 429 && !known { return .Throttled }
+    match f.status { 500 | 502 | 503 | 504 => { return .Broken }, _ => {} }
+    match f.code {
+        "RequestTimeout" | "RequestTimeoutException" => { return .Broken }
+        "ExpiredToken" | "ExpiredTokenException" => if !known { return .Broken }
+        _ => {}
+    }
+    if op_names(t, op, "retry", f.code) { .Broken } else { .No }
+}
+
+/// Until when the next answer is waited for, by the clock of the service.
+priv fn ttl_after(date: str, read_ms: u64) -> str needs { std.sys.Clock } {
+    let .Some(w) = when_of(text_of(date)) else { return "" }
+    // The clock here and how far that one is ahead of it make the time there.
+    "ttl=${distilled.basic_time(std.time.Timestamp { ns: (w.epoch() + (read_ms / 1000).to_i64()) * 1_000_000_000 })}; "
 }
 
 /// Calls an operation. An answer that is an error is `Err`; `into` is where a streamed body goes.
@@ -408,7 +500,7 @@ pub fn Client.ask(mut c: Client, op: Op, params: V, into: Option<str>) -> Result
     for h in aim.place.headers { r.set_header(h.0, h.1) }
     if (r.body is .File(_) || c.from_files && op.flags & OP_STREAMS_IN != 0) && (r.method == "PUT" || r.method == "POST") { r.set_header("Expect", "100-continue") }
     let streams = op.flags & OP_STREAMS_IN != 0
-    let w = Wire { method: r.method.clone(), url: joined(aim.place.url, r), headers: r.headers.clone(), body: r.bytes()? }
+    let w = Wire { method: r.method.clone(), url: joined(aim.place.url, r), headers: r.headers.clone(), body: r.bytes()?, live: op.flags & OP_EVENTS_OUT != 0 }
     if better is .Some(place) { w.url = "$place/" }
     w.headers.push(("User-Agent", AGENT))
     let sum = c.checksum_of(op, given, w, aim, streams)?
@@ -422,27 +514,49 @@ pub fn Client.ask(mut c: Client, op: Op, params: V, into: Option<str>) -> Result
         if aim.signing.version.starts_with("s3") || aim.express { aim.signing.body = c.signs_body(w, "x-amz-checksum-${k.name}", streams)? }
     } else if aim.signing.version.starts_with("s3") || aim.express { aim.signing.body = c.signs_body(w, "content-md5", streams)? }
 
-    let most = std.num.parse_u64(c.s.setting("AWS_MAX_ATTEMPTS", "max_attempts")? ?? "3") ?? 3
-    let again: Vec<str> = if op.more == 0 { [] } else { c.t.names_in(c.t.field(op.more, "retry")) }
+    let slow = c.meta.str_of("id") != "dynamodb" && c.meta.str_of("id") != "dynamodb-streams"
+    let usual: u64 = if slow { 3 } else { 4 }
+    let most = match c.s.setting("AWS_MAX_ATTEMPTS", "max_attempts")? { .Some(n) => { let .Some(i) = py_int(n) else { fail general("invalid literal for int() with base 10: ${py_repr(n)}") }; if i.starts_with("-") || i == "0" { fail general("Value provided to \"max_attempts\": $i must be an integer greater than or equal to one.") }; std.num.parse_u64(i) ?? usual }, .None => usual }
+    if c.g.tries > 0 { most = c.g.tries }
+    // What the service is told of the tries: the same id for all of them, and until when an answer is waited for.
+    let id = match try std.Uuid.v4() { .Ok(u) => u.text(), .Err(_) => "" }
+    for h in w.headers { if !is_field_name(h.0) { fail general("Header field name contains invalid characters: ${py_repr(h.0)}") } }
+    let until = ""
     let tries: u64 = 1
     let moved = false
     loop {
         let ready = w.clone()
         c.sign(mut ready, aim, trailer, notes)?
+        // Not signed: these come last.
+        ready.headers.push(("amz-sdk-invocation-id", id.clone()))
+        ready.headers.push(("amz-sdk-request", "${until}attempt=$tries; max=$most"))
         let sent: Result<Answer, Unsent> = try { .Ok(send_wire(ready, c.g.times)?) } catch { e => .Err(e) }
         let a = match move sent {
             .Ok(a) => a
             .Err(e) => {
-                if tries < most { wait_before(tries); tries += 1; continue }
+                if tries < most { wait_before(tries, if slow { 50 } else { 25 }, .None); tries += 1; continue }
                 fail general(e.message)
             }
         }
         c.refused = a.refused
-        if c.service == "s3" && a.status == 200 && c.hides_error(op, a) { a.status = 500 }
+        if c.service == "dynamodb" && tries < most && a.header("x-amz-crc32") is .Some(sum) && (match py_int(sum) { .Some(n) => n, .None => fail general("invalid literal for int() with base 10: ${py_repr(sum)}") }) != "${std.hash.crc32(a.body)}" {
+            if a.header("date") is .Some(d) { until = ttl_after(d, c.g.times.read) }
+            wait_before(tries, 25, a.header("x-amz-retry-after"))
+            tries += 1
+            continue
+        }
+        c.late = c.service == "s3" && a.status == 200 && c.hides_error(op, a)
+        if c.late { a.status = 500 }
+        if w.live && a.status < 300 { return .Ok(.Map(Dict { keys: ["url", "chunked", "length", "body"], values: [text_of(w.url), .Bool(std.text.lower(a.header("transfer-encoding") ?? "").contains("chunked")), text_of(a.header("content-length") ?? ""), .Bytes(a.body.clone())] })) }
         if a.status < 300 {
             let saves = into.is_some() && op.flags & OP_STREAMS_OUT != 0
             // What was wrong with a body is known when all of it is in the file.
             if saves { write_plain(into ?? "", a.body)? }
+            else if c.to_out && op.flags & OP_STREAMS_OUT != 0 {
+                if c.wanted != "" && a.header("etag") is .Some(got) && got != c.wanted { fail general("An error occurred (PreconditionFailed) when calling the GetObject operation: At least one of the pre-conditions you specified did not hold") }
+                let why = put_out(a.body)
+                if why != "" { fail general(why) }
+            }
             c.check_answer(op, given, a)?
             if c.service == "s3" && (name == "GetObject" || name == "HeadObject") && a.header("expires") is .Some(when) && when_of(text_of(when)).is_none() {
                 let kept: Vec<(str, str)> = []
@@ -465,7 +579,8 @@ pub fn Client.ask(mut c: Client, op: Op, params: V, into: Option<str>) -> Result
         f.headers = a.headers.clone()
         if c.service == "s3" && !moved && notes.bucket != "" {
             if c.new_region(name, f, notes.bucket)? is .Some(place) {
-                c.moved.set(notes.bucket, .Str(place))
+                if place != "" && !is_region_name(place) { fail general("Provided region_name ${py_repr(place)} doesn't match a supported format.") }
+                if place != "" { c.moved.set(notes.bucket, .Str(place)) }
                 let next = c.aim(op, given)?
                 let u = split_url(w.url)
                 let to = split_url(next.place.url)
@@ -477,9 +592,21 @@ pub fn Client.ask(mut c: Client, op: Op, params: V, into: Option<str>) -> Result
                 continue
             }
         }
-        if tries < most && is_retried(f, again) { wait_before(tries); tries += 1; continue }
+        // A code the model has may be about a token in the request, and not about the keys.
+        if (f.code == "ExpiredToken" || f.code == "ExpiredTokenException") && !aim.express && !op_names(c.t, op, "errors", f.code) {
+            if c.lent && c.keys is .Some(k) { c.keys = .Some(c.lender.renew(c.s, c.g, k, tries < most)?) }
+        }
+        let why = retry_of(c.t, op, f, c.service)
+        if tries < most && why != .No {
+            if streams { until = "" } else if a.header("date") is .Some(d) { until = ttl_after(d, c.g.times.read) }
+            wait_before(tries, if why == .Throttled { 1000 } else if slow { 50 } else { 25 }, a.header("x-amz-retry-after"))
+            tries += 1
+            continue
+        }
         if tries >= most { f.retried = .Some(tries - 1) }
-        if c.service == "s3" { helpful(mut f)? }
+        // The reference reads this answer once more, even an error's.
+        if c.service == "s3" && name == "GetBucketLocation" { let _ = try { parse_dom(a.body)? } catch { BadXml { message } => fail general(message) } }
+        if c.service == "s3" && !c.fresh { helpful(mut f)? }
         return .Err(f)
     }
 }
@@ -518,7 +645,7 @@ pub fn Client.rehearse(mut c: Client, op: Op, params: V) needs { Work } fails { 
 
 /// [[Client.ask]], where an error ends the command.
 pub fn Client.must(mut c: Client, op: Op, params: V, into: Option<str>) -> V needs { Work } fails { Stop } {
-    match move c.ask(op, params, into)? { .Ok(v) => v, .Err(f) => fail refused_call(f.line(c.t.str(op.name))) }
+    match move c.ask(op, params, into)? { .Ok(v) => v, .Err(f) => fail refused_call(f, c.t.str(op.name)) }
 }
 
 /// The operation `name`.
@@ -528,13 +655,14 @@ pub fn Client.op_named(c: Client, name: str) -> Op {
     c.t.op(i)
 }
 
-pub const AGENT: str = "baws/0.1.2"
+pub const AGENT: str = "baws/0.2.0"
 
-/// Up to a second, then up to two, four and so on to twenty.
-priv fn wait_before(tries: u64) needs { std.sys.Clock, std.sys.Random } {
+/// Up to `base` milliseconds, then up to twice that, and so on to 20 s; longer where the service asks for it.
+priv fn wait_before(tries: u64, base: u64, asked: Option<str>) needs { std.sys.Clock, std.sys.Random } {
     let part = match try std.sys.Random.bytes(2) { .Ok(b) => b[0].to_u64() * 256 + b[1].to_u64(), .Err(_) => 32768 }
-    let most = std.num.min(1000 * (1 << std.num.min(tries - 1, 5)), 20000)
-    std.sys.Clock.sleep(std.time.millis((most * part / 65536).to_i64()))
+    let ms = std.num.min(base * (1 << std.num.min(tries - 1, 10)), 20000) * part / 65536
+    if asked is .Some(text) { let n = std.num.parse_u64(text.trim()) ?? 0; ms = std.num.min(std.num.max(ms, n), ms + 5000) }
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
 }
 
 priv struct Sum { name: str, trailer: bool, header: str = "" }
@@ -545,7 +673,7 @@ priv fn Client.checksum_of(c: Client, op: Op, params: Dict, w: Wire, aim: Aim, s
     let node = if op.more == 0 { 0 } else { c.t.field(op.more, "checksum") }
     let member = c.t.field_str(node, "requestAlgorithmMember")
     let when = std.text.lower(c.s.setting("AWS_REQUEST_CHECKSUM_CALCULATION", "request_checksum_calculation")? ?? "when_supported")
-    let out = Sum { name: "crc64nvme", trailer: streams && w.url.starts_with("https") }
+    let out = Sum { name: "crc64nvme", trailer: streams && !c.sums_first && w.url.starts_with("https") }
     if member != "" && params.has(member) {
         out.name = std.text.lower(py_str(params.copy_of(member)))
         if checksum(out.name, []).is_none() { fail general("Unsupported checksum algorithm: ${out.name}") }
@@ -608,6 +736,7 @@ priv fn Client.before_call(mut c: Client, name: str, mut w: Wire, aim: Aim) need
         "s3" => if name == "DeleteObjects" || name == "PutBucketLifecycleConfiguration" {
             w.body = std.bytes.of_str(std.text.from_utf8_lossy(w.body).replace("\r", "&#xD;").replace("\n", "&#xA;"))
         }
+        "signin" => if c.proof is .Some(k) { w.put("DPoP", k.proof(w.url)?) }
         "machine-learning" => if name == "Predict" {
             let to = try { parse_json(std.text.from_utf8_lossy(w.body))?.str_of("PredictEndpoint") } catch { _ => "" }
             if to != "" && !to.contains("//") { fail general("'NoneType' object has no attribute 'split'") }
@@ -643,11 +772,15 @@ priv fn Client.sign(mut c: Client, mut w: Wire, aim: Aim, trailer: bool, notes: 
     let at = std.sys.Clock.wall()
     if how.version == "none" { if trailer { w.put("X-Amz-Content-SHA256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER") }; return }
     if how.version == "bearer" {
-        let .Some(token) = c.s.bearer_token(c.g)? else { fail general("Unable to locate authorization token") }
+        let token = match c.bearer { .Some(t) => t.clone(), .None => match Vars.var("AWS_BEARER_TOKEN_${std.text.upper(how.name.replace("-", "_").replace(" ", "_"))}") {
+            .Some(t) => t.clone()
+            .None => c.s.bearer_token(c.g)? ?? { fail general("Unable to locate authorization token") }
+        } }
+        if !w.url.starts_with("https") { fail general("Invalid endpoint configuration: Bearer authorization requires an HTTPS endpoint.") }
         w.put("Authorization", "Bearer $token")
         return
     }
-    if how.place == "" && c.signing_place.is_none() { fail bad_config("You must specify a region. You can also configure your region by running \"aws configure\".") }
+    if how.place == "" && c.signing_place.is_none() { fail no_region() }
     let .Some(keys) = c.own_keys()? else { fail no_credentials() }
     if aim.express { if notes.bucket != "" && !w.url.contains("?session") { keys = c.session_keys(notes.bucket)? } }
     let given: Option<str> = if trailer { .Some("STREAMING-UNSIGNED-PAYLOAD-TRAILER") } else { .None }
@@ -712,11 +845,11 @@ priv fn Client.new_region(mut c: Client, name: str, f: Fault, bucket: str) -> Op
         || f.code == "IllegalLocationConstraintException" && name != "CreateBucket"
     if !wrong { return .None }
     if said.is_some() { return said }
-    if f.more.get("Region").is_some() { return .Some(f.more.str_of("Region")) }
+    if f.more.str_of("Region") != "" { return .Some(f.more.str_of("Region")) }
     if name == "HeadBucket" { return .None }
     let d = Dict.new()
     d.push("Bucket", text_of(bucket))
-    let g = match move c.ask(c.op_named("HeadBucket"), .Map(d), .None)? { .Ok(v) => { let r = v.str_of("BucketRegion"); return if r == "" { .None } else { .Some(r) } }, .Err(f) => f }
+    let g = match move c.ask(c.op_named("HeadBucket"), .Map(d), .None)? { .Ok(v) => { return if v.copy_of("BucketRegion") is .Str(r) { .Some(r.clone()) } else { .None } }, .Err(f) => f }
     for h in g.headers { if std.text.lower(h.0) == "x-amz-bucket-region" { return .Some(h.1.clone()) } }
     .None
 }
@@ -728,14 +861,15 @@ priv fn Client.check_answer(c: Client, op: Op, params: Dict, a: Answer) fails { 
     let mode = c.t.field_str(node, "requestValidationModeMember")
     if mode == "" || !params.has(mode) { return }
     let own = c.t.names_in(c.t.field(node, "responseAlgorithms"))
-    for name in ["crc64nvme", "crc32c", "crc32", "sha1", "sha256"] {
+    for name in ["xxhash128", "xxhash3", "crc64nvme", "xxhash64", "crc32c", "crc32", "sha1", "sha256", "sha512"] {
         let listed = false
         for o in own { if std.text.lower(o) == name { listed = true } }
         if !listed { continue }
         let .Some(want) = a.header("x-amz-checksum-$name") else { continue }
         if want.contains("-") { continue }
         let got = checksum(name, a.body) ?? ""
-        if got != want { fail general("Expected checksum $want did not match calculated checksum: $got") }
+        let told = match python_base64(want) { .Ok(b) => b.clone(), .Err(why) => fail general(why) }
+        if told != (lenient_base64(got) ?? []) { fail general("Expected checksum $want did not match calculated checksum: $got") }
         return
     }
 }

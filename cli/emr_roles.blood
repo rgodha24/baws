@@ -1,0 +1,159 @@
+/// The roles that `emr`, `datapipeline` and `dlm` make for themselves.
+namespace aws
+
+priv fn emr_pair_of(a: str, x: str, b: str, y: str) -> Dict { let d = Dict.new(); d.push(a, text_of(x)); if b != "" { d.push(b, text_of(y)) }; d }
+
+/// Whether IAM has it: it says so by an error.
+priv fn Client.has_named(mut c: Client, op: str, key: str, name: str) -> bool needs { World } fails { Stop } {
+    match move c.ask(c.op_named(op), .Map(emr_pair_of(key, name, "", "")), .None)? { .Ok(_) => true, .Err(f) => if f.code == "NoSuchEntity" { false } else { fail refused_call(f, op) } }
+}
+
+/// `get_policy_arn_suffix`.
+pub fn emr_partition(place: Option<str>) -> str fails { Stop } {
+    let .Some(name) = place else { fail general("'NoneType' object has no attribute 'lower'") }
+    let low = std.text.lower(name)
+    if low.starts_with("cn-") { "aws-cn" } else if low.starts_with("us-gov") { "aws-us-gov" } else { "aws" }
+}
+
+priv fn emr_trust_of(version: str, who: V) -> V {
+    let s = Dict.new()
+    s.push("Sid", .Str(""))
+    s.push("Effect", .Str("Allow"))
+    let p = Dict.new()
+    p.push("Service", who.clone())
+    s.push("Principal", .Map(p))
+    s.push("Action", .Str("sts:AssumeRole"))
+    let d = Dict.new()
+    d.push("Version", text_of(version))
+    d.push("Statement", .List([.Map(s)]))
+    .Map(d)
+}
+
+/// Makes a role with a policy, and gives what `CreateRole` answered.
+priv fn Client.new_role(mut c: Client, name: str, trust: str, arn: str) -> V needs { World } fails { Stop } {
+    let made = c.must(c.op_named("CreateRole"), .Map(emr_pair_of("RoleName", name, "AssumeRolePolicyDocument", trust)), .None)?
+    let _ = c.must(c.op_named("AttachRolePolicy"), .Map(emr_pair_of("PolicyArn", arn, "RoleName", name)), .None)?
+    made
+}
+
+/// The text of the version of a policy that is in use.
+priv fn Client.policy_text(mut c: Client, arn: str) -> V needs { World } fails { Stop } {
+    let at = c.must(c.op_named("GetPolicy"), .Map(emr_pair_of("PolicyArn", arn, "", "")), .None)?.copy_of("Policy")
+    c.must(c.op_named("GetPolicyVersion"), .Map(emr_pair_of("PolicyArn", arn, "VersionId", at.str_of("DefaultVersionId"))), .None)?.copy_of("PolicyVersion").copy_of("Document")
+}
+
+/// Makes a role where there is none, and adds it to what is shown.
+priv fn Client.role_unless(mut c: Client, name: str, trust: V, arn: str, mut shown: Vec<V>) needs { World } fails { Stop } {
+    let made = c.new_role(name, json_text(trust, Style { indent: 2 }), arn)?
+    let policy = c.policy_text(arn)?
+    if made.copy_of("Role").is_null() { return }
+    let d = Dict.new()
+    d.push("Role", made.copy_of("Role"))
+    d.push("RolePolicy", policy)
+    shown.push(.Map(d))
+}
+
+priv fn Client.profile_unless(mut c: Client, name: str) needs { World } fails { Stop } {
+    if c.has_named("GetInstanceProfile", "InstanceProfileName", name)? { return }
+    let _ = c.must(c.op_named("CreateInstanceProfile"), .Map(emr_pair_of("InstanceProfileName", name, "", "")), .None)?
+    let _ = c.must(c.op_named("AddRoleToInstanceProfile"), .Map(emr_pair_of("InstanceProfileName", name, "RoleName", name)), .None)?
+}
+
+/// A client of IAM at an endpoint of its own.
+pub fn emr_iam_client(root: Table, endpoint: V, top: Top) -> Client needs { World } fails { Stop } {
+    let g = top.g.clone()
+    g.endpoint = match endpoint { .Str(u) => .Some(u.clone()), _ => .None }
+    Client.open(root, service_number(root, "iam") ?? 0, top.s, g, top.s.region_or_own()?, if g.sign { find_lender(top.s, g)? } else { Lender.none() })?
+}
+
+/// The region and the suffix in the URL of the service, as two regular expressions find them.
+priv fn emr_spoken_host(url: str) -> Option<(str, str)> {
+    let at = if url.starts_with("https://") { 8u64 } else if url.starts_with("http://") { 7 } else { return .None }
+    let rest = "${url[at..]}"
+    let name = "elasticmapreduce"
+    let dot = rest.find(".") ?? rest.len()
+    let n = dot
+    while n > 0 {
+        let after = n + 1 + name.len()
+        if after < rest.len() && rest[n + 1..].starts_with(name) { return .Some(("${rest[..n]}", "${rest[after + 1..(rest.find_from("/", after + 1) ?? rest.len())]}")) }
+        n -= 1
+    }
+    if !rest.starts_with(name) || name.len() + 1 >= rest.len() { return .None }
+    let from = name.len() + 1
+    let stop = rest.find_from(".", from) ?? rest.len()
+    // Where no point follows, the last character of the region is taken for it.
+    if stop == rest.len() { stop -= 1 }
+    if stop <= from { return .None }
+    .Some(("${rest[from..stop]}", "${rest[stop + 1..(rest.find_from("/", stop + 1) ?? rest.len())]}"))
+}
+
+pub fn emr_roles(root: Table, service: u64, v: Dict, top: Top) -> u8 needs { World } fails { Stop } {
+    let place = top.s.region_or_own()?
+    let own = top.g.clone()
+    own.endpoint = .None
+    let _ = Client.open(root, service, top.s, own, place, Lender.none())?
+    let c = Client.open(root, service, top.s, top.g, place, Lender.none())?
+    let url = c.home(c.op_named("ListClusters"), Dict.new())?
+    let iam = emr_iam_client(root, v.copy_of("iam_endpoint"), top)?
+    let shown: Vec<V> = []
+    for q in [("EMR_EC2_DefaultRole", "AmazonElasticMapReduceforEC2Role"), ("EMR_DefaultRole", "AmazonElasticMapReduceRole"), ("EMR_AutoScaling_DefaultRole", "AmazonElasticMapReduceforAutoScalingRole")] {
+        if !iam.has_named("GetRole", "RoleName", q.0)? {
+            let arn = "arn:${emr_partition(place)?}:iam::aws:policy/service-role/${q.1}"
+            let who: V = .Str("ec2.amazonaws.com")
+            if q.0 != "EMR_EC2_DefaultRole" {
+                let .Some(at) = emr_spoken_host(url) else { fail general("Could not resolve the service principal from the region or the endpoint.") }
+                who = .Str("elasticmapreduce.${at.1}")
+                if q.0 != "EMR_DefaultRole" { who = .List([who, .Str(if at.0 == "cn-north-1" || at.0 == "cn-northwest-1" { "application-autoscaling.${at.1}" } else { "application-autoscaling.amazonaws.com" })]) }
+            }
+            iam.role_unless(q.0, emr_trust_of("2008-10-17", who), arn, mut shown)?
+        }
+        if q.0 == "EMR_EC2_DefaultRole" { iam.profile_unless(q.0)? }
+    }
+    let settings = top.s.scoped()?.copy_of("emr")
+    if !emr_gives(settings, "instance_profile") && !emr_gives(settings, "service_role") {
+        let section = match top.s.asked_profile() { .Some(p) => "profile $p", .None => "default" }
+        for q in [("service_role", "EMR_DefaultRole"), ("instance_profile", "EMR_EC2_DefaultRole")] {
+            let d = Dict.new()
+            d.push("emr", .Map(emr_pair_of(q.0, q.1, "", "")))
+            update_config(expand_user(config_path()), section, d)?
+        }
+    }
+    show("create_role", .List(shown), top)?
+}
+
+priv const EMR_NO_MORE: str = "
+Support for this command has been deprecated and may fail to create these roles
+if they do not already exist. For more information on managing these policies
+manually see the following documentation:
+
+https://docs.aws.amazon.com/datapipeline/latest/DeveloperGuide/dp-iam-roles.html
+"
+
+pub fn pipeline_roles(root: Table, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = emr_iam_client(root, match top.g.endpoint { .Some(u) => text_of(u), .None => .Null }, top)?
+    warn("awscli/customizations/datapipeline/createdefaultroles.py:83: UserWarning: $EMR_NO_MORE\n  warnings.warn(_DEPRECATION_NOTICE)\n")
+    let shown: Vec<V> = []
+    if !c.has_named("GetRole", "RoleName", "DataPipelineDefaultRole")? {
+        c.role_unless("DataPipelineDefaultRole", emr_trust_of("2008-10-17", emr_strs(["datapipeline.amazonaws.com", "elasticmapreduce.amazonaws.com"])), "arn:aws:iam::aws:policy/service-role/AWSDataPipelineRole", mut shown)?
+    }
+    let own = "DataPipelineDefaultResourceRole"
+    if !c.has_named("GetRole", "RoleName", own)? { c.role_unless(own, emr_trust_of("2008-10-17", .Str("ec2.amazonaws.com")), "arn:aws:iam::aws:policy/service-role/AmazonEC2RoleforDataPipelineRole", mut shown)? }
+    c.profile_unless(own)?
+    show("create_role", .List(shown), top)?
+}
+
+pub fn dlm_role(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let place = top.s.region_or_own()?
+    let c = emr_iam_client(root, a.values.copy_of("iam_endpoint"), top)?
+    let more: str = if a.text("resource_type") == .Some("image") { "ForAMIManagement" } else { "" }
+    let name = "AWSDataLifecycleManagerDefaultRole$more"
+    if c.has_named("GetRole", "RoleName", name)? { return 0 }
+    if place.is_none() { fail bad_config("You must specify a region. You can also configure your region by running \"aws configure\".") }
+    let arn = "arn:${emr_partition(place)?}:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole$more"
+    if !c.has_named("GetPolicy", "PolicyArn", arn)? { return 0 }
+    let made = c.new_role(name, json_text(emr_trust_of("2012-10-17", .Str("dlm.amazonaws.com")), Style {}), arn)?
+    let out = Dict.new()
+    out.push("RolePolicy", match c.policy_text(arn)? { .Null => .Map(Dict.new()), v => v.clone() })
+    if made is .Map(d) { for i in 0..d.len() { out.set(d.keys[i], d.values[i].clone()) } }
+    show("create_role", .Map(out), top)?
+}

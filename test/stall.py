@@ -37,7 +37,7 @@ def main():
     for lost, tries, limit, code, (least, most), through in cases:
         rules(s.server_port, lost); OPENED.clear(); a = time.time()
         p = subprocess.run([OURS, 'dynamodb', 'list-tables', '--region', 'us-east-1', '--endpoint-url', f'http://127.0.0.1:{s.server_port}', '--cli-connect-timeout', limit], capture_output=True, text=True, timeout=60,
-                           env={'PATH': os.environ['PATH'], 'HOME': home, 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE', 'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_MAX_ATTEMPTS': tries})
+                           env={'PATH': os.environ['PATH'], 'BAWS_FALLBACK': 'off', 'HOME': home, 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE', 'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_MAX_ATTEMPTS': tries})
         took = time.time() - a; time.sleep(.1)
         fine = p.returncode == code and least <= took <= most and len(OPENED) == through and ('Connect timeout' in p.stderr if code else 'table' in p.stdout)
         bad += not fine

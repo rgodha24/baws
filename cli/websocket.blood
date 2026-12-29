@@ -1,0 +1,408 @@
+/// A WebSocket that carries what a connection says, as `ec2-instance-connect open-tunnel` needs it.
+namespace aws
+
+/// The most a frame holds, and how much may wait for one side before the other is left alone.
+priv const FRAME: u64 = 65000
+priv const FULL: u64 = 1048576
+
+priv const NOT_DATA: str = "Received invalid data from server, closing websocket connection."
+priv const NO_UPGRADE: str = "AWS_ERROR_HTTP_WEBSOCKET_UPGRADE_FAILURE: Failed to upgrade HTTP connection to Websocket."
+priv const CUT_OFF: str = "AWS_IO_SOCKET_CLOSED: socket is closed."
+priv const NO_RULES: str = "AWS_ERROR_HTTP_WEBSOCKET_PROTOCOL_ERROR: Websocket protocol rules violated by peer"
+
+priv const HANDED: u64 = 0
+priv const PRINTED: u64 = 1
+priv const SIGNALLED: u64 = 2
+priv const CALLED: u64 = 3
+priv const FIRST: u64 = 4
+
+/// A descriptor, and what it is watched for: 1 is to read, 2 to write, 3 both.
+priv struct Watched { fd: i32, token: u64, now: u8 = 0 }
+
+/// False when it is of a kind that can't be waited for, such as a file.
+priv fn Watched.want(mut w: Watched, mut p: std.sys.Poller, want: u8) -> bool needs { std.sys.Poll } {
+    if want == w.now { return true }
+    let how: std.sys.Interest = if want == 1 { .of(.Readable) } else if want == 2 { .of(.Writable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+    let token = std.sys.Token { raw: w.token }
+    let r = if want == 0 { try std.sys.Poll.deregister(mut p, w.fd) } else if w.now == 0 { try std.sys.Poll.register(mut p, w.fd, token, how) } else { try std.sys.Poll.modify(mut p, w.fd, token, how) }
+    if r is .Err(_) { return false }
+    w.now = want
+    true
+}
+
+/// How a tunnel ended: what the command fails with, and the same as the arguments of a Python exception.
+priv struct Ending { text: str = "", args: str = "" }
+
+priv fn ending(text: str) -> Ending { Ending { text: text.clone(), args: "(${py_repr(text)},)" } }
+
+priv linear struct Tunnel {
+    id: u64
+    line: Line
+    /// The socket it is for, or `None` for the input and output of the command.
+    peer: Option<std.os.Fd>
+    server: Watched
+    source: Watched
+    sink: Watched
+    /// Whether the source and the sink can be waited for.
+    slow_source: bool = true
+    slow_sink: bool = true
+    /// What came through TLS and is not taken apart yet, and what is for the other side.
+    plain: std.bytes.Bytes
+    out: std.bytes.Bytes
+    /// How much of `out` and of the line's `tx` has gone already.
+    out_gone: u64 = 0
+    tx_gone: u64 = 0
+    /// The frame that is being read: its kind, what is left of it, and its mask.
+    inside: bool = false
+    op: u8 = 0
+    left: u64 = 0
+    mask: Vec<u8> = []
+    turn: u64 = 0
+    held: Vec<u8> = []
+    /// Whether the message goes on in the next frame.
+    goes_on: bool = false
+    said: bool = false
+    ended: bool = false
+    /// Set once it is over; what is still in the buffers has until then to go out.
+    over: Option<Ending> = .None
+    until: u64 = 0
+}
+
+priv fn Tunnel.unsent(t: Tunnel) -> u64 { t.line.tx.len() - t.tx_gone }
+
+priv fn Tunnel.untold(t: Tunnel) -> u64 { t.out.len() - t.out_gone }
+
+/// Appends to what waits for the server.
+priv fn Tunnel.seal(mut t: Tunnel, bytes: [u8]) {
+    t.line.tx.reserve(tls.sealed_len(bytes.len))
+    match move std.mem.replace<Option<tls.Session>>(mut t.line.session, .None) { .Some(s) => { let _ = s.seal(bytes, mut t.line.tx); t.line.keep(move s) }, .None => {} }
+}
+
+priv fn Tunnel.frame(mut t: Tunnel, op: u8, data: [u8]) needs { std.sys.Random } {
+    let mask = std.sys.Random.bytes(4) ?? [0, 0, 0, 0]
+    let f: Vec<u8> = Vec.with_capacity(data.len + 14)
+    f.push(0x80 | op)
+    if data.len < 126 { f.push(0x80 | data.len.to_u8()) }
+    else if data.len < 65536 { f.push(0x80 | 126); f.push((data.len >> 8).to_u8()); f.push((data.len & 255).to_u8()) }
+    else { f.push(0x80 | 127); for i in 0..8 { f.push((data.len >> (56 - i * 8) & 255).to_u8()) } }
+    f.push_bytes(mask)
+    for i in 0..data.len { f.push(data[i] ^ mask[i & 3]) }
+    t.seal(f)
+}
+
+priv fn Tunnel.finish(mut t: Tunnel, how: Ending) needs { std.sys.Random, std.sys.Clock } {
+    if t.over is .Some(_) { return }
+    t.frame(8, [])
+    t.over = .Some(how.clone())
+    t.until = std.sys.Clock.now() + 5_000_000_000
+}
+
+/// Takes the frames apart that came so far.
+priv fn Tunnel.take_apart(mut t: Tunnel) needs { std.sys.Random, std.sys.Clock } {
+    let all = std.mem.replace<std.bytes.Bytes>(mut t.plain, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while t.over is .None { let n = t.piece(all.view_of()[at..]); if n == 0 { break }; at += n }
+    all.consume(at)
+    t.plain = move all
+}
+
+/// Takes in the head of a frame, or what is there of the rest of one. How much that was, 0 for too little.
+priv fn Tunnel.piece(mut t: Tunnel, b: [u8]) -> u64 needs { std.sys.Random, std.sys.Clock } {
+    if !t.inside {
+        if b.len < 2 { return 0 }
+        let size = (b[1] & 127).to_u64()
+        let more: u64 = if size == 126 { 2 } else if size == 127 { 8 } else { 0 }
+        let masked: u64 = if b[1] & 128 != 0 { 4 } else { 0 }
+        if b.len < 2 + more + masked { return 0 }
+        if more > 0 { size = wide(b, 2, more) }
+        let op = b[0] & 15
+        let last = b[0] & 128 != 0
+        let fine = match op { 0 => t.goes_on, 1 | 2 => !t.goes_on, 8 | 9 | 10 => last && size < 126, _ => false }
+        if !fine { t.finish(ending(NO_RULES)); return 0 }
+        if op < 8 { t.goes_on = !last }
+        t.mask = b[2 + more..2 + more + masked].to_vec()
+        t.op = op
+        t.left = size
+        t.turn = 0
+        t.held = []
+        t.inside = size > 0
+        if size == 0 { t.frame_over() }
+        return 2 + more + masked
+    }
+    let n = std.num.min(b.len, t.left)
+    if n == 0 { return 0 }
+    if t.op == 1 { t.finish(ending(NOT_DATA)); return 0 }
+    let part = b[..n].to_vec()
+    if t.mask.len() == 4 { for i in 0..n { part[i] = part[i] ^ t.mask[(t.turn + i) & 3] } }
+    t.turn += n
+    t.left -= n
+    if t.op < 8 { t.out.push_bytes(part) } else { t.held.push_bytes(part) }
+    if t.left == 0 { t.inside = false; t.frame_over() }
+    n
+}
+
+priv fn Tunnel.frame_over(mut t: Tunnel) needs { std.sys.Random, std.sys.Clock } {
+    if t.op == 9 { let same = t.held.clone(); t.frame(10, same) }
+    if t.op != 8 { return }
+    let why = Ending {}
+    if t.held.len() == 1 { why = ending(NO_RULES) }
+    if t.held.len() >= 2 && wide(t.held, 0, 2) != 1000 { why = ending("Websocket Closure Reason: ${std.text.from_utf8_lossy(t.held[2..])}") }
+    t.finish(why)
+}
+
+priv fn Tunnel.hear_server(mut t: Tunnel) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let cut = false
+    match try std.sys.Net.recv_upto(t.line.fd, mut t.line.rx, 262144) { .Ok(n) => { cut = n == 0 }, .Err(e) => { if e.kind == .WouldBlock { return }; cut = true } }
+    let broke: Option<str> = .None
+    loop {
+        let step: tls.Opened = .NeedMore
+        match move std.mem.replace<Option<tls.Session>>(mut t.line.session, .None) {
+            .Some(s) => { try { step = s.open(mut t.line.rx, mut t.plain, mut t.line.tx)? } catch { e => { broke = .Some("$e") } }; t.line.keep(move s) }
+            .None => {}
+        }
+        if step == .PeerClosed { cut = true }
+        if step == .NeedMore || step == .PeerClosed || broke.is_some() { break }
+    }
+    t.take_apart()
+    if broke is .Some(text) { t.finish(ending(text)) } else if cut { t.finish(Ending { text: CUT_OFF, args: "()" }) }
+}
+
+priv fn Tunnel.tell_server(mut t: Tunnel) needs { std.sys.Net } {
+    if t.unsent() == 0 { return }
+    match try std.sys.Net.send_from(t.line.fd, t.line.tx, t.tx_gone) { .Ok(n) => { t.tx_gone += n }, .Err(e) => if e.kind != .WouldBlock { t.tx_gone = t.line.tx.len(); t.until = 0 } }
+    if t.unsent() == 0 { t.line.tx.clear(); t.tx_gone = 0 }
+}
+
+priv fn Tunnel.hear_source(mut t: Tunnel) needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    if t.peer is .None {
+        // The reference goes on with empty frames for as long as the server listens; one says as much.
+        if (std.sys.Stdio.read_in_max(mut got, FRAME) ?? 0) == 0 { t.ended = true }
+        t.frame(2, got.view_of())
+        return
+    }
+    let r: Result<u64, std.sys.IoError> = .Ok(0)
+    if t.peer is .Some(fd) { r = try std.sys.Net.recv_upto(fd, mut got, FRAME) }
+    match r {
+        .Ok(0) => t.finish(if t.said { Ending {} } else { ending("cannot access local variable 'data' where it is not associated with a value") })
+        .Ok(_) => { t.said = true; t.frame(2, got.view_of()) }
+        .Err(e) => if e.kind != .WouldBlock { t.finish(if e.kind is .Other { code } { Ending { args: "($code, ${py_repr(std.sys.IoKind.message(e.kind))})" } } else { ending(errno(e.kind)) }) }
+    }
+}
+
+priv fn Tunnel.tell_sink(mut t: Tunnel) needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    if t.untold() == 0 { return }
+    let r: Result<u64, std.sys.IoError> = .Ok(0)
+    if t.peer is .Some(fd) { r = try std.sys.Net.send_from(fd, t.out, t.out_gone) } else {
+        // As much as a pipe that has room at all takes without a wait.
+        let n = if t.slow_sink { std.num.min(t.untold(), 4096) } else { t.untold() }
+        match try std.sys.Stdio.write_out(t.out.view_of()[t.out_gone..t.out_gone + n]) { .Ok(_) => { r = .Ok(n) }, .Err(e) => { t.finish(ending("[Errno 32] Broken pipe")); r = .Err(e) } }
+    }
+    match r { .Ok(n) => { t.out_gone += n }, .Err(e) => if e.kind != .WouldBlock { t.out_gone = t.out.len() } }
+    if t.untold() == 0 { t.out.clear(); t.out_gone = 0 }
+}
+
+/// Says what it waits for now. True when something can be done without a wait.
+priv fn Tunnel.settle(mut t: Tunnel, mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    let live = t.over is .None
+    let _ = t.server.want(mut p, (if live && t.untold() < FULL { 1u8 } else { 0u8 }) + (if t.unsent() > 0 { 2u8 } else { 0u8 }))
+    let reads = live && !t.ended && t.unsent() < FULL
+    let writes = t.untold() > 0
+    if t.peer is .Some(_) { let _ = t.source.want(mut p, (if reads { 1u8 } else { 0u8 }) + (if writes { 2u8 } else { 0u8 })); return false }
+    if t.slow_source { t.slow_source = t.source.want(mut p, if reads { 1 } else { 0 }) }
+    if t.slow_sink { t.slow_sink = t.sink.want(mut p, if writes { 2 } else { 0 }) }
+    reads && !t.slow_source || writes && !t.slow_sink
+}
+
+priv fn Tunnel.is_done(t: Tunnel) -> bool needs { std.sys.Clock } { t.over is .Some(_) && (t.untold() == 0 && t.unsent() == 0 || std.sys.Clock.now() >= t.until) }
+
+/// Is waited for no more.
+priv fn Tunnel.leave(mut t: Tunnel, mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = t.server.want(mut p, 0)
+    let _ = t.source.want(mut p, 0)
+    let _ = t.sink.want(mut p, 0)
+}
+
+priv fn Tunnel.close(move t: Tunnel) needs { std.sys.Net, std.sys.Poll } {
+    let Tunnel { line, peer, tx_gone, .. } = move t
+    match move std.mem.replace<Option<tls.Session>>(mut line.session, .None) { .Some(s) => { s.close_notify(mut line.tx); let _ = try std.sys.Net.send_from(line.fd, line.tx, tx_gone) }, .None => {} }
+    line.close()
+    if move peer is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+}
+
+/// [[os_error]], for those that it has no number of.
+priv fn errno(kind: std.sys.IoKind) -> str { if kind is .Other { code } { "[Errno $code] ${std.sys.IoKind.message(kind)}" } else { os_error(kind) } }
+
+/// A line in the log of the reference, which only has errors.
+priv fn log_error(text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let ns = std.sys.Clock.wall().ns
+    let at = match when_epoch((ns / 1_000_000_000).to_f64()) { .Some(w) => w.iso(), .None => "1970-01-01T00:00:00" }
+    warn("${at[..10]} ${at[11..19]},${padded((ns / 1_000_000 % 1000).to_u64(), 3)} - awscli.customizations.ec2instanceconnect.websocket - ERROR - $text\n")
+}
+
+/// The proxy, as the reference looks for it: not as for any other request.
+priv fn socket_proxy(host: str) -> Option<Spot> needs { Vars } fails { Stop } {
+    let found = Vars.var("HTTP_PROXY") ?? ""
+    if found == "" { found = Vars.var("HTTPS_PROXY") ?? "" }
+    if found == "" || (Vars.var("NO_PROXY") ?? "").contains(host) { return .None }
+    let u = split_url(found)
+    let own = "${u.authority[(match try u.authority.rfind("@") { .Ok(i) => i + 1, .Err(_) => 0 })..]}"
+    if own == "" { fail general("HttpProxyOptions.host_name is not a valid string") }
+    if !own.contains(":") { fail general("'HttpProxyOptions.port' required integral attribute is None") }
+    spot_of(found)
+}
+
+/// Opens the socket at `url`. With it comes what the server said already.
+priv fn open_socket(host: str, url: str, may_pass: bool) -> (Line, Vec<u8>) needs { World } fails { Stop } {
+    let name = std.text.lower(host)
+    let times = Times { connect: 10_000 }
+    let to = Spot { tls: true, host: name.clone(), port: 443, path: "${url[url.find_from("/", 6) ?? url.len()..]}", at: name.clone() }
+    let via = socket_proxy(name)?
+    let first = match via { .Some(p) => p.clone(), .None => to.clone() }
+    let nonce = to_base64(std.sys.Random.bytes(16) ?? fail general("No random bytes from the system"))
+    let headers: Vec<(str, str)> = [("Host", name.clone()), ("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Key", nonce.clone()), ("Sec-WebSocket-Version", "13"), ("User-Agent", AGENT)]
+    let l = match move try dial(first.host, first.port, times.connect) { .Ok(l) => l, .Err(_) => fail no_socket(name, "") }
+    let r: Result<(Answer, bool), Snag> = try {
+        if via is .Some(_) {
+            tunnel(mut l, to, "Basic ${to_base64(std.bytes.of_str(proxy_user()))}", times, "Proxy-Connection: Keep-Alive\r\n")?
+        }
+        l.secure(name, times)?
+        .Ok(talk(mut l, Wire { method: "GET", url: url.clone(), headers, body: [], live: true }, to, to.path, "", times)?)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(x) => {
+            let a = x.0.clone()
+            let proof = to_base64(std.crypto.sha1(std.bytes.of_str("${nonce}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
+            if a.status == 101 && std.text.lower(a.header("upgrade") ?? "") == "websocket" && (a.header("sec-websocket-accept") ?? "") == proof { return (move l, a.body) }
+            l.close()
+            if a.status != 101 && a.body.len() > 0 { log_error(std.text.from_utf8_lossy(a.body)) }
+            fail general(NO_UPGRADE)
+        }
+        .Err(e) => {
+            l.close()
+            let why = if e is .Tls { detail } { detail.clone() } else { "" }
+            // The one version of TLS here is not the only one there is.
+            if may_pass && why.starts_with("The server does not support TLS 1.3") { fail unsupported("An endpoint without TLS 1.3") }
+            fail no_socket(name, why)
+        }
+    }
+}
+
+/// The reference never ends where there is no answer at all.
+priv fn no_socket(host: str, why: str) -> Stop { general("Could not connect to the endpoint URL: \"wss://$host/openTunnel\"${if why == "" { "" } else { " $why" }}") }
+
+/// Who the proxy is told it is for: a name and a password as the URL has them, or nobody.
+priv fn proxy_user() -> str needs { Vars } {
+    let found = Vars.var("HTTP_PROXY") ?? ""
+    if found == "" { found = Vars.var("HTTPS_PROXY") ?? "" }
+    let all = split_url(found).authority
+    match try all.rfind("@") { .Ok(i) => { let own = "${all[..i]}"; if own.contains(":") { own } else { "$own:" } }, .Err(_) => ":" }
+}
+
+priv fn tunnel_of(id: u64, move l: Line, early: Vec<u8>, move peer: Option<std.os.Fd>) -> Tunnel needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(l.fd, true)
+    let at = FIRST + id * 2
+    let theirs: i32 = 0
+    if peer is .Some(fd) { theirs = fd.borrow().raw_fd(); let _ = try std.sys.Net.set_nonblocking(fd, true) }
+    let alone = peer is .None
+    let server = Watched { fd: l.fd.borrow().raw_fd(), token: at }
+    let t = Tunnel { id, line: move l, peer: move peer, server, source: Watched { fd: theirs, token: if alone { HANDED } else { at + 1 } }, sink: Watched { fd: 1, token: PRINTED }, plain: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+    t.plain.push_bytes(early)
+    t.take_apart()
+    t
+}
+
+/// Lets a client in, and opens a socket for it.
+priv fn let_in(door: std.os.Fd, mut all: Vec<Tunnel>, id: u64, w: Way) -> bool needs { World } fails { Stop } {
+    let fd = std.sys.Net.accept(door) ?? return false
+    let busy: u64 = 0
+    for t in all { if t.over is .None { busy += 1 } }
+    if busy >= w.most {
+        print("Max websocket connections ${w.most} have been reached, closing incoming connection.\n")
+        std.sys.Net.close(move fd) ?? ()
+        return false
+    }
+    print("[$id] Accepted new tcp connection, opening websocket tunnel.\n")
+    let r: Result<bool, Stop> = .Ok(true)
+    match move try { open_socket(w.host, w.sign()?, false)? } {
+        .Ok(x) => { let (line, early) = move x; all.push_linear(tunnel_of(id, move line, early, .Some(move fd))) }
+        .Err(e) => { std.sys.Net.close(move fd) ?? (); r = .Err(e) }
+    }
+    r?
+}
+
+/// Carries on until the one tunnel there is ends, or where there is a `door`, until a person says so.
+priv fn go_round(mut poll: std.sys.Poller, mut all: Vec<Tunnel>, door: view Option<std.os.Fd>, w: Way) -> u8 needs { World } fails { Stop } {
+    let events: Vec<std.sys.PollEvent> = []
+    let count: u64 = 0
+    loop {
+        let i: u64 = 0
+        while i < all.len() {
+            if !all[i].is_done() { i += 1; continue }
+            all[i].leave(mut poll)
+            let how = all[i].over.clone() ?? Ending {}
+            let id = all[i].id
+            match move try all.remove(i) { .Ok(t) => t.close(), .Err(_) => {} }
+            if door is .None { if how.text != "" { fail general(how.text) }; return 0 }
+            if how.args != "" { log_error("[$id] Encountered error with websocket: ${how.args}") }
+            print("[$id] Closing tcp connection.\n")
+        }
+        let now = false
+        let ending = false
+        for t in mut all { if t.settle(mut poll) { now = true }; if t.over is .Some(_) { ending = true } }
+        let _ = std.sys.Poll.wait(mut poll, mut events, if now { .Some(0) } else if ending { .Some(100_000_000) } else { .None }) ?? 0
+        for e in events {
+            let at = e.token.raw
+            if at == SIGNALLED {
+                for t in all { if door is .Some(_) { print("[${t.id}] Closing tcp connection.\n") } }
+                print("\n")
+                return 130
+            }
+            if at == CALLED { if door is .Some(fd) { if let_in(fd, mut all, count + 1, w)? { count += 1 } }; continue }
+            for t in mut all {
+                let own = FIRST + t.id * 2
+                let reads = e.readable || e.hangup || e.error
+                if at == own { if reads && t.over is .None { t.hear_server() }; if e.writable { t.tell_server() } }
+                if at == HANDED && t.over is .None { t.hear_source() }
+                if at == PRINTED { t.tell_sink() }
+                if at == own + 1 { if reads && t.over is .None { t.hear_source() }; if e.writable { t.tell_sink() } }
+            }
+        }
+        if now {
+            for t in mut all {
+                if !t.slow_source && t.over is .None && !t.ended && t.unsent() < FULL { t.hear_source() }
+                if !t.slow_sink { t.tell_sink() }
+            }
+        }
+    }
+}
+
+priv fn listen_on(n: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Stdio } fails { Stop } {
+    let at = std.sys.SocketAddr.parse_ip("127.0.0.1", n) ?? fail general("127.0.0.1")
+    let fd = try { std.sys.Net.listen(at, std.sys.ListenOptions {})? } catch { std.sys.IoError { kind, .. } => fail general(errno(kind)) }
+    print("Listening for connections on port $n.\n")
+    fd
+}
+
+/// Carries what the input says to the tunnel and back to the output, or does so for each that connects to `port`.
+pub fn carry(w: Way, port: Option<u16>) -> u8 needs { World } fails { Stop } {
+    let door: Option<std.os.Fd> = match port { .Some(n) => .Some(listen_on(n)?), .None => .None }
+    let all = Vec.new_linear<Tunnel>()
+    let watch = (try std.sys.Signals.open([.Int])).ok()
+    let r: Result<u8, Stop> = try {
+        let poll = std.sys.Poll.open() ?? fail general("[Errno 24] Too many open files")
+        if watch is .Some(x) { if std.sys.Signals.poll_fd(x) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: SIGNALLED }, std.sys.Interest.of(.Readable)) } }
+        if door is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: CALLED }, std.sys.Interest.of(.Readable)) }
+        else {
+            let (line, early) = open_socket(w.host, w.sign()?, true)?
+            all.push_linear(tunnel_of(0, move line, early, .None))
+        }
+        let r: Result<u8, Stop> = try { .Ok(go_round(mut poll, mut all, door, w)?) } catch { e => .Err(e) }
+        std.sys.Poll.close(mut poll) ?? ()
+        r
+    } catch { e => .Err(e) }
+    for t in move all { t.close() }
+    if move door is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+    if move watch is .Some(x) { let _ = try x.close() }
+    match r { .Ok(code) => code, .Err(e) => fail e.clone() }
+}

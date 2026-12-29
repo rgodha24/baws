@@ -1,0 +1,72 @@
+/// `aws configure mfa-login`: keys of a session that began with the code of an MFA device, written into a profile.
+namespace aws
+
+priv fn told_error(why: str) needs { std.sys.Stdio } { warn("\naws: [ERROR]: ${why.trim()}\n") }
+
+/// The name a profile gets by the device.
+priv fn name_by_device(serial: str) -> str fails { Stop } {
+    if !serial.starts_with("arn:aws:iam::") { return "session-$serial" }
+    let parts = serial.split(":")
+    if parts.len() < 6 { fail general("list index out of range") }
+    let path = parts[5].split("/")
+    "${parts[4]}-${path[path.len() - 1]}"
+}
+
+pub fn configure_mfa_login(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let t = Typist {}
+    let lender = find_lender(top.s, top.g)?
+    let s = top.s.clone()
+    let serial: str = ""
+    let code: str = ""
+    let bare = lender.is_none()
+    // There may be no profile of the name that was given.
+    let own = top.s.scoped()?
+    if bare {
+        print("Please provide your AWS credentials:\n")
+        let said: Vec<str> = []
+        for what in ["AWS Access Key ID", "AWS Secret Access Key", "MFA serial number or ARN", "MFA token code"] {
+            let given = if what.starts_with("MFA serial") { a.text("serial_number") ?? "" } else { "" }
+            let v = if given != "" { given } else { t.line("$what: ")? }
+            if v == "" || given == "" && v == "None" { told_error("$what is required"); return 1 }
+            said.push(v)
+        }
+        lender = Lender.of(Keys { id: said[0].clone(), secret: said[1].clone() })
+        serial = said[2].clone()
+        code = said[3].clone()
+        // That call knows of no option of the top level.
+        s = Session.load(.None, .None)
+    } else {
+        serial = a.text("serial_number") ?? ""
+        if serial == "" { serial = py_str(own.copy_of("mfa_serial")).replace("None", if own.get("mfa_serial").is_none() { "" } else { "None" }) }
+        if serial == "" { serial = t.line("MFA serial number or ARN: ")? }
+        if serial == "" { told_error("MFA serial number or MFA device ARN is required"); return 1 }
+        code = t.line("MFA token code: ")?
+        if code == "" { told_error("MFA token code is required"); return 1 }
+    }
+    let profile = a.text("update_profile") ?? ""
+    if profile == "" {
+        let usual = name_by_device(serial)?
+        profile = t.line("Profile to update [$usual]: ")?
+        if profile == "" { profile = usual }
+    }
+    let ask = Dict.new()
+    ask.push("DurationSeconds", a.values.copy_of("duration_seconds"))
+    ask.push("SerialNumber", text_of(serial))
+    ask.push("TokenCode", text_of(code))
+    let g = Globals { times: if bare { Times {} } else { top.g.times.clone() } }
+    let place = if bare { s.region_name()? } else { s.region_or_own()? }
+    let c = Client.open(root, service_number(root, "sts") ?? 0, s, g, place, move lender)?
+    let v = match move c.ask(c.op_named("GetSessionToken"), .Map(ask), .None)? {
+        .Ok(v) => v.copy_of("Credentials")
+        .Err(f) => { told_error("An error occurred: ${f.line("GetSessionToken")}"); return 1 }
+    }
+    let values = Dict.new()
+    values.push("aws_access_key_id", wanted(v, "AccessKeyId")?)
+    values.push("aws_secret_access_key", wanted(v, "SecretAccessKey")?)
+    values.push("aws_session_token", wanted(v, "SessionToken")?)
+    let ends = py_str(wanted(v, "Expiration")?)
+    if bare { if when_of(text_of(ends)) is .Some(w) { let z = w.zulu(); ends = "${z[..10]} ${z[11..19]} UTC" } }
+    update_config(expand_user(credentials_path()), profile, values, true)?
+    print("Temporary credentials written to profile '$profile'\nCredentials will expire at $ends\nTo use these credentials, specify --profile $profile when running AWS CLI commands\n")
+    0
+}

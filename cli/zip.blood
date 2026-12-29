@@ -1,0 +1,80 @@
+/// Zip archives, as Python's `zipfile` writes them to a file.
+namespace aws
+
+pub struct ZipEntry {
+    pub name: str
+    pub data: Vec<u8>
+    /// All of `st_mode`, the kind of file with it.
+    pub mode: u32
+    /// Of the machine's time zone, which is what the format holds.
+    pub year: u64 = 1980
+    pub month: u64 = 1
+    pub day: u64 = 1
+    pub hour: u64 = 0
+    pub minute: u64 = 0
+    pub second: u64 = 0
+}
+
+priv fn zip_put(mut out: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { out.push(((n >> (8 * i)) & 255).to_u8()) } }
+
+priv fn zip_is_plain(s: str) -> bool { for i in 0..s.len() { if s.byte(i) >= 128 { return false } }; true }
+
+/// The archive of `entries`, deflated or as they are.
+pub fn zip_of(entries: Vec<ZipEntry>, deflated: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let index: Vec<u8> = []
+    for e in entries {
+        let at = out.len()
+        let sum = std.hash.crc32(e.data).to_u64()
+        let packed: Vec<u8> = if deflated && !e.name.ends_with("/") {
+            zlib_deflate(e.data)
+        } else { e.data.clone() }
+        let name = std.bytes.of_str(e.name)
+        let both: Vec<u8> = []
+        zip_put(mut both, 20, 2)
+        zip_put(mut both, if zip_is_plain(e.name) { 0 } else { 0x800 }, 2)
+        zip_put(mut both, if deflated && !e.name.ends_with("/") { 8 } else { 0 }, 2)
+        zip_put(mut both, e.hour << 11 | e.minute << 5 | e.second / 2, 2)
+        zip_put(mut both, (e.year - 1980) << 9 | e.month << 5 | e.day, 2)
+        zip_put(mut both, sum, 4)
+        zip_put(mut both, packed.len(), 4)
+        zip_put(mut both, e.data.len(), 4)
+        zip_put(mut both, name.len(), 2)
+        zip_put(mut both, 0, 2)
+        zip_put(mut out, 0x04034b50, 4)
+        out.append_cloned(both)
+        out.append_cloned(name)
+        out.append_cloned(packed)
+        zip_put(mut index, 0x02014b50, 4)
+        // Made by Python on Unix, with version 2.0.
+        zip_put(mut index, 3 << 8 | 20, 2)
+        index.append_cloned(both)
+        zip_put(mut index, 0, 2)
+        zip_put(mut index, 0, 2)
+        zip_put(mut index, 0, 2)
+        zip_put(mut index, (e.mode.to_u64() & 0xffff) << 16 | (if e.name.ends_with("/") { 16 } else { 0 }), 4)
+        zip_put(mut index, at, 4)
+        index.append_cloned(name)
+    }
+    let at = out.len()
+    out.append_cloned(index)
+    zip_put(mut out, 0x06054b50, 4)
+    zip_put(mut out, 0, 4)
+    zip_put(mut out, entries.len(), 2)
+    zip_put(mut out, entries.len(), 2)
+    zip_put(mut out, index.len(), 4)
+    zip_put(mut out, at, 4)
+    zip_put(mut out, 0, 2)
+    out
+}
+
+test "an archive that other programs read" {
+    let long = std.text.repeat("again and again ", 500)
+    let z = zip_of([
+        ZipEntry { name: "a.txt", data: std.bytes.of_str(long), mode: 0o100755, year: 2024, month: 2, day: 29, hour: 13, minute: 5, second: 8 },
+        ZipEntry { name: "é/", data: [], mode: 0o40755 },
+        ZipEntry { name: "é/empty", data: [], mode: 0o100644 },
+    ], true)
+    // Python's `zipfile` writes the same.
+    assert(hex_sha256(z) == "061260a4c929de2f83f79cd4e4993bc35354663e2c1f64a3b713d03842bd0723")
+}

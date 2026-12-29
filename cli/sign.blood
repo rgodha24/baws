@@ -16,6 +16,8 @@ pub struct Wire {
     pub url: str
     pub headers: Vec<(str, str)>
     pub body: Vec<u8>
+    /// Whether the body of the answer is left for [[Lines]] to give, as it comes.
+    pub live: bool = false
 }
 
 pub fn Wire.header(w: Wire, name: str) -> Option<str> {
@@ -111,11 +113,12 @@ pub fn sign_v4(mut w: Wire, keys: Keys, how: Signing, given: Option<str>, at: st
     let express = how.version.contains("s3express")
     w.drop_header("authorization")
     w.put("X-Amz-Date", time)
-    if keys.token is .Some(t) { w.put(if express { "x-amz-s3session-token" } else { "X-Amz-Security-Token" }, t) }
+    if keys.token is .Some(t) && !express { w.put("X-Amz-Security-Token", t) }
     let s3 = express || how.version.starts_with("s3")
     let plain = !how.body && (s3 || w.url.starts_with("https"))
     let payload = match given { .Some(g) => g.clone(), .None => if plain { "UNSIGNED-PAYLOAD" } else { w.header("x-amz-content-sha256") ?? hex_sha256(w.body) } }
     if s3 || !how.body { w.put("X-Amz-Content-SHA256", if s3 || plain { payload } else { "UNSIGNED-PAYLOAD" }) }
+    if keys.token is .Some(t) && express { w.put("x-amz-s3session-token", t) }
     if !s3 && !how.body { payload = "UNSIGNED-PAYLOAD" }
     let s = signature_of(w, keys, how, time, payload, [])
     w.put("Authorization", "AWS4-HMAC-SHA256 Credential=${keys.id}/${time[..8]}/${how.place}/${how.name}/aws4_request, SignedHeaders=${s.names}, Signature=${s.signature}")

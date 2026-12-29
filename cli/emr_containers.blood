@@ -1,0 +1,156 @@
+/// The commands of `aws emr-containers` that let jobs on a cluster of EKS take a role.
+namespace aws
+
+/// `Base36.encode`: the characters as one number, in digits and letters.
+priv fn emr_base36(text: str) -> str {
+    let digits: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let carry: u64 = d.c.to_u64()
+        for k in 0..digits.len() { let n = digits[k] * 256 + carry; digits[k] = n % 36; carry = n / 36 }
+        while carry > 0 { digits.push(carry % 36); carry = carry / 36 }
+        i += d.len
+    }
+    let out: str = ""
+    for k in 0..digits.len() { let n = digits[digits.len() - 1 - k].to_u8(); std.text.push_byte(mut out, if n < 10 { '0' + n } else { 'a' + (n - 10) }) }
+    out
+}
+
+/// A client of EKS: the endpoint on the command line isn't for it.
+priv fn emr_eks_client(root: Table, top: Top) -> Client needs { World } fails { Stop } {
+    let g = top.g.clone()
+    g.endpoint = .None
+    Client.open(root, service_number(root, "eks") ?? 0, top.s, g, top.s.region_or_own()?, if g.sign { find_lender(top.s, g)? } else { Lender.none() })?
+}
+
+/// The cluster, and the number of the account it is in.
+priv fn Client.eks_cluster(mut c: Client, a: Asks) -> (V, str) needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("name", a.values.copy_of("cluster_name"))
+    let cluster = c.must(c.op_named("DescribeCluster"), .Map(ask), .None)?.copy_of("cluster")
+    let parts = cluster.str_of("arn").split(":")
+    if parts.len() < 5 { fail general("list index out of range") }
+    (cluster, parts[4].clone())
+}
+
+/// The accounts that jobs run as, and their namespaces.
+priv fn emr_job_accounts(a: Asks, account: str) -> Vec<(str, str)> {
+    let space = a.text("namespace") ?? ""
+    let own = a.text("service_account_name") ?? ""
+    if own != "" { return [(own, space)] }
+    let lead = a.text("operator_namespace") ?? ""
+    if lead == "" { lead = space.clone() }
+    let role = emr_base36(a.text("role_name") ?? "")
+    let kind = a.text("type") ?? "start_job_run"
+    if kind == "livy" { return [("emr-containers-sa-livy", lead), ("emr-container-sa-spark-livy", space)] }
+    let out: Vec<(str, str)> = []
+    let parts: Vec<str> = match kind {
+        "interactive_endpoint" => ["jeg", "jeg-kernel", "session"]
+        "spark_operator" => ["driver", "executor"]
+        "flink_operator" => ["jobmanager", "taskmanager"]
+        _ => ["client", "driver", "executor"]
+    }
+    let made: str = if kind == "flink_operator" { "flink" } else { "spark" }
+    if kind.ends_with("_operator") { out.push(("emr-containers-sa-$made-operator", lead)) }
+    for p in parts { out.push(("emr-containers-sa-$made-$p-$account-$role", space.clone())) }
+    out
+}
+
+priv fn emr_put_associations(all: Vec<V>) needs { std.sys.Stdio } { if all.len() > 0 { print(json_text(.List(all.clone()), Style { indent: 4 })) } }
+
+priv fn emr_association_in(v: V) -> V { if v.get("association").is_some() { v.copy_of("association") } else { v.clone() } }
+
+priv fn Client.unbind(mut c: Client, cluster: V, id: V) -> Result<V, Fault> needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("clusterName", cluster.clone())
+    ask.push("associationId", id.clone())
+    c.ask(c.op_named("DeletePodIdentityAssociation"), .Map(ask), .None)?
+}
+
+pub fn emr_associate(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = emr_eks_client(root, top)?
+    let (_, account) = c.eks_cluster(a)?
+    let role = a.text("role_name") ?? ""
+    let arn = "arn:${emr_partition(top.s.region_or_own()?)?}:iam::$account:role/$role"
+    let done: Vec<V> = []
+    for q in emr_job_accounts(a, account) {
+        let ask = Dict.new()
+        ask.push("clusterName", a.values.copy_of("cluster_name"))
+        ask.push("namespace", text_of(q.1))
+        ask.push("roleArn", text_of(arn))
+        ask.push("serviceAccount", text_of(q.0))
+        let f = match move c.ask(c.op_named("CreatePodIdentityAssociation"), .Map(ask), .None)? { .Ok(v) => { done.push(emr_association_in(v)); continue }, .Err(f) => f }
+        if f.code != "ResourceInUseException" {
+            for d in done {
+                warn("Rolling back association for service account ${q.0} and role $role in namespace ${q.1} as an error was encountered\n")
+                if c.unbind(d.copy_of("clusterName"), d.copy_of("associationId"))? is .Err(g) { fail refused_call(g, "DeletePodIdentityAssociation") }
+            }
+            fail general("Failed to create pod identity association for service account ${q.0}, role $role in namespace ${q.1}: ${f.message}")
+        }
+        warn("Skipping pod identity association creation because pod identity association already exists for service account ${q.0} and role $role in namespace ${q.1}: ${f.message}\n")
+    }
+    emr_put_associations(done)
+    0
+}
+
+pub fn emr_dissociate(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = emr_eks_client(root, top)?
+    let (_, account) = c.eks_cluster(a)?
+    let role = a.text("role_name") ?? ""
+    let done: Vec<V> = []
+    for q in emr_job_accounts(a, account) {
+        let no = "Failed to delete pod identity association for service account ${q.0}, role $role in namespace ${q.1}: "
+        let ask = Dict.new()
+        ask.push("clusterName", a.values.copy_of("cluster_name"))
+        ask.push("namespace", text_of(q.1))
+        ask.push("serviceAccount", text_of(q.0))
+        let found = match move c.ask(c.op_named("ListPodIdentityAssociations"), .Map(ask), .None)? { .Ok(v) => v.copy_of("associations"), .Err(f) => fail general("$no${f.message}") }
+        if !found.truthy() { warn("Skipping deletion as no pod identity association found for service account ${q.0} and role $role in namespace ${q.1}\n"); continue }
+        let first: V = match found { .List(l) => l[0].clone(), _ => .Null }
+        match move c.unbind(a.values.copy_of("cluster_name"), first.copy_of("associationId"))? { .Ok(v) => done.push(emr_association_in(v)), .Err(f) => fail general("$no${f.message}") }
+    }
+    emr_put_associations(done)
+    0
+}
+
+/// `check_if_dict_matches`.
+priv fn emr_same_policy(want: V, have: V) -> bool {
+    let .Map(w) = want else { return false }
+    let .Map(h) = have else { return false }
+    if w.len() != h.len() { return false }
+    for i in 0..w.len() {
+        let there = h.copy_of(w.keys[i])
+        match w.values[i] { .Map(_) => if !emr_same_policy(w.values[i], there) { return false }, x => if !(there is .Str(s) && s == py_str(x)) { return false } }
+    }
+    true
+}
+
+pub fn emr_trust(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = emr_eks_client(root, top)?
+    let (cluster, account) = c.eks_cluster(a)?
+    let issuer = cluster.copy_of("identity").copy_of("oidc").str_of("issuer").split("https://")
+    if issuer.len() < 2 { fail general("list index out of range") }
+    let own = issuer[1].clone()
+    let role = a.text("role_name") ?? ""
+    let text = "{     \"Effect\": \"Allow\",     \"Principal\": {         \"Federated\": \"arn:${emr_partition(top.s.region_or_own()?)?}:iam::$account:oidc-provider/$own\"     },     \"Action\": \"sts:AssumeRoleWithWebIdentity\",     \"Condition\": {         \"StringLike\": {             \"$own:sub\": \"system:serviceaccount:${a.text("namespace") ?? ""}:emr-containers-sa-*-*-$account-${emr_base36(role)}\"         }     } }"
+    let want = try { parse_json(text)? } catch { BadJson { message } => fail general(message) }
+    let iam = emr_iam_client(root, a.values.copy_of("iam_endpoint"), top)?
+    let ask = Dict.new()
+    ask.push("RoleName", text_of(role))
+    let policy = iam.must(iam.op_named("GetRole"), .Map(ask.clone()), .None)?.copy_of("Role").copy_of("AssumeRolePolicyDocument")
+    let there = policy.copy_of("Statement")
+    if there is .List(l) { for s in l { if emr_same_policy(want, s) { print("Trust policy statement already exists for role $role. No changes were made!\n"); return 0 } } }
+    let .Map(held) = policy else { fail general("${emr_bare_type(py_type(policy))} object has no attribute 'get'") }
+    let d = held.clone()
+    match there {
+        .List(l) => { let all = l.clone(); all.push(want); d.set("Statement", .List(all)) }
+        .Null => d.set("Statement", .List([want]))
+        _ => fail general("${emr_bare_type(py_type(there))} object has no attribute 'append'")
+    }
+    if a.is("dry_run") { print("${json_text(.Map(d.clone()), Style { indent: 2 })}\n"); return 0 }
+    ask.push("PolicyDocument", .Str(json_text(.Map(d.clone()), Style {})))
+    let _ = iam.must(iam.op_named("UpdateAssumeRolePolicy"), .Map(ask), .None)?
+    print("Successfully updated trust policy of role $role\n")
+    0
+}

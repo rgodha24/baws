@@ -38,6 +38,10 @@ pub fn checksum(name: str, data: [u8]) -> Option<str> {
         "crc32c" => .Some(to_base64(big_endian(std.hash.crc32c(data).to_u64(), 4)))
         "sha1" => .Some(to_base64(std.crypto.sha1(data)))
         "sha256" => .Some(to_base64(std.crypto.sha256(data)))
+        "sha512" => .Some(to_base64(std.crypto.sha512(data)))
+        "xxhash64" => .Some(to_base64(big_endian(xxh64(data), 8)))
+        "xxhash3" => .Some(to_base64(big_endian(xxh3(data), 8)))
+        "xxhash128" => { let h = xxh128(data); let out = big_endian(h.high, 8); out.push_bytes(big_endian(h.low, 8)); .Some(to_base64(out)) }
         _ => .None
     }
 }

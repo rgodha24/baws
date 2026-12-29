@@ -20,7 +20,7 @@ priv fn local(name: str) -> str { match try name.find(":") { .Ok(i) => "${name[i
 priv fn xml_wrong(what: str, text: [u8], at: u64) -> BadXml {
     let line: u64 = 1
     let column: u64 = 0
-    for i in 0..std.num.min(at, text.len) { if text[i] == '\n' { line += 1; column = 0 } else { column += 1 } }
+    for i in 0..std.num.min(at, text.len) { if text[i] == '\r' || text[i] == '\n' && (i == 0 || text[i - 1] != '\r') { line += 1; column = 0 } else if text[i] == '\n' {} else if text[i] & 0xC0 != 0x80 { column += 1 } }
     BadXml { message: "$what: line $line, column $column" }
 }
 
@@ -56,88 +56,353 @@ priv fn unescaped(raw: str, attribute: bool) -> str {
     out
 }
 
-priv fn name_end(t: [u8], from: u64) -> u64 {
+priv const NOT_FORMED: str = "not well-formed (invalid token)"
+
+/// How many bytes the character at `i` has: 0 when none may be there, 9 when the text ends in it.
+priv fn char_size(t: [u8], i: u64) -> u64 {
+    let c = t[i]
+    if c < 0x80 { return if c < ' ' && c != '\t' && c != '\n' && c != '\r' { 0 } else { 1 } }
+    let n: u64 = if c >= 0xC2 && c < 0xE0 { 2 } else if c >= 0xE0 && c < 0xF0 { 3 } else if c >= 0xF0 && c < 0xF5 { 4 } else { return 0 }
+    if i + n > t.len { return 9 }
+    for k in 1..n { if t[i + k] & 0xC0 != 0x80 { return 0 } }
+    let d = t[i + 1]
+    if c == 0xE0 && d < 0xA0 || c == 0xED && d >= 0xA0 || c == 0xF0 && d < 0x90 || c == 0xF4 && d >= 0x90 { return 0 }
+    if c == 0xEF && d == 0xBF && t[i + 2] >= 0xBE { return 0 }
+    n
+}
+
+priv fn xml_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn begins_name(c: u8) -> bool { c >= 0x80 || c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+/// Where the name at `from` ends, in the token that began at `start`. It has one colon at most, and `prefixes` says whether it may.
+priv fn name_end(t: [u8], from: u64, start: u64, prefixes: bool = true) -> u64 fails { BadXml } {
+    if from < t.len && !begins_name(t[from]) { fail xml_wrong(NOT_FORMED, t, from) }
     let i = from
-    while i < t.len && t[i] > ' ' && t[i] != '>' && t[i] != '/' && t[i] != '=' { i += 1 }
+    let colons = prefixes
+    while i < t.len && (begins_name(t[i]) || is_digit(t[i]) || t[i] == '-' || t[i] == '.' || colons && t[i] == ':') {
+        if t[i] == ':' {
+            colons = false
+            // The name of a closing tag may be anything, as it is not the one of the opening tag then.
+            if t[start + 1] == '/' { i += 1; colons = true; continue }
+            if i + 1 < t.len && !begins_name(t[i + 1]) { fail xml_wrong(NOT_FORMED, t, i + 1) }
+        }
+        i = after_char(t, i, start, "partial character")?
+    }
+    if i >= t.len { fail xml_wrong("unclosed token", t, start) }
     i
+}
+
+/// One `name="value"` of the declaration at `from`: the name, where that and the value begin, and what is after it. No name when it ends there.
+priv fn pseudo(t: [u8], from: u64, end: u64) -> (str, u64, u64, u64) fails { BadXml } {
+    let wrong = "XML declaration not well-formed"
+    let i = from
+    if i < end && !xml_space(t[i]) { fail xml_wrong(wrong, t, i) }
+    while i < end && xml_space(t[i]) { i += 1 }
+    if i >= end { return ("", from, from, from) }
+    let begin = i
+    while i < end && t[i] != '=' && !xml_space(t[i]) && t[i] < 0x80 { i += 1 }
+    let name = piece(t, begin, i)
+    while i < end && xml_space(t[i]) { i += 1 }
+    if i >= end || t[i] != '=' || name == "" { fail xml_wrong(wrong, t, i) }
+    i += 1
+    while i < end && xml_space(t[i]) { i += 1 }
+    if i >= end || t[i] != '"' && t[i] != '\'' { fail xml_wrong(wrong, t, i) }
+    let value = i + 1
+    let at = value
+    while at < end && t[at] != t[i] {
+        if !(is_digit(t[at]) || t[at] < 0x80 && begins_name(t[at]) || t[at] == '.' || t[at] == '-') { fail xml_wrong(wrong, t, at) }
+        at += 1
+    }
+    if at >= end { fail xml_wrong(wrong, t, at) }
+    (name, begin, value, at + 1)
+}
+
+/// Whether the declaration in `t[from..end]`, what is between `<?xml` and `?>`, is one.
+priv fn check_declaration(t: [u8], from: u64, end: u64) -> () fails { BadXml } {
+    let wrong = "XML declaration not well-formed"
+    let p = pseudo(t, from, end)?
+    if p.0 != "version" { fail xml_wrong(wrong, t, p.1) }
+    let number = piece(t, p.2, p.3 - 1)
+    if number.len() < 3 || !number.starts_with("1.") { fail xml_wrong(wrong, t, p.2) }
+    for k in 2..number.len() { if !is_digit(number.byte(k)) { fail xml_wrong(wrong, t, p.2) } }
+    p = pseudo(t, p.3, end)?
+    if p.0 == "encoding" {
+        if t[p.2] >= 0x80 || t[p.2] == '_' || !begins_name(t[p.2]) { fail xml_wrong(wrong, t, p.2) }
+        p = pseudo(t, p.3, end)?
+    }
+    if p.0 == "" { return }
+    if p.0 != "standalone" { fail xml_wrong(wrong, t, p.1) }
+    let said = piece(t, p.2, p.3 - 1)
+    if said != "yes" && said != "no" { fail xml_wrong(wrong, t, p.2) }
+    let i = p.3
+    while i < end && xml_space(t[i]) { i += 1 }
+    if i < end { fail xml_wrong(wrong, t, i) }
+}
+
+/// Goes over the reference at `i`, to what is after it.
+priv fn after_reference(t: [u8], i: u64, start: u64) -> u64 fails { BadXml } {
+    let at = i + 1
+    if at < t.len && t[at] == '#' {
+        at += 1
+        let hex = at < t.len && t[at] == 'x'
+        if hex { at += 1 }
+        let from = at
+        while at < t.len && (is_digit(t[at]) || hex && std.enc.hex_nibble(t[at]).is_some()) { at += 1 }
+        if at >= t.len { fail xml_wrong("unclosed token", t, start) }
+        if at == from || t[at] != ';' { fail xml_wrong(NOT_FORMED, t, at) }
+        return at + 1
+    }
+    at = name_end(t, at, start, false)?
+    if t[at] != ';' { fail xml_wrong(NOT_FORMED, t, at) }
+    at + 1
+}
+
+/// Whether what the references of `t[from..to]` name is there. In an attribute the tag at `tag` is to blame for a missing one.
+/// `far` is whether the document has a part elsewhere, which could have it.
+priv fn check_references(t: [u8], from: u64, to: u64, far: bool, tag: Option<u64>) -> () fails { BadXml } {
+    let i = from
+    while i < to {
+        if t[i] != '&' { i += 1; continue }
+        let semi = std.bytes.find_byte(t, i, to, ';')
+        let name = piece(t, i + 1, semi)
+        if name.starts_with("#") {
+            let hex = name.starts_with("#x")
+            let c: u64 = 0
+            let first: u64 = if hex { 2 } else { 1 }
+            for j in first..name.len() { if c < 0x110000 { c = if hex { c * 16 + (std.enc.hex_nibble(name.byte(j)) ?? 0).to_u64() } else { c * 10 + (name.byte(j) - '0').to_u64() } } }
+            if c < 32 && c != 9 && c != 10 && c != 13 || c >= 0xD800 && c < 0xE000 || c == 0xFFFE || c == 0xFFFF || c >= 0x110000 { fail xml_wrong("reference to invalid character number", t, i) }
+        } else if name != "amp" && name != "lt" && name != "gt" && name != "quot" && name != "apos" {
+            if !far { fail xml_wrong("undefined entity", t, tag ?? i) }
+            if tag.is_none() { fail xml_wrong("undefined entity &$name;", t, i) }
+        }
+        i = semi + 1
+    }
+}
+
+/// What is wrong with the text at `i`, outside of the root.
+priv fn stray(t: [u8], i: u64, done: bool) -> BadXml {
+    let c = t[i]
+    if char_size(t, i) == 0 || c == '!' || c == '$' || c == '&' || c == '*' || c == '+' || c == '/' || c == ';' || c == '=' || c == '?' || c == '@' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '}' || c == '~' || c == ':' { return xml_wrong(NOT_FORMED, t, i) }
+    let at = i + 1
+    if c == '"' || c == '\'' {
+        at = std.bytes.find_byte(t, at, t.len, c) + 1
+        if at > t.len { return xml_wrong("unclosed token", t, i) }
+        if at < t.len && !xml_space(t[at]) && t[at] != '>' && t[at] != '%' && t[at] != '[' { return xml_wrong(NOT_FORMED, t, at) }
+    } else if begins_name(c) || is_digit(c) || c == '.' || c == '-' {
+        while at < t.len && (begins_name(t[at]) || is_digit(t[at]) || t[at] == '.' || t[at] == '-' || t[at] == ':') { at += 1 }
+        if at < t.len && !xml_space(t[at]) && !">),|[%?*+".contains(piece(t, at, at + 1)) { return xml_wrong(NOT_FORMED, t, at) }
+    }
+    xml_wrong(if done { "junk after document element" } else { "syntax error" }, t, i)
+}
+
+/// Goes over the declaration at `i`, `<!DOCTYPE html>` for one, and says whether it names a part that is elsewhere.
+priv fn after_doctype(t: [u8], i: u64) -> (u64, bool) fails { BadXml } {
+    let at = i + 2
+    while at < t.len && begins_name(t[at]) { at += 1 }
+    if at >= t.len { fail xml_wrong("unclosed token", t, i) }
+    if at == i + 2 && t[at] != '[' || at > i + 2 && !xml_space(t[at]) { fail xml_wrong(NOT_FORMED, t, at) }
+    if piece(t, i + 2, at) != "DOCTYPE" { fail xml_wrong("syntax error", t, i) }
+    let quoted: u64 = 0
+    let from = at
+    while at < t.len && t[at] != '>' && t[at] != '[' {
+        if t[at] == '"' || t[at] == '\'' {
+            let close = std.bytes.find_byte(t, at + 1, t.len, t[at])
+            if close >= t.len { fail xml_wrong("unclosed token", t, at) }
+            quoted += 1
+            at = close
+        }
+        at += 1
+    }
+    if quoted == 1 && piece(t, from, at).contains(" PUBLIC ") { fail xml_wrong("syntax error", t, at) }
+    if at < t.len && t[at] == '[' { at = std.bytes.find(t, at, t.len, b"]>") + 1 }
+    if at >= t.len { fail xml_wrong("no element found", t, t.len) }
+    (at + 1, quoted > 0)
+}
+
+/// Goes over the character at `i`, which is no markup.
+priv fn after_char(t: [u8], i: u64, start: u64, short: str) -> u64 fails { BadXml } {
+    let n = char_size(t, i)
+    if n == 0 { fail xml_wrong(NOT_FORMED, t, i) }
+    if n == 9 { fail xml_wrong(short, t, start) }
+    i + n
+}
+
+/// Where the text at `from` ends.
+priv fn text_end(t: [u8], from: u64, far: bool) -> u64 fails { BadXml } {
+    let i = from
+    while i < t.len && t[i] != '<' {
+        if t[i] == '&' {
+            let to = after_reference(t, i, i)?
+            check_references(t, i, to, far, .None)?
+            i = to
+        } else if t[i] == ']' && i + 2 < t.len && t[i + 1] == ']' && t[i + 2] == '>' { fail xml_wrong(NOT_FORMED, t, i + 2) }
+        else { i = after_char(t, i, i, "partial character")? }
+    }
+    i
+}
+
+/// Whether `tag` has a prefix that nothing in `bound` gives a meaning.
+priv fn unbound(tag: str, bound: Vec<str>) -> bool {
+    let colon = match try tag.find(":") { .Ok(i) => i, .Err(_) => return false }
+    let prefix = "${tag[..colon]}"
+    prefix != "xml" && !bound.contains(prefix)
 }
 
 priv fn piece(t: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(t[from..to]) }
 
 pub fn parse_dom(t: [u8]) -> Dom fails { BadXml } {
     let dom = Dom { all: [] }
-    let open: Vec<(u64, str)> = []
-    let i: u64 = 0
+    // Each open element: its place, its name, and how many prefixes were bound around it.
+    let open: Vec<(u64, str, u64)> = []
+    let bound: Vec<str> = []
+    let mark = t.len > 2 && t[0] == 0xEF && t[1] == 0xBB && t[2] == 0xBF
+    let begin: u64 = if mark { 3 } else { 0 }
+    let i = begin
     let done = false
+    let far = false
     while i < t.len {
         if t[i] != '<' {
-            let end = i
-            while end < t.len && t[end] != '<' { end += 1 }
-            let words = piece(t, i, end)
-            if open.len() > 0 {
-                let into = open[open.len() - 1].0
-                if dom.all[into].kids.len() == 0 { dom.all[into].text.push(unescaped(words, false)) }
-            } else if words.trim() != "" { fail xml_wrong(if done { "junk after document element" } else if "!$$&*+/;=?@\\^`{}~".contains(words[..1]) { "not well-formed (invalid token)" } else { "syntax error" }, t, i) }
+            if open.len() == 0 {
+                if xml_space(t[i]) { i += 1; continue }
+                fail stray(t, i, done)
+            }
+            let end = text_end(t, i, far)?
+            let into = open[open.len() - 1].0
+            if dom.all[into].kids.len() == 0 { dom.all[into].text.push(unescaped(piece(t, i, end), false)) }
             i = end
             continue
         }
         if i + 1 >= t.len { fail xml_wrong("unclosed token", t, i) }
         if t[i + 1] == '?' {
-            let end = std.bytes.find(t, i, t.len, b"?>")
-            if end >= t.len { fail xml_wrong("unclosed token", t, i) }
+            let after = name_end(t, i + 2, i)?
+            let name = piece(t, i + 2, after)
+            if std.text.lower(name) == "xml" && name != "xml" || !xml_space(t[after]) && t[after] != '?' { fail xml_wrong(NOT_FORMED, t, after) }
+            let end = after
+            while end + 1 < t.len && !(t[end] == '?' && t[end + 1] == '>') {
+                if t[after] == '?' { fail xml_wrong(NOT_FORMED, t, after + 1) }
+                end = after_char(t, end, i, "partial character")?
+            }
+            if end + 1 >= t.len { fail xml_wrong("unclosed token", t, i) }
+            if name == "xml" {
+                if i > begin { fail xml_wrong(if done { "junk after document element" } else { "XML or text declaration not at start of entity" }, t, i) }
+                check_declaration(t, after, end)?
+            }
             i = end + 2
             continue
         }
         if t[i + 1] == '!' {
-            if i + 9 <= t.len && t[i..i + 9] == b"<![CDATA[" {
+            if i + 2 >= t.len { fail xml_wrong("unclosed token", t, i) }
+            if t[i + 2] == '-' {
+                if i + 3 >= t.len { fail xml_wrong("unclosed token", t, i) }
+                if t[i + 3] != '-' { fail xml_wrong(NOT_FORMED, t, i + 3) }
+                let at = i + 4
+                loop {
+                    if at >= t.len { fail xml_wrong("unclosed token", t, i) }
+                    if t[at] == '-' && at + 1 < t.len && t[at + 1] == '-' {
+                        if at + 2 >= t.len { fail xml_wrong("unclosed token", t, i) }
+                        if t[at + 2] != '>' { fail xml_wrong(NOT_FORMED, t, at + 2) }
+                        break
+                    }
+                    at = after_char(t, at, i, "partial character")?
+                }
+                i = at + 3
+                continue
+            }
+            if open.len() > 0 {
+                let mark: [u8; 7] = b"[CDATA["
+                for k in 0..mark.len {
+                    if i + 2 + k >= t.len { fail xml_wrong("unclosed token", t, i) }
+                    if t[i + 2 + k] != mark[k] { fail xml_wrong(NOT_FORMED, t, i + 2 + k) }
+                }
                 let end = std.bytes.find(t, i, t.len, b"]]>")
-                if end >= t.len || open.len() == 0 { fail xml_wrong("unclosed CDATA section", t, i) }
+                let at = i + 9
+                while at < end { at = after_char(t, at, at, "partial character")? }
+                if end >= t.len {
+                    // Up to two brackets are kept for what would come.
+                    let last = t.len
+                    while last > i + 9 && last + 2 > t.len && t[last - 1] == ']' { last -= 1 }
+                    fail xml_wrong("unclosed CDATA section", t, last)
+                }
                 let into = open[open.len() - 1].0
-                if dom.all[into].kids.len() == 0 { dom.all[into].text.push(piece(t, i + 9, end)) }
+                if dom.all[into].kids.len() == 0 { dom.all[into].text.push(piece(t, i + 9, end).replace("\r\n", "\n").replace("\r", "\n")) }
                 i = end + 3
                 continue
             }
-            let mark: [u8; 3] = b"-->"
-            let end = if i + 4 <= t.len && t[i + 2] == '-' { std.bytes.find(t, i, t.len, mark) + 2 } else { std.bytes.find_byte(t, i, t.len, '>') }
-            if end >= t.len { fail xml_wrong("unclosed token", t, i) }
-            i = end + 1
+            if done { fail xml_wrong("junk after document element", t, i) }
+            let to = after_doctype(t, i)?
+            i = to.0
+            far = to.1
             continue
         }
         if t[i + 1] == '/' {
-            let end = name_end(t, i + 2)
+            if open.len() == 0 { fail xml_wrong(if done { "junk after document element" } else { NOT_FORMED }, t, if done { i } else { i + 1 }) }
+            let end = name_end(t, i + 2, i)?
             let name = piece(t, i + 2, end)
-            if open.len() == 0 || open[open.len() - 1].1 != name { fail xml_wrong("mismatched tag", t, i + 2) }
+            while end < t.len && xml_space(t[end]) { end += 1 }
+            if end >= t.len { fail xml_wrong("unclosed token", t, i) }
+            if t[end] != '>' { fail xml_wrong(NOT_FORMED, t, end) }
+            let last = open[open.len() - 1].clone()
+            if last.1 != name { fail xml_wrong("mismatched tag", t, i + 2) }
+            bound.truncate(last.2)
             open.truncate(open.len() - 1)
-            while end < t.len && t[end] != '>' { end += 1 }
             i = end + 1
             if open.len() == 0 { done = true }
             continue
         }
         if done { fail xml_wrong("junk after document element", t, i) }
-        let end = name_end(t, i + 1)
-        let name = piece(t, i + 1, end)
-        if name == "" { fail xml_wrong("not well-formed (invalid token)", t, i + 1) }
-        let e = Element { tag: local(name) }
-        let at = end
+        let at = name_end(t, i + 1, i)?
+        let name = piece(t, i + 1, at)
+        // First the whole tag, then what its attributes mean, as expat goes about it.
+        let found: Vec<(u64, u64, u64, u64)> = []
         let empty = false
         loop {
-            while at < t.len && t[at] <= ' ' { at += 1 }
+            let space = at
+            while at < t.len && xml_space(t[at]) { at += 1 }
             if at >= t.len { fail xml_wrong("unclosed token", t, i) }
             if t[at] == '>' { at += 1; break }
-            if t[at] == '/' { empty = true; at += 1; continue }
-            let to = name_end(t, at)
-            let key = piece(t, at, to)
-            while to < t.len && (t[to] <= ' ' || t[to] == '=') { to += 1 }
-            if to >= t.len || t[to] != '"' && t[to] != '\'' { fail xml_wrong("not well-formed (invalid token)", t, std.num.min(to, t.len)) }
-            let close = std.bytes.find_byte(t, to + 1, t.len, t[to])
+            if t[at] == '/' {
+                if at + 1 >= t.len { fail xml_wrong("unclosed token", t, i) }
+                if t[at + 1] != '>' { fail xml_wrong(NOT_FORMED, t, at + 1) }
+                empty = true; at += 2
+                break
+            }
+            if space == at { fail xml_wrong(NOT_FORMED, t, at) }
+            let to = name_end(t, at, i)?
+            let from = to
+            while from < t.len && xml_space(t[from]) { from += 1 }
+            if from < t.len && t[from] != '=' { fail xml_wrong(NOT_FORMED, t, from) }
+            from += 1
+            while from < t.len && xml_space(t[from]) { from += 1 }
+            if from >= t.len { fail xml_wrong("unclosed token", t, i) }
+            if t[from] != '"' && t[from] != '\'' { fail xml_wrong(NOT_FORMED, t, from) }
+            let close = from + 1
+            while close < t.len && t[close] != t[from] {
+                if t[close] == '<' { fail xml_wrong(NOT_FORMED, t, close) }
+                close = if t[close] == '&' { after_reference(t, close, i)? } else { after_char(t, close, i, "partial character")? }
+            }
             if close >= t.len { fail xml_wrong("unclosed token", t, i) }
-            if key != "xmlns" && !key.starts_with("xmlns:") { e.attributes.push((key, unescaped(piece(t, to + 1, close), true))) }
+            found.push((at, to, from + 1, close))
             at = close + 1
         }
+        let e = Element { tag: local(name) }
+        let around = bound.len()
+        let keys: Vec<str> = []
+        for f in found {
+            let key = piece(t, f.0, f.1)
+            if keys.contains(key) { fail xml_wrong("duplicate attribute", t, f.0) }
+            check_references(t, f.2, f.3, far, .Some(i))?
+            if key.starts_with("xmlns:") && f.2 == f.3 { fail xml_wrong("must not undeclare prefix", t, i) }
+            if key.starts_with("xmlns:") { bound.push("${key[6..]}") }
+            else if key != "xmlns" { e.attributes.push((key.clone(), unescaped(piece(t, f.2, f.3), true))) }
+            keys.push(move key)
+        }
+        if unbound(name, bound) { fail xml_wrong("unbound prefix", t, i) }
+        for a in e.attributes { if unbound(a.0, bound) { fail xml_wrong("unbound prefix", t, i) } }
         let me = dom.all.len()
         dom.all.push(move e)
         if open.len() > 0 { let into = open[open.len() - 1].0; dom.all[into].kids.push(me) }
-        if empty { if open.len() == 0 { done = true } } else { open.push((me, name)) }
+        if empty { bound.truncate(around); if open.len() == 0 { done = true } } else { open.push((me, name, around)) }
         i = at
     }
     if dom.all.len() == 0 || open.len() > 0 { fail xml_wrong("no element found", t, t.len) }

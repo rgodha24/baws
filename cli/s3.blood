@@ -4,10 +4,14 @@ namespace aws
 /// Why something was not done, as the exception of the reference says it.
 pub struct Broke {
     pub message: str
+    /// The code of the service's error.
+    pub code: str = ""
     /// Whether all of what was asked went out before the answer came.
     pub sent: bool = false
     /// How many bytes had been moved by then.
     pub moved: u64 = 0
+    /// Whether it was before all of the transfers had been begun.
+    pub early: bool = false
 }
 
 /// What a [[Stop]] says without the advice a whole command ends with.
@@ -22,8 +26,44 @@ pub fn bare_reason(s: str) -> str {
 /// Calls an operation of S3, or says why not.
 pub fn Client.call(mut c: Client, name: str, params: Dict) -> V needs { Work } fails { Broke } {
     let op = c.op_named(name)
-    let r = try { c.ask(op, .Map(params.clone()), .None)? } catch { Stop { text, .. } => fail Broke { message: bare_reason(text) } }
-    match move r { .Ok(v) => v, .Err(f) => fail Broke { message: f.line(name), sent: !c.refused } }
+    let r = try { c.ask(op, .Map(params.clone()), .None)? } catch { Stop { text, .. } => {
+        let why = bare_reason(text)
+        let early = c.fresh && why.starts_with("Parameter validation failed")
+        let sent = !c.fresh && (why.starts_with("Connection was closed before ") || why.starts_with("Read timeout "))
+        fail Broke { message: if c.fresh { fresh_reason(why) } else { why }, early, sent }
+    } }
+    match move r { .Ok(v) => v, .Err(f) => fail Broke { message: if c.fresh { fresh_line(f, name, c.late) } else { f.line(name) }, code: f.code.clone(), sent: !c.refused && !c.fresh } }
+}
+
+pub const BAD_SUM: str = "AWS_ERROR_S3_RESPONSE_CHECKSUM_MISMATCH: response checksum header does not match calculated checksum"
+priv const SLOW_DOWN: str = "AWS_ERROR_S3_SLOW_DOWN: Response code indicates throttling"
+priv const INTERNAL: str = "AWS_ERROR_S3_INTERNAL_ERROR: Response code indicates internal server error"
+priv const REFUSED: str = "AWS_IO_SOCKET_CONNECTION_REFUSED: socket connection refused."
+
+/// An error of the service as the new client for transfers has it, with names of its own for some.
+priv fn fresh_line(f: Fault, name: str, late: bool) -> str {
+    match f.code {
+        "SlowDown" => { return SLOW_DOWN }
+        "InternalError" | "InternalErrors" => { return INTERNAL }
+        "RequestTimeout" => { return "AWS_ERROR_S3_REQUEST_TIMEOUT: RequestTimeout error received from S3." }
+        "RequestTimeTooSkewed" => { return "AWS_ERROR_S3_REQUEST_TIME_TOO_SKEWED: RequestTimeTooSkewed error received from S3." }
+        _ => {}
+    }
+    if late { return "AWS_ERROR_S3_NON_RECOVERABLE_ASYNC_ERROR: Async error received from S3 and not recoverable from retry." }
+    match f.status { 503 => SLOW_DOWN, 500 | 502 | 504 => INTERNAL, _ => "An error occurred (${f.code}) when calling the $name operation: ${f.message}" }
+}
+
+/// What else can go wrong with a call, as the new client has it.
+priv fn fresh_reason(why: str) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    if why.starts_with("Expected checksum ") { return BAD_SUM }
+    if why.starts_with("Failed to connect to proxy URL: ") { return REFUSED }
+    if why.starts_with("Connection was closed before ") { return "AWS_IO_SOCKET_CLOSED: socket is closed." }
+    let start = "Could not connect to the endpoint URL: \""
+    if !why.starts_with(start) { return why.clone() }
+    let host = split_url(why[start.len()..]).authority
+    if host.starts_with("[") { return REFUSED }
+    host = "${host[..host.rfind(":") ?? host.len()]}"
+    if (try std.sys.IpAddr.parse(host)).is_ok() || addresses_of(host).is_some() { REFUSED } else { "AWS_IO_DNS_INVALID_NAME: Host name was invalid for dns resolution." }
 }
 
 /// [[Client.call]] for a command that ends when it fails.
@@ -112,8 +152,20 @@ pub fn s3_presign(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { Wo
     let params = Dict.new()
     params.push("Bucket", .Str(bucket))
     params.push("Key", .Str(key))
-    print("${c.presign_call("GetObject", .Map(params), [], a.text("expires_in") ?? "3600")?}\n")
+    let upload = a.values.copy_of("upload_id")
+    let part = a.values.copy_of("part_number")
+    if upload.is_null() != part.is_null() { fail bad_params("--upload-id and --part-number must be specified together.") }
+    let name = if upload.is_null() { "GetObject" } else { "GetPart" }
+    if !upload.is_null() { params.push("UploadId", move upload); params.push("PartNumber", move part) }
+    print("${c.presign_call(name, .Map(params), [], a.text("expires_in") ?? "3600")?}\n")
     0
+}
+
+/// What `--tags` was given, each time.
+pub fn tag_pairs(values: Dict) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if values.copy_of("tags") is .List(all) { for t in all { if t is .List(pair) && pair.len() == 2 { out.push((py_str(pair[0]), py_str(pair[1]))) } } }
+    out
 }
 
 pub fn s3_mb(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
@@ -124,8 +176,15 @@ pub fn s3_mb(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World }
     if bucket.ends_with("--x-s3") { fail bad_params("Cannot use mb command with a directory bucket.") }
     let params = Dict.new()
     params.push("Bucket", text_of(bucket))
+    // A bucket whose name belongs to the account.
+    if bucket.ends_with("-an") { params.push("BucketNamespace", .Str("account-regional")) }
     let place = c.own.clone() ?? "aws-global"
-    if place != "us-east-1" { let d = Dict.new(); d.push("LocationConstraint", .Str(place)); params.push("CreateBucketConfiguration", .Map(d)) }
+    let conf = Dict.new()
+    if place != "us-east-1" { conf.push("LocationConstraint", .Str(place)) }
+    let tags: Vec<V> = []
+    for t in tag_pairs(a.values) { let d = Dict.new(); d.push("Key", text_of(t.0)); d.push("Value", text_of(t.1)); tags.push(.Map(d)) }
+    if tags.len() > 0 { conf.push("Tags", .List(tags)) }
+    if conf.len() > 0 { params.push("CreateBucketConfiguration", .Map(conf)) }
     match try c.call("CreateBucket", params) {
         .Ok(_) => { print("make_bucket: $bucket\n"); 0 }
         .Err(e) => { warn("make_bucket failed: $path ${e.message}\n"); 1 }

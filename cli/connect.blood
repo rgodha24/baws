@@ -1,0 +1,273 @@
+/// `aws ec2-instance-connect ssh` and `open-tunnel`.
+namespace aws
+
+/// A client of `name`, at the endpoint of `--endpoint-url` only where the reference takes it along.
+priv fn connect_client(root: Table, name: str, top: Top, there: bool) -> Client needs { World } fails { Stop } {
+    let g = top.g.clone()
+    if !there { g.endpoint = .None }
+    let lender = if g.sign { find_lender(top.s, g)? } else { Lender.none() }
+    Client.open(root, service_number(root, name) ?? 0, top.s, g, top.s.region_or_own()?, move lender)?
+}
+
+priv fn need(v: V, key: str) -> V fails { Stop } { let x = v.copy_of(key); if x.is_null() { fail general("'$key'") }; x }
+
+priv fn first_of(v: V, key: str) -> V fails { Stop } { if need(v, key)? is .List(l) && l.len() > 0 { l[0].clone() } else { fail general("list index out of range") } }
+
+priv fn texts(all: Vec<str>) -> V { let out: Vec<V> = []; for s in all { out.push(text_of(s)) }; .List(out) }
+
+priv fn filter(name: str, values: Vec<str>) -> V { let d = Dict.new(); d.push("Name", text_of(name)); d.push("Values", texts(values)); .Map(d) }
+
+priv fn instance_of(mut c: Client, id: str) -> V needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("InstanceIds", texts([id.clone()]))
+    first_of(first_of(c.must(c.op_named("DescribeInstances"), .Map(ask), .None)?, "Reservations")?, "Instances")?
+}
+
+/// The id and the host of the endpoint to go through: the one asked for, or one of the network, of the subnet if there is one.
+priv fn way_in(move c: Client, id: str, network: str, subnet: str, fips: bool) -> (str, str) needs { World } fails { Stop } {
+    let op = c.op_named("DescribeInstanceConnectEndpoints")
+    let filters: Vec<V> = [filter("state", ["create-complete", "update-in-progress", "update-failed", "update-complete"])]
+    let ask = Dict.new()
+    let found: Option<V> = .None
+    if id != "" {
+        ask.push("Filters", .List(filters))
+        ask.push("InstanceConnectEndpointIds", texts([id.clone()]))
+        if need(c.must(op, .Map(ask), .None)?, "InstanceConnectEndpoints")? is .List(l) && l.len() > 0 { found = .Some(l[0].clone()) }
+        if found.is_none() { fail bad_params("There are no available instance connect endpoints with $id") }
+    } else {
+        filters.push(filter("vpc-id", [network.clone()]))
+        ask.push("Filters", .List(filters))
+        let w = Walk.open(move c, op, ask, Dict.new())?
+        let near = false
+        while !near && w.next()? is .Some(page) {
+            let .List(l) = need(page, "InstanceConnectEndpoints")? else { continue }
+            for e in l {
+                if found.is_none() { found = .Some(e.clone()) }
+                if py_str(need(e, "SubnetId")?) == subnet { found = .Some(e.clone()); near = true; break }
+            }
+        }
+        if found.is_none() { fail bad_params("There are no available instance connect endpoints.") }
+    }
+    let e = found ?? V.Null
+    let own = py_str(need(e, "InstanceConnectEndpointId")?)
+    if !fips { return (own, py_str(need(e, "DnsName")?)) }
+    let name = e.str_of("FipsDnsName")
+    if name == "" { fail bad_config("Unable to find FIPS Endpoint") }
+    (own, name)
+}
+
+priv fn wants_fips(top: Top) -> bool needs { Vars } fails { Stop } { is_true(top.s.setting("AWS_USE_FIPS_ENDPOINT", "use_fips_endpoint")?) }
+
+/// Whether a duration is there and not between a second and an hour.
+priv fn bad_duration(v: V) -> bool {
+    if v.is_null() { return false }
+    let n = std.num.parse_i64(py_str(v)) ?? 0
+    n < 1 || n > 3600
+}
+
+pub fn open_tunnel(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let instance = a.text("instance_id") ?? ""
+    let address = a.text("private_ip_address") ?? ""
+    let id = a.text("instance_connect_endpoint_id") ?? ""
+    let host = a.text("instance_connect_endpoint_dns_name") ?? ""
+    if instance == "" && address == "" { fail bad_params("Specify an instance id or private ip.") }
+    if host != "" && id == "" { fail bad_params("Specify an instance connect endpoint id when providing a DNS name.") }
+    if address != "" && id == "" { fail bad_params("Specify an instance connect endpoint id when providing a private ip.") }
+    if bad_duration(a.values.copy_of("max_tunnel_duration")) { fail bad_params("Invalid max connection timeout specified. Value must be greater than 1 and less than 3600.") }
+    if a.text("local_port").is_none() && std.sys.Stdio.is_tty(0) { fail bad_params("This command does not support interactive mode. You must use this command as a proxy or in listener mode. ") }
+
+    let c = connect_client(root, "ec2", top, false)?
+    let network: str = ""
+    let subnet: str = ""
+    if address == "" {
+        let i = instance_of(mut c, instance)?
+        network = py_str(need(i, "VpcId")?)
+        subnet = py_str(need(i, "SubnetId")?)
+        address = i.str_of("PrivateIpAddress")
+        if address == "" { address = i.str_of("Ipv6Address") }
+        if address == "" { fail bad_params("Unable to find any IP address on the instance to connect to.") }
+    }
+    if host == "" {
+        let (own, name) = way_in(move c, id, network, subnet, wants_fips(top)?)?
+        id = own
+        host = name
+    }
+    let most = std.num.parse_i64(a.text("max_websocket_connections") ?? "10") ?? 10
+    if most <= 0 { fail general("max_workers must be greater than 0") }
+    let pairs: Vec<(str, str)> = [("instanceConnectEndpointId", id), ("remotePort", a.text("remote_port") ?? "22"), ("privateIpAddress", address)]
+    if a.text("max_tunnel_duration") is .Some(n) { pairs.push(("maxTunnelDuration", n.clone())) }
+    let port: Option<u16> = .None
+    if a.text("local_port") is .Some(n) {
+        let own = std.num.parse_i64(n) ?? 65536
+        if own < 0 || own > 65535 { fail general("bind(): port must be 0-65535.") }
+        if own > 0 { port = .Some(own.to_u16()) }
+    }
+    // A listener may go on for longer than keys last: each socket is signed for with those of its time.
+    carry(Way { root: root.clone(), top: top.clone(), host, pairs, most: most.to_u64() }, port)?
+}
+
+/// Where a tunnel leads, and what it takes to sign for it.
+pub struct Way { root: Table, top: Top, pub host: str, pairs: Vec<(str, str)>, pub most: u64 }
+
+/// The URL of the next socket.
+pub fn Way.sign(w: Way) -> str needs { World } fails { Stop } {
+    let c = connect_client(w.root, "ec2", w.top, false)?
+    c.presign(Wire { method: "GET", url: "wss://${w.host}/openTunnel", headers: [("host", w.host.clone())], body: [] }, w.pairs, c.own.clone() ?? "", "ec2-instance-connect", "60")?
+}
+
+priv fn put_field(mut out: std.bytes.Bytes, b: [u8]) { out.push_u32_be(b.len.to_u32()); out.push_bytes(b) }
+
+/// A new key: the public one as `authorized_keys` has it, and the private one as OpenSSH keeps it.
+pub fn new_ssh_key() -> (str, str) needs { std.sys.Random } fails { Stop } {
+    let bytes = std.sys.Random.bytes(36) ?? []
+    if bytes.len() != 36 { fail general("No random bytes from the system") }
+    let own = std.crypto.ed25519_public_slice(bytes[..32]).to_vec()
+    let kind = std.bytes.of_str("ssh-ed25519")
+    let open = std.bytes.Bytes.new()
+    put_field(mut open, kind)
+    put_field(mut open, own)
+    let hidden = std.bytes.Bytes.new()
+    // The same number twice, by which who has a password sees that it was right.
+    for i in 0..2 { hidden.push_bytes(bytes[32..36]) }
+    put_field(mut hidden, kind)
+    put_field(mut hidden, own)
+    let both = bytes[..32].to_vec()
+    both.push_bytes(own)
+    put_field(mut hidden, both)
+    put_field(mut hidden, [])
+    let n: u8 = 1
+    while hidden.len() % 8 != 0 { hidden.push_byte(n); n += 1 }
+    let all = std.bytes.Bytes.new()
+    all.push_str("openssh-key-v1")
+    all.push_byte(0)
+    for part in ["none", "none", ""] { put_field(mut all, std.bytes.of_str(part)) }
+    all.push_u32_be(1)
+    put_field(mut all, open.view_of())
+    put_field(mut all, hidden.view_of())
+    ("ssh-ed25519 ${to_base64(open.view_of())}", "-----BEGIN OPENSSH PRIVATE KEY-----\n${to_base64(all.view_of())}\n-----END OPENSSH PRIVATE KEY-----\n")
+}
+
+/// Whether `s` is `start` and then one or more letters, digits and what is in `more`.
+priv fn is_id(s: str, start: str, more: str) -> bool {
+    if !s.starts_with(start) || s.len() == start.len() { return false }
+    for i in start.len()..s.len() { let b = s.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || more.contains(s[i..s.floor_char_boundary(i + 1)]) && b < 128) { return false } }
+    true
+}
+
+/// `shutil.which`.
+priv fn which(name: str) -> Option<str> needs { Vars, std.sys.Fs } {
+    for dir in (Vars.var("PATH") ?? "/bin:/usr/bin").split(":") {
+        let path = if dir == "" { name.clone() } else if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) { if s.kind != .Dir && s.mode & 0o111 != 0 { return .Some(path) } }
+    }
+    .None
+}
+
+/// `tempfile.mkdtemp`.
+priv fn new_dir() -> str needs { World } fails { Stop } {
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789_"
+    let places: Vec<str> = []
+    for name in ["TMPDIR", "TEMP", "TMP"] { if Vars.var(name) is .Some(d) { if d != "" { places.push(abs_path(d)) } } }
+    for d in ["/tmp", "/var/tmp", "/usr/tmp", Vars.here()] { places.push(d.clone()) }
+    for d in places {
+        let name = "tmp"
+        for b in std.sys.Random.bytes(8) ?? [] { std.text.push_byte(mut name, letters.byte(b.to_u64() % 37)) }
+        if name.len() == 11 && (try std.sys.FsSys.mkdir("$d/$name", 0o700)) is .Ok(_) { return "$d/$name" }
+    }
+    fail general("[Errno 2] No usable temporary directory found in ${py_show(texts(places))}")
+}
+
+pub fn connect_ssh(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let instance = a.text("instance_id") ?? ""
+    let how = a.text("connection_type") ?? "auto"
+    let options = a.values.copy_of("eice_options")
+    let id = options.str_of("endpointId")
+    let host = options.str_of("dnsName")
+    let given = a.text("instance_ip") ?? ""
+    if instance != "" && !is_id(instance, "i-", "") { fail bad_params("The specified instance ID is invalid. Provide the full instance ID in the form i-xxxxxxxxxxxxxxxxx.") }
+    if how == "direct" && options.truthy() { fail bad_params("eice-options can't be specified when connection type is direct.") }
+    if host != "" && id == "" { fail bad_params("When specifying dnsName, you must specify endpointId.") }
+    if bad_duration(options.copy_of("maxTunnelDuration")) { fail bad_params("Invalid value specified for maxTunnelDuration. Value must be greater than 1 and less than 3600.") }
+    if id != "" && !is_id(id, "eice-", "_") { fail bad_params("The specified endpointId is invalid. Provide the full EC2 Instance Connect Endpoint ID in the form eice-xxxxxxxxxxxxxxxxx.") }
+    if host != "" && !is_id(host, "", ".-") { fail bad_params("The specified dnsName is invalid.") }
+    if given != "" && how == "auto" { fail bad_params("When specifying instance-ip, you must specify connection-type.") }
+
+    let c = connect_client(root, "ec2", top, true)?
+    let i = instance_of(mut c, instance)?
+    let near = i.str_of("PrivateIpAddress")
+    let far = i.str_of("PublicIpAddress")
+    let six = i.str_of("Ipv6Address")
+    let through = how == "eice"
+    let address = given
+    if address == "" {
+        if through || options.truthy() { through = true; address = if near != "" { near } else { six } }
+        else if how == "direct" { address = if far != "" { far } else if six != "" { six } else { near } }
+        else if far != "" { address = far }
+        else if near != "" { through = true; address = near }
+        else { address = six }
+    }
+    if address == "" { fail bad_params("Unable to find any IP address on the instance to connect to.") }
+    if through && host == "" {
+        let network = py_str(need(i, "VpcId")?)
+        let subnet = py_str(need(i, "SubnetId")?)
+        let (own, name) = way_in(move c, id, network, subnet, wants_fips(top)?)?
+        id = own
+        host = name
+    }
+
+    let port = a.text("ssh_port") ?? "22"
+    let user = a.text("os_user") ?? ""
+    let proxy: Vec<str> = [Vars.called(), "ec2-instance-connect", "open-tunnel", "--instance-id", instance.clone(), "--private-ip-address", address.clone(), "--remote-port", port.clone()]
+    for x in [("--region", top.values.copy_of("region").text_or("")), ("--profile", top.values.copy_of("profile").text_or("")), ("--instance-connect-endpoint-id", id), ("--instance-connect-endpoint-dns-name", host), ("--max-tunnel-duration", match options.copy_of("maxTunnelDuration") { .Null => "", n => py_str(n) })] {
+        if x.1 != "" { proxy.push(x.0.clone()); proxy.push(x.1.clone()) }
+    }
+    let dir = new_dir()?
+    let r: Result<u8, Stop> = try {
+        let key = a.text("private_key_file") ?? ""
+        if key == "" { key = "$dir/private-key"; send_new_key(root, top, instance, user, key)? }
+        let program = which("ssh") ?? fail bad_config("SSH not available. Please refer to the documentation at https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/Connect-using-EC2-Instance-Connect-Endpoint.html.")
+        let words: Vec<str> = ["-o", "ServerAliveInterval=5", "-p", port, "-i", key]
+        if a.text("local_forwarding") is .Some(f) { if f != "" { words.push("-L"); words.push(f.clone()) } }
+        if top.values.copy_of("debug").truthy() { words.push("-v") }
+        if through {
+            let quoted: Vec<str> = []
+            for w in proxy { quoted.push(shell_quoted(w)) }
+            words.push("-o")
+            words.push("ProxyCommand=${std.text.join(quoted, " ")}")
+        }
+        words.push("$user@$address")
+        .Ok(call(program, words)?)
+    } catch { e => .Err(e) }
+    std.sys.Fs.remove_tree(dir) ?? ()
+    match r { .Ok(code) => code, .Err(e) => fail e.clone() }
+}
+
+/// Makes a key, tells the instance of it, and leaves it in a file.
+priv fn send_new_key(root: Table, top: Top, instance: str, user: str, path: str) needs { World } fails { Stop } {
+    let (open, hidden) = new_ssh_key()?
+    let c = connect_client(root, "ec2-instance-connect", top, false)?
+    let ask = Dict.new()
+    ask.push("InstanceId", text_of(instance))
+    ask.push("InstanceOSUser", text_of(user))
+    ask.push("SSHPublicKey", .Str(open))
+    let _ = c.must(c.op_named("SendSSHPublicKey"), .Map(ask), .None)?
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(hidden))
+        let _ = try std.sys.FsSys.fchmod(fd.borrow().raw_fd(), 0o400)
+        std.sys.Fs.close(move fd)?
+        wrote?
+    } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+}
+
+/// `subprocess.call`: the exit code as `sys.exit` makes it one.
+priv fn call(program: str, words: Vec<str>) -> u8 needs { World } fails { Stop } {
+    let all: Vec<str> = [program.clone()]
+    for w in words { all.push(w.clone()) }
+    match run_inside(all, .None, [.Int]) {
+        .Ok(.Code { code }) => code
+        .Ok(.Signal { number }) => { if number == 2 { print("\n"); 130 } else { (256 - number.to_u64()).to_u8() } }
+        .Ok(_) => 1
+        .Err(kind) => fail general("${os_error(kind)}: ${py_repr(program)}")
+    }
+}

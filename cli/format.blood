@@ -4,17 +4,13 @@ namespace aws
 // Text.
 priv fn is_nested(v: V) -> bool { v is .List(_) | .Map(_) }
 
-/// `format_text(v)`.
-pub fn text_output(v: V) -> str {
-    let out: str = ""
-    text_item(mut out, v, .None, .None)
-    out
-}
+/// `format_text(v)`, into `out`, which has what came before where it fails.
+pub fn text_output(mut out: str, v: V) fails { Stop } { text_item(mut out, v, .None, .None)? }
 
-priv fn text_item(mut out: str, v: V, name: Option<str>, keys: Option<Vec<str>>) {
+priv fn text_item(mut out: str, v: V, name: Option<str>, keys: Option<Vec<str>>) fails { Stop } {
     match v {
-        .Map(d) => text_map(mut out, d, name, keys)
-        .List(l) => text_list(mut out, l, name)
+        .Map(d) => text_map(mut out, d, name, keys)?
+        .List(l) => text_list(mut out, l, name)?
         _ => { out.push(py_str(v)); out.push("\n") }
     }
 }
@@ -25,7 +21,7 @@ priv fn text_scalars(mut out: str, items: Vec<V>, name: Option<str>) {
     out.push("\n")
 }
 
-priv fn text_list(mut out: str, l: Vec<V>, name: Option<str>) {
+priv fn text_list(mut out: str, l: Vec<V>, name: Option<str>) fails { Stop } {
     if l.len() == 0 { return }
     let maps = false
     let lists = false
@@ -33,18 +29,18 @@ priv fn text_list(mut out: str, l: Vec<V>, name: Option<str>) {
     if maps {
         let keys: Vec<str> = []
         let seen: Set<str> = Set.new()
-        for x in l { if x is .Map(d) { for i in 0..d.len() { if !is_nested(d.values[i]) && !seen.contains(d.keys[i]) { let _ = seen.insert(d.keys[i].clone()); keys.push(d.keys[i].clone()) } } } }
+        for x in l { if !(x is .Map(_)) { fail general("'${plain_type(x)}' object has no attribute 'items'") }; if x is .Map(d) { for i in 0..d.len() { if !is_nested(d.values[i]) && !seen.contains(d.keys[i]) { let _ = seen.insert(d.keys[i].clone()); keys.push(d.keys[i].clone()) } } } }
         keys.sort()
-        for x in l { text_item(mut out, x, name.clone(), .Some(keys.clone())) }
+        for x in l { text_item(mut out, x, name.clone(), .Some(keys.clone()))? }
     } else if lists {
         let flat: Vec<V> = []
         for x in l { if !is_nested(x) { flat.push(x.clone()) } }
         if flat.len() > 0 { text_scalars(mut out, flat, name.clone()) }
-        for x in l { if is_nested(x) { text_item(mut out, x, name.clone(), .None) } }
+        for x in l { if is_nested(x) { text_item(mut out, x, name.clone(), .None)? } }
     } else { text_scalars(mut out, l, name) }
 }
 
-priv fn text_map(mut out: str, d: Dict, name: Option<str>, keys: Option<Vec<str>>) {
+priv fn text_map(mut out: str, d: Dict, name: Option<str>, keys: Option<Vec<str>>) fails { Stop } {
     let words: Vec<str> = []
     let nested: Vec<str> = []
     let order = d.keys.clone()
@@ -61,7 +57,7 @@ priv fn text_map(mut out: str, d: Dict, name: Option<str>, keys: Option<Vec<str>
         out.push(std.text.join(words, "\t"))
         out.push("\n")
     }
-    for k in nested { text_item(mut out, d.copy_of(k), .Some(k.clone()), .None) }
+    for k in nested { text_item(mut out, d.copy_of(k), .Some(k.clone()), .None)? }
 }
 
 // Tables.
@@ -166,7 +162,8 @@ priv fn Grid.build(mut g: Grid, title: Option<str>, v: V, indent: u64) -> bool f
                         if flat { let row: Vec<str> = []; for y in inner { row.push(py_str(y)) }; let at = g.last(); g.sections[at].row(row)? }
                         else { let _ = g.build(.None, x, 0)? }
                     }
-                    .Map(inner) => { if inner.len() > 0 { let _ = g.build(.None, x, 0)? } else { let at = g.last(); g.sections[at].row([])? } }
+                    // Going through a map gives its keys, all of them plain.
+                    .Map(inner) => { let at = g.last(); g.sections[at].row(inner.keys.clone())? }
                     _ => { let at = g.last(); g.sections[at].row([py_str(x)])? }
                 }
             }
@@ -204,7 +201,7 @@ priv fn Grid.rows_of(mut g: Grid, l: Vec<V>, indent: u64, title: str) fails { St
     let flat: Vec<str> = []
     let more: Vec<str> = []
     for x in l {
-        let .Map(d) = x else { fail general("'${plain_type(x)}' object is not subscriptable") }
+        let .Map(d) = x else { fail general("'${plain_type(x)}' object is not iterable") }
         let (a, b) = sorted_keys(d)
         for k in a { if !flat.contains(k) { flat.push(k.clone()) } }
         for k in b { if !more.contains(k) { more.push(k.clone()) } }

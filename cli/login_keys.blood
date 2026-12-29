@@ -1,0 +1,164 @@
+/// What `aws login` keeps: the token of a session with its keys, and the private key that proves whose the token is.
+namespace aws
+
+/// The scalar of a key on P-256.
+pub struct ProofKey { priv d: [u8; 32] }
+
+pub fn ProofKey.new() -> ProofKey needs { std.sys.Random } fails { Stop } {
+    loop {
+        let some = try { std.sys.Random.bytes(32)? } catch { _ => fail general("No random bytes from the system") }
+        let d: [u8; 32] = [0; 32]
+        for i in 0..32 { d[i] = some[i] }
+        if tls.p256_scalar_valid(d) { return ProofKey { d } }
+    }
+}
+
+priv fn ProofKey.point(k: ProofKey) -> Vec<u8> { let out: [u8; 65] = [0; 65]; tls.p256_public_into(k.d, mut out[..]); out.to_vec() }
+
+/// As SEC 1 has it in PEM.
+pub fn ProofKey.pem(k: ProofKey) -> str {
+    let der: Vec<u8> = [0x30, 0x77, 2, 1, 1, 4, 32]
+    der.push_bytes(k.d[..])
+    // The curve, and the public half.
+    der.push_bytes([0xa0u8, 0x0a, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7, 0xa1, 0x44, 3, 0x42, 0])
+    der.push_bytes(k.point())
+    let text = to_base64(der)
+    let out: str = "-----BEGIN EC PRIVATE KEY-----\n"
+    let at: u64 = 0
+    while at < text.len() { let end = std.num.min(at + 64, text.len()); out.push("${text[at..end]}\n"); at = end }
+    "$out-----END EC PRIVATE KEY-----\n"
+}
+
+/// `type(v).__name__`.
+pub fn bare_type(v: V) -> str { let t = py_type(v); "${t[8..t.len() - 2]}" }
+
+/// Reads what [[ProofKey.pem]] writes, or says what is wrong in the words of the reference's library.
+pub fn ProofKey.read(pem: str) -> Result<ProofKey, str> {
+    let text: str = ""
+    for line in pem.replace("\r", "\n").split("\n") { if !line.starts_with("-----BEGIN") && !line.starts_with("-----END") { text.push(line) } }
+    let der = match python_base64(text) { .Ok(b) => b.clone(), .Err(why) => return .Err(why.clone()) }
+    // The reference writes a number that starts with zeros without them, and then can't read it either.
+    if der.len() == 0 || der.len() > 6 && der[0] == 0x30 && der[5] == 4 && der[6] < 32 { return .Err("7178 (AWS_ERROR_CAL_UNSUPPORTED_KEY_FORMAT): Key format is not supported.") }
+    let bad: str = "7172 (AWS_ERROR_CAL_MALFORMED_ASN1_ENCOUNTERED): An ASN.1 DER decoding operation failed on malformed input."
+    if der.len() < 7 || der[0] != 0x30 || der[1].to_u64() + 2 != der.len() || der[2] != 2 || der[3] != 1 || der[4] != 1 || der[5] != 4 || der[6] != 32 || der.len() < 39 { return .Err(bad) }
+    let d: [u8; 32] = [0; 32]
+    for i in 0..32 { d[i] = der[7 + i] }
+    if tls.p256_scalar_valid(d) { .Ok(ProofKey { d }) } else { .Err(bad) }
+}
+
+/// The 32 bytes of each of the two numbers of a signature in DER.
+priv fn flat_signature(der: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 2
+    for _ in 0..2 {
+        let size = der[at + 1].to_u64()
+        let from = at + 2
+        at = from + size
+        while size > 32 { from += 1; size -= 1 }
+        for _ in size..32 { out.push(0) }
+        for i in from..at { out.push(der[i]) }
+    }
+    out
+}
+
+/// `build_dpop_header`: says that who has this key asks for `url` now.
+pub fn ProofKey.proof(k: ProofKey, url: str) -> str needs { std.sys.Clock, std.sys.Random } fails { Stop } {
+    let point = k.point()
+    let own = Dict.new()
+    own.push("kty", .Str("EC")); own.push("x", .Str(base64_url(point[1..33]))); own.push("y", .Str(base64_url(point[33..65]))); own.push("crv", .Str("P-256"))
+    let head = Dict.new()
+    head.push("typ", .Str("dpop+jwt")); head.push("alg", .Str("ES256")); head.push("jwk", .Map(own))
+    let says = Dict.new()
+    says.push("htm", .Str("POST")); says.push("htu", text_of(url)); says.push("iat", .Num("${std.sys.Clock.wall().ns / 1_000_000_000}")); says.push("jti", .Str(new_uuid()?))
+    let text = "${base64_url(std.bytes.of_str(json_text(.Map(head), Style { tight: true })))}.${base64_url(std.bytes.of_str(json_text(.Map(says), Style { tight: true })))}"
+    "$text.${base64_url(flat_signature(tls.ecdsa_p256_sign(k.d, std.crypto.sha256(text))))}"
+}
+
+/// `get_login_token_cache_directory`.
+pub fn login_dir() -> str needs { Vars } { match Vars.var("AWS_LOGIN_CACHE_DIRECTORY") { .Some(d) => expand_user(expand_vars(d)), .None => expand_user("~/.aws/login/cache") } }
+
+pub fn login_file(session: str) -> str { hex_sha256(std.bytes.of_str(session)) }
+
+priv fn unloaded(why: str) -> Stop { general("Error loading login session token: $why") }
+
+/// The token of a session as it is kept.
+priv fn login_token_of(session: str) -> Dict needs { Vars, std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let malformed: str = "Failed to load access token from token cache, the cached token is malformed. Please reauthenticate with 'aws login'."
+    let key = login_file(session)
+    if !is_file("${login_dir()}/$key.json") { fail unloaded("Unable to load a existing login session for session $session, Please reauthenticate with 'aws login'.") }
+    let .Map(d) = cached(login_dir(), key) else { fail unloaded(malformed) }
+    for name in ["accessToken", "refreshToken", "dpopKey", "clientId"] { if !d.has(name) { fail unloaded("Failed to load access token from token cache, missing one or more required fields.") } }
+    let own = d.copy_of("accessToken")
+    for name in ["accessKeyId", "secretAccessKey", "sessionToken", "expiresAt", "accountId"] { if own.get(name).is_none() { fail unloaded(malformed) } }
+    if when_of(own.copy_of("expiresAt")).is_none() { fail unloaded(malformed) }
+    d.clone()
+}
+
+priv fn login_keys_in(token: Dict) -> Keys {
+    let own = token.copy_of("accessToken")
+    Keys { id: own.str_of("accessKeyId"), secret: own.str_of("secretAccessKey"), token: .Some(own.str_of("sessionToken")), account: .Some(own.str_of("accountId")), expires: .Some(own.str_of("expiresAt")) }
+}
+
+/// The keys of the session as they are kept, whether they still work or not.
+pub fn login_lender(session: str) -> Lender needs { Vars, std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let l = Lender.of(login_keys_in(login_token_of(session)?))
+    l.facts.push("session", text_of(session))
+    Lender { kind: "login", facts: l.facts }
+}
+
+/// What a token of the service comes to when it is kept.
+pub fn login_access(output: V, account: V) -> V needs { std.sys.Clock } {
+    let ends = std.sys.Clock.wall().ns / 1_000_000_000 + (std.num.parse_i64(output.str_of("expiresIn")) ?? 0)
+    let own = output.copy_of("accessToken")
+    let out = Dict.new()
+    for name in ["accessKeyId", "secretAccessKey", "sessionToken"] { out.push(name, own.copy_of(name)) }
+    out.push("accountId", account.clone())
+    out.push("expiresAt", .Str(When { wall: ends }.zulu()))
+    .Map(out)
+}
+
+pub fn no_login_permission() -> Stop { general("Unable to create or refresh login credentials due to insufficient permissions. You may be missing permission for the 'signin:CreateOAuth2Token' action.") }
+
+/// New keys for a session. Where it is no use to try again the command ends; anything else that goes wrong
+/// gives `None`, as the reference goes on with what it has.
+pub fn login_refreshed(session: str, refused: str, s: Session, g: Globals) -> Option<Keys> needs { Work } fails { Stop } {
+    let token = login_token_of(session)?
+    let key = match move ProofKey.read(py_str(token.copy_of("dpopKey"))) { .Ok(k) => k, .Err(why) => fail unloaded("Unable to load private key from cached token: $why") }
+    let now = login_keys_in(token)
+    // Another program may have done it meanwhile.
+    if seconds_left(token.copy_of("accessToken").copy_of("expiresAt")) > 300 && now.id != refused { return .Some(now) }
+    let ask = Dict.new()
+    ask.push("clientId", token.copy_of("clientId"))
+    ask.push("refreshToken", token.copy_of("refreshToken"))
+    ask.push("grantType", .Str("refresh_token"))
+    let all = Dict.new()
+    all.push("tokenInput", .Map(ask))
+    let place: Option<str> = match token.copy_of("signInRegion") { .Str(r) => if r == "" { s.region_or_own()? } else { .Some(r.clone()) }, .Null => s.region_or_own()?, _ => return .None }
+    let answer: Result<V, Fault> = try {
+        let c = inner("signin", s, g, place, false, Lender.none())?
+        c.proof = .Some(key)
+        c.ask(c.op_named("CreateOAuth2Token"), .Map(all), .None)?
+    } catch { _ => return .None }
+    let output = match move answer {
+        .Ok(v) => v.copy_of("tokenOutput")
+        .Err(f) => {
+            if f.code == "ValidationException" { fail refused_call(f, "CreateOAuth2Token") }
+            if f.code == "AccessDeniedException" {
+                match f.about().copy_of("error").text_or("") {
+                    "TOKEN_EXPIRED" => fail general("Your session has expired. Please reauthenticate using 'aws login'.")
+                    "USER_CREDENTIALS_CHANGED" => fail general("Unable to refresh login credentials because of a change in your password. Please reauthenticate with your new password using 'aws login'.")
+                    "INSUFFICIENT_PERMISSIONS" => fail no_login_permission()
+                    _ => {}
+                }
+            }
+            return .None
+        }
+    }
+    for name in ["accessKeyId", "secretAccessKey", "sessionToken"] { if output.copy_of("accessToken").get(name).is_none() { return .None } }
+    if output.get("expiresIn").is_none() || output.get("refreshToken").is_none() { return .None }
+    token.set("accessToken", login_access(output, token.copy_of("accessToken").copy_of("accountId")))
+    token.set("refreshToken", output.copy_of("refreshToken"))
+    keep(login_dir(), login_file(session), .Map(token.clone()))
+    if seconds_left(token.copy_of("accessToken").copy_of("expiresAt")) <= 0 { return .None }
+    .Some(login_keys_in(token))
+}

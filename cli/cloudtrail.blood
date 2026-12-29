@@ -1,0 +1,527 @@
+/// `aws cloudtrail validate-logs` and `verify-query-results`.
+namespace aws
+
+/// The public half of a key, as PKCS#1 has it.
+pub struct RsaPublic { size: u64, n: std.bigint.BigInt, e: std.bigint.BigInt }
+
+pub fn RsaPublic.read(der: [u8]) -> Option<RsaPublic> {
+    let parts = der_sequence(der)?
+    if parts.len() != 2 { return .None }
+    for p in parts { if p.tag != 2 || p.body.len() == 0 || p.body[0] >= 128 { return .None } }
+    let k = RsaPublic { size: 0, n: big_of(parts[0].body), e: big_of(parts[1].body) }
+    let bits = k.n.bit_len()
+    if bits < 512 || bits > 8192 || std.bigint.BigInt.to_u64_wrapping(k.e) & 1 == 0 || k.e.bit_len() > 33 || k.e.bit_len() < 2 { return .None }
+    k.size = (bits + 7) / 8
+    .Some(k)
+}
+
+/// Whether `made` is the signature of what has the digest, with SHA-256.
+pub fn RsaPublic.agrees(k: RsaPublic, digest: [u8], made: [u8]) -> bool {
+    if made.len != k.size { return false }
+    let s = big_of(made)
+    s < k.n && big_power(s, k.e, k.n) == big_of(signed_block(k.size, digest))
+}
+
+/// `binascii.unhexlify`: the bytes, or why not.
+priv fn python_unhex(text: str) -> Result<Vec<u8>, str> {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return .Err("string argument should contain only ASCII characters") } }
+    if text.len() % 2 == 1 { return .Err("Odd-length string") }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_hex(text.byte(i).to_u32()) || !is_hex(text.byte(i + 1).to_u32()) { return .Err("Non-hexadecimal digit found") }
+        out.push((hex_value(text.byte(i)) * 16 + hex_value(text.byte(i + 1))).to_u8())
+        i += 2
+    }
+    .Ok(out)
+}
+
+/// What `dateutil` makes of a text; not all it could, which is `None`.
+priv fn trail_date(text: str) -> Option<When> { let t = text.trim(); match read_iso(t) { .Some(w) => .Some(w), .None => read_named(t) } }
+
+/// The time on the clock there, in microseconds, as if that were UTC: `normalize_date`.
+priv fn plain_time(w: When) -> i64 { w.wall * 1_000_000 + w.micros.to_i64() }
+
+priv fn trail_clock(t: i64) -> str { When { wall: floor_div(t, 1_000_000) }.zulu() }
+
+priv fn key_time(t: i64) -> str { trail_clock(t).replace("-", "").replace(":", "") }
+
+/// A time that the command was given.
+priv fn trail_time(text: str) -> i64 fails { Stop } {
+    if trail_date(text) is .Some(w) { return plain_time(w) }
+    if text != "" && !names_no_date(text) && !is_no_date(text) { fail unsupported("The time ${py_repr(text)}") }
+    fail general("Unable to parse date value: $text")
+}
+
+/// `text[from:end]` with both counted from the end.
+priv fn from_end(text: str, from: u64, end: u64) -> str {
+    let l = letters(text)
+    let a = if l.len() > from { l.len() - from } else { 0 }
+    let b = if l.len() > end { l.len() - end } else { 0 }
+    if a >= b { "" } else { std.text.join(l.slice(a, b), "") }
+}
+
+priv fn is_backfill(key: str) -> bool { key.ends_with("_backfill.json.gz") }
+
+/// The time in the name of a digest.
+priv fn time_of_key(key: str) -> str { if is_backfill(key) { from_end(key, 33, 17) } else { from_end(key, 24, 8) } }
+
+priv fn when_of_key(key: str) -> i64 fails { Stop } {
+    let t = time_of_key(key)
+    match trail_date(t) { .Some(w) => plain_time(w), .None => fail general("Unable to parse date value: $t") }
+}
+
+/// What a file in gzip has.
+priv enum Gunzip {
+    Whole { data: Vec<u8>, more: bool }
+    /// It ends before its end, after this much.
+    Cut(Vec<u8>)
+    Bad
+}
+
+priv fn gunzip(b: [u8]) -> Gunzip {
+    if b.len == 0 { return .Cut([]) }
+    if b[0] != 0x1f || b.len > 1 && b[1] != 0x8b || b.len > 2 && b[2] != 8 || b.len > 3 && b[3] & 0xe0 != 0 { return .Bad }
+    if b.len < 10 { return .Cut([]) }
+    let flags = b[3]
+    let at: u64 = 10
+    if flags & 4 != 0 { if at + 2 > b.len { return .Cut([]) }; at += 2 + b[at].to_u64() + b[at + 1].to_u64() * 256 }
+    for bit in [8u8, 16] { if flags & bit != 0 { while at < b.len && b[at] != 0 { at += 1 }; at += 1 } }
+    if flags & 2 != 0 { at += 2 }
+    if at >= b.len { return .Cut([]) }
+    let how = std.compress.deflate.Options { max_out: 1 << 40, max_blocks: 1 << 40 }
+    let out: Vec<u8> = []
+    match try std.compress.deflate.inflate_prefix_into(b[at..b.len], how, 32768, mut out) {
+        .Ok(end) => match end { .Complete { consumed, .. } => { at += consumed }, _ => return .Cut(out) }
+        .Err(_) => return .Bad
+    }
+    let want: Vec<u8> = []
+    zip_put(mut want, std.hash.crc32(out).to_u64(), 4)
+    zip_put(mut want, out.len() & 0xffffffff, 4)
+    for i in 0..8u64 { if at + i < b.len && b[at + i] != want[i] { return .Bad } }
+    // What it holds is all there, whatever the end lacks.
+    .Whole { data: out, more: at + 8 < b.len }
+}
+
+/// The digests of one place, of both kinds; those looked at are gone from it.
+priv struct Digests { bucket: str, end: i64, usual: Vec<str>, late: Vec<str> }
+
+/// Why a digest isn't good.
+priv enum NoDigest { Said(str), Missing, Ends(Stop) }
+
+priv struct Trail {
+    root: Table
+    top: Top
+    c: Client
+    /// By region, and the region of each bucket.
+    stores: Vec<(str, Client)> = []
+    places: Vec<(str, Option<str>)> = []
+    bucket: str = ""
+    prefix: str = ""
+    account: str = ""
+    name: str = ""
+    home: str = ""
+    source: str = ""
+    org: str = ""
+    start: i64
+    end: i64
+    verbose: bool
+    found: Vec<Digests> = []
+    /// Good and bad: digests, late digests and logs.
+    good: [u64; 3] = [0, 0, 0]
+    bad: [u64; 3] = [0, 0, 0]
+    apart: bool = true
+    first: Option<(i64, i64)> = .None
+    last: Option<(i64, i64)> = .None
+}
+
+/// The client of a store in this region, or in the one of the command.
+priv fn Trail.store(mut t: Trail, place: Option<str>) -> Client needs { World } fails { Stop } {
+    let key = (place ?? "").clone()
+    for s in t.stores { if s.0 == key { return s.1.clone() } }
+    let g = t.top.g.clone()
+    g.endpoint = .None
+    let own = place.clone()
+    if own.is_none() { own = t.top.s.region_or_own()? }
+    let c = Client.open(t.root, s3_number(t.root), t.top.s, g, own, find_lender(t.top.s, g)?)?
+    t.stores.push((key, c.clone()))
+    c
+}
+
+/// Asks S3 for something in the region of the bucket, which it asks for first.
+priv fn Trail.ask_store(mut t: Trail, name: str, ask: Dict) -> Result<V, Fault> needs { World } fails { Stop } {
+    let bucket = py_str(ask.copy_of("Bucket"))
+    let place: Option<str> = .None
+    let known = false
+    for p in t.places { if p.0 == bucket { place = p.1.clone(); known = true } }
+    if !known {
+        let own = Dict.new()
+        own.push("Bucket", text_of(bucket))
+        let c = t.store(if t.top.values.copy_of("region").is_null() { .None } else { .Some(py_str(t.top.values.copy_of("region"))) })?
+        let v = match c.ask(c.op_named("GetBucketLocation"), .Map(own), .None)? { .Ok(v) => v.clone(), .Err(f) => return .Err(f.clone()) }
+        place = .Some(if v.copy_of("LocationConstraint").truthy() { v.str_of("LocationConstraint") } else { "us-east-1" })
+        t.places.push((bucket, place.clone()))
+    }
+    let c = t.store(place)?
+    c.ask(c.op_named(name), .Map(ask.clone()), .None)?
+}
+
+/// What comes before the names of the digests: the folder of the region.
+priv fn Trail.folder(t: Trail) -> str { "${if t.prefix == "" { "" } else { "${t.prefix}/" }}AWSLogs/${if t.org == "" { "" } else { "${t.org}/" }}${t.account}/CloudTrail-Digest/${t.source}" }
+
+priv fn Trail.stem(t: Trail) -> str { "${t.account}_CloudTrail-Digest_${t.source}_${t.name}_${t.home}_" }
+
+/// Whether a key is that of a digest of this trail.
+priv fn Trail.owns(t: Trail, key: str) -> bool {
+    let head = "${t.folder()}/"
+    if !key.starts_with(head) { return false }
+    let parts = "${key[head.len()..]}".splitn("/", 4)
+    if parts.len() != 4 { return false }
+    for i in 0..3u64 { if !all_digits(parts[i]) { return false } }
+    let stem = t.stem()
+    parts[3].starts_with(stem) && parts[3].ends_with(".json.gz") && parts[3].len() > stem.len() + 8
+}
+
+/// The place in `found` of the digests of a bucket up to `end`.
+priv fn Trail.load(mut t: Trail, bucket: str, end: i64) -> Result<u64, Fault> needs { World } fails { Stop } {
+    for i in 0..t.found.len() { if t.found[i].bucket == bucket && t.found[i].end == end { return .Ok(i) } }
+    let own = Digests { bucket: bucket.clone(), end, usual: [], late: [] }
+    let before = t.start - 60_000_000
+    let day = "${trail_clock(before)[..10]}".replace("-", "/")
+    let (low, high) = (key_time(t.start), key_time(end + 3_600_000_000))
+    let marker = "${t.folder()}/$day/${t.stem()}${key_time(before)}.json.gz"
+    loop {
+        let ask = Dict.new()
+        ask.push("Bucket", text_of(bucket))
+        ask.push("Marker", text_of(marker))
+        ask.push("Prefix", .Str(t.folder()))
+        let v = match t.ask_store("ListObjects", ask)? { .Ok(v) => v.clone(), .Err(f) => return .Err(f.clone()) }
+        let done = !v.copy_of("IsTruncated").truthy()
+        if v.copy_of("Contents") is .List(l) {
+            for x in l {
+                let key = x.str_of("Key")
+                marker = key.clone()
+                if !t.owns(key) { continue }
+                let at = time_of_key(key)
+                if at > high { done = true; break }
+                if at < low { continue }
+                if is_backfill(key) { own.late.push(key) } else { own.usual.push(key) }
+            }
+        } else { done = true }
+        if v.copy_of("NextMarker").truthy() { marker = v.str_of("NextMarker") }
+        if done { break }
+    }
+    t.found.push(own)
+    .Ok(t.found.len() - 1)
+}
+
+/// The last digest that is left, of those before `before`, with its time.
+priv fn Trail.next_key(mut t: Trail, at: u64, late: bool, before: Option<str>) -> Option<(str, i64)> fails { Stop } {
+    if (if late { t.found[at].late.len() } else { t.found[at].usual.len() }) == 0 { return .None }
+    let limit: Option<i64> = match before { .Some(k) => .Some(when_of_key(k)?), .None => .None }
+    loop {
+        let n = if late { t.found[at].late.len() } else { t.found[at].usual.len() }
+        if n == 0 { return .None }
+        let key = if late { t.found[at].late[n - 1].clone() } else { t.found[at].usual[n - 1].clone() }
+        if late { let _ = try t.found[at].late.pop() } else { let _ = try t.found[at].usual.pop() }
+        let own = when_of_key(key)?
+        if limit is .Some(l) && own >= l { continue }
+        return .Some((key, own))
+    }
+}
+
+/// `list_public_keys` for these times, by fingerprint.
+priv fn public_keys(mut c: Client, start: str, end: str) -> Vec<V> needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("StartTime", text_of(start))
+    ask.push("EndTime", text_of(end))
+    match c.must(c.op_named("ListPublicKeys"), .Map(ask), .None)?.copy_of("PublicKeyList") { .List(l) => l.clone(), _ => fail general("'PublicKeyList'") }
+}
+
+/// A time as a parameter, exact to the microsecond.
+priv fn asked_time(t: i64) -> str { When { wall: floor_div(t, 1_000_000), micros: (t - floor_div(t, 1_000_000) * 1_000_000).to_u32() }.zulu() }
+
+priv fn Trail.keys_between(mut t: Trail, start: i64, end: i64) -> Vec<V> needs { World } fails { Stop } {
+    let l = public_keys(mut t.c, asked_time(start), asked_time(end))?
+    if l.len() == 0 { fail general("No public keys found between ${trail_clock(start)} and ${trail_clock(end)}") }
+    l
+}
+
+priv fn Trail.say(mut t: Trail, text: str, wrong: bool) needs { World } {
+    if wrong { warn("${if t.apart { "" } else { "\n" }}$text\n\n"); t.apart = true }
+    else if t.verbose { t.apart = false; print("$text\n") }
+}
+
+priv const DIGEST_KEYS: [str; 6] = ["digestPublicKeyFingerprint", "digestS3Bucket", "digestS3Object", "previousDigestSignature", "digestEndTime", "digestStartTime"]
+
+/// Reads a digest and sees whether it is what was signed.
+priv fn Trail.digest(mut t: Trail, bucket: str, key: str, late: bool, mut keys: Vec<V>) -> Dict needs { World } fails { NoDigest } {
+    let line = "Digest file\ts3://$bucket/$key\tINVALID: "
+    let bad: NoDigest = .Said("${line}invalid format")
+    let ask = Dict.new()
+    ask.push("Bucket", text_of(bucket))
+    ask.push("Key", text_of(key))
+    let v = match try t.ask_store("GetObject", ask) {
+        .Ok(r) => match r { .Ok(v) => v.clone(), .Err(f) => fail if f.code == "NoSuchKey" { NoDigest.Missing } else { NoDigest.Ends(refused_call(f, "GetObject")) } }
+        .Err(e) => fail NoDigest.Said("$line${bare_reason(e.text)}")
+    }
+    let .Whole { data, .. } = gunzip(body_of(v.clone())) else { fail bad }
+    let text = match try std.text.from_utf8(data) { .Ok(s) => s, .Err(_) => fail bad }
+    let own = try { parse_json(text)? } catch { _ => fail bad }
+    let meta = v.copy_of("Metadata")
+    if meta.get("signature").is_none() || meta.get("signature-algorithm").is_none() { fail NoDigest.Said("${line}signature verification failed") }
+    let .Map(d) = own.clone() else { let why = match own { .List(_) => "list indices must be integers or slices, not str", _ => "'${type_name(own)}' object does not support item assignment" }; fail NoDigest.Said("$line$why") }
+    let made_at = meta.copy_of("backfill-generation-timestamp")
+    if is_backfill(key) && made_at.is_null() { fail bad }
+    for k in DIGEST_KEYS { if !d.has(k) { fail bad } }
+    if !(d.copy_of("digestS3Bucket") is .Str(b) && b == bucket && d.copy_of("digestS3Object") is .Str(o) && o == key) { fail NoDigest.Said("${line}has been moved from its original location") }
+    let print_of = py_str(d.copy_of("digestPublicKeyFingerprint"))
+    if late && !has_key(keys, print_of) {
+        if made_at.is_null() { fail NoDigest.Said("$line'_backfill_generation_timestamp'") }
+        let at = trail_date(py_str(made_at)) ?? { fail NoDigest.Said("${line}Unable to parse date value: ${py_str(made_at)}") }
+        match try t.keys_between(plain_time(at) - 3_600_000_000, plain_time(at) + 3_600_000_000) {
+            .Ok(more) => for k in more { keys.push(k.clone()) }
+            .Err(e) => fail if e.code == 254 { NoDigest.Ends(e) } else { NoDigest.Said("$line${bare_reason(e.text)}") }
+        }
+    }
+    if !has_key(keys, print_of) { fail NoDigest.Said("${line}public key not found in region ${t.home} for fingerprint $print_of") }
+    let value: str = ""
+    for k in keys { if k.str_of("Fingerprint") == print_of { value = match k.copy_of("Value") { .Bytes(b) => to_base64(b), x => py_str(x) } } }
+    let der = match python_base64(value) { .Ok(b) => b.clone(), .Err(e) => fail NoDigest.Said("$line$e") }
+    let public = RsaPublic.read(der) ?? { fail NoDigest.Said("${line}Unable to load PKCS #1 key with fingerprint $print_of") }
+    let before = d.copy_of("previousDigestSignature")
+    let signed = "${py_str(d.copy_of("digestEndTime"))}\n$bucket/$key\n${hex_sha256(data)}\n${if before.is_null() { "null" } else { py_str(before) }}"
+    let made = match python_unhex(meta.str_of("signature")) { .Ok(b) => b.clone(), .Err(e) => fail NoDigest.Said("$line$e") }
+    if !public.agrees(std.crypto.sha256(signed), made) { fail NoDigest.Said("${line}signature verification failed") }
+    d
+}
+
+priv fn has_key(keys: Vec<V>, print_of: str) -> bool { for k in keys { if k.str_of("Fingerprint") == print_of { return true } }; false }
+
+/// What is wrong with a log that has `data`.
+priv fn log_fault(log: V, data: Vec<u8>) -> str {
+    if log.get("hashValue").is_none() { return "invalid format" }
+    if log.copy_of("hashValue") is .Str(h) && h == hex_sha256(data) { "" } else { "hash value doesn't match" }
+}
+
+/// Looks at a log, against what the digest says of it.
+priv fn Trail.log(mut t: Trail, log: V) needs { World } fails { Stop } {
+    for k in ["s3Bucket", "s3Object"] { if log.get(k).is_none() { fail general("'$k'") } }
+    let line = "Log file\ts3://${py_str(log.copy_of("s3Bucket"))}/${py_str(log.copy_of("s3Object"))}\t"
+    let ask = Dict.new()
+    ask.push("Bucket", log.copy_of("s3Bucket"))
+    ask.push("Key", log.copy_of("s3Object"))
+    let why: str = match try t.ask_store("GetObject", ask) {
+        .Err(_) => "invalid format"
+        .Ok(r) => match r {
+            .Err(f) => if f.code == "NoSuchKey" { "not found" } else { fail refused_call(f, "GetObject") }
+            .Ok(v) => match gunzip(body_of(v.clone())) {
+                .Bad => "invalid format"
+                .Cut(data) => log_fault(log, data)
+                .Whole { data, more } => if more { "unexpected data after end of compressed stream" } else { log_fault(log, data) }
+            }
+        }
+    }
+    if why == "" { t.good[2] += 1; t.say("${line}valid", false) } else { t.bad[2] += 1; t.say("${line}INVALID: $why", true) }
+}
+
+/// A time that a digest says: when it was, and what its clock showed.
+priv fn digest_time(d: Dict, name: str) -> (i64, i64) fails { Stop } {
+    let text = py_str(d.copy_of(name))
+    let w = trail_date(text) ?? { fail general("Unable to parse date value: $text") }
+    if w.offset.is_none() { fail general("can't compare offset-naive and offset-aware datetimes") }
+    (w.epoch() * 1_000_000 + w.micros.to_i64(), plain_time(w))
+}
+
+/// Goes from the last digest back to the first, and through the logs of each.
+priv fn Trail.walk(mut t: Trail, late: bool) needs { World } fails { Stop } {
+    let which: u64 = if late { 1 } else { 0 }
+    let mark: str = if late { "(backfill) " } else { "" }
+    let bucket = t.bucket.clone()
+    let at = match t.load(bucket, t.end)? { .Ok(i) => i, .Err(f) => fail refused_call(f, if t.places.len() == 0 { "GetBucketLocation" } else { "ListObjects" }) }
+    let keys: Vec<V> = if late { [] } else { t.keys_between(t.start, t.end + 7_200_000_000)? }
+    let here = t.next_key(at, late, .None)?
+    let since: i64 = match here { .Some(h) => h.1, .None => 0 }
+    loop {
+        let .Some(now) = here.clone() else { break }
+        if t.start > since { break }
+        let key = now.0
+        match try t.digest(bucket, key, late, mut keys) {
+            .Err(e) => {
+                let said = match e { .Said(s) => s.clone(), .Missing => "Digest file\ts3://$bucket/$key\tINVALID: not found", .Ends(s) => fail s.clone() }
+                here = t.next_key(at, late, .Some(key.clone()))?
+                t.bad[which] += 1
+                t.say("$mark$said", true)
+            }
+            .Ok(d) => {
+                let wrong: Option<str> = .None
+                for name in ["digestEndTime", "digestStartTime"] { let s = py_str(d.copy_of(name)); if wrong.is_none() && trail_date(s).is_none() { wrong = .Some("Unable to parse date value: $s") } }
+                if wrong is .Some(w) {
+                    here = t.next_key(at, late, .Some(key.clone()))?
+                    t.bad[which] += 1
+                    t.say("${mark}Digest file\ts3://$bucket/$key\tINVALID: $w", true)
+                    continue
+                }
+                let ended = plain_time(trail_date(py_str(d.copy_of("digestEndTime"))) ?? When { wall: 0 })
+                since = plain_time(trail_date(py_str(d.copy_of("digestStartTime"))) ?? When { wall: 0 })
+                let from = digest_time(d, "digestStartTime")?
+                if from.0 < t.start { from = (t.start, t.start) }
+                if t.first.is_none() || t.first is .Some(f) && from.0 < f.0 { t.first = .Some(from) }
+                let to = digest_time(d, "digestEndTime")?
+                if to.0 > t.end { to = (t.end, t.end) }
+                if t.last.is_none() || t.last is .Some(l) && to.0 > l.0 { t.last = .Some(to) }
+                t.good[which] += 1
+                t.say("${mark}Digest file\ts3://$bucket/$key\tvalid", false)
+                if !d.has("logFiles") { fail general("'logFiles'") }
+                if d.copy_of("logFiles") is .List(logs) { for l in logs { t.log(l)? } }
+                let (next_bucket, next_key) = (d.copy_of("previousDigestS3Bucket"), d.copy_of("previousDigestS3Object"))
+                if next_bucket.is_null() || next_key.is_null() {
+                    here = t.next_key(at, late, .Some(key.clone()))?
+                    if here is .Some(h) { t.say("${mark}No log files were delivered by CloudTrail between ${trail_clock(h.1)} and ${trail_clock(since)}", true) }
+                    continue
+                }
+                here = .Some((py_str(next_key), ended))
+                if py_str(next_bucket) != bucket {
+                    bucket = py_str(next_bucket)
+                    match try t.load(bucket, ended) {
+                        .Ok(r) => match r { .Ok(i) => { at = i }, .Err(f) => fail refused_call(f, "ListObjects") }
+                        .Err(e) => {
+                            let gone = py_str(next_key)
+                            here = t.next_key(at, late, .Some(gone.clone()))?
+                            t.bad[which] += 1
+                            t.say("${mark}Digest file\ts3://$bucket/$gone\tINVALID: ${bare_reason(e.text)}", true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether an ARN is one of a trail, `arn:.+:cloudtrail:.+:\d{12}:trail/.+`.
+priv fn is_trail_arn(arn: str) -> bool {
+    if !arn.starts_with("arn:") { return false }
+    let from: u64 = 5
+    while from < arn.len() {
+        let at = arn.find_from(":trail/", from) ?? { return false }
+        from = at + 1
+        if at + 7 >= arn.len() || at < 13 || !all_digits(arn[at - 12..at]) || arn.byte(at - 13) != ':' { continue }
+        let service = arn.find_from(":cloudtrail:", 5) ?? { return false }
+        if service + 12 < at - 13 { return true }
+    }
+    false
+}
+
+pub fn cloudtrail_validate(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let start = trail_time(a.text("start_time") ?? "")?
+    let end = match a.text("end_time") { .Some(t) => if t == "" { std.sys.Clock.wall().ns / 1000 } else { trail_time(t)? }, .None => std.sys.Clock.wall().ns / 1000 }
+    if start > end { fail general("Invalid time range specified: start-time must occur before end-time") }
+    let arn = a.text("trail_arn") ?? ""
+    let t = Trail { root: root.clone(), top: top.clone(), c: client_for(root, service, top)?, start, end, verbose: a.is("verbose") }
+    if !is_trail_arn(arn) { fail general("Invalid trail ARN provided: $arn") }
+    let parts = arn.split(":")
+    t.home = parts[3].clone()
+    t.source = if top.values.copy_of("region").is_null() { t.home.clone() } else { py_str(top.values.copy_of("region")) }
+    t.name = "${arn[(arn.rfind("/") ?? 0) + 1..]}"
+    let account = a.text("account_id") ?? ""
+    if a.text("s3_bucket") is .Some(b) { t.bucket = b; t.prefix = a.text("s3_prefix") ?? "" } else {
+        let own: Option<V> = .None
+        let all = t.c.must(t.c.op_named("DescribeTrails"), .Map(Dict.new()), .None)?.copy_of("trailList")
+        if all is .List(l) { for x in l { if own.is_none() && x.str_of("TrailARN") == arn { own = .Some(x.clone()) } } } else { fail general("'trailList'") }
+        let mine = own ?? { fail general("A trail could not be found for $arn") }
+        if mine.get("S3BucketName").is_none() { fail general("'S3BucketName'") }
+        t.bucket = mine.str_of("S3BucketName")
+        t.prefix = mine.str_of("S3KeyPrefix")
+        if mine.copy_of("IsOrganizationTrail").truthy() {
+            if account == "" { fail general("Missing required parameter for organization trail: '--account-id'") }
+            let g = top.g.clone()
+            g.endpoint = .None
+            let c = Client.open(root, service_number(root, "organizations") ?? 0, top.s, g, top.s.region_or_own()?, find_lender(top.s, g)?)?
+            t.org = c.must(c.op_named("DescribeOrganization"), .Map(Dict.new()), .None)?.copy_of("Organization").str_of("Id")
+        }
+    }
+    t.account = if account == "" { parts[4].clone() } else { account }
+    print("Validating log files for trail $arn between ${trail_clock(start)} and ${trail_clock(end)}\n\n")
+    t.walk(false)?
+    t.walk(true)?
+    if !t.apart { print("\n") }
+    print("Results requested for ${trail_clock(start)} to ${trail_clock(end)}\n")
+    if t.good[0] + t.good[1] + t.bad[0] + t.bad[1] == 0 { print("No digests found\n"); return if t.bad[2] > 0 { 1 } else { 0 } }
+    if t.first is .Some(f) && t.last is .Some(l) { print("Results found for ${trail_clock(f.1)} to ${trail_clock(l.1)}:\n") } else { print("No valid digests found in range\n") }
+    for i in 0..3u64 {
+        let all = t.good[i] + t.bad[i]
+        if all == 0 { continue }
+        let what = ["digest", "backfill digest", "log"][i]
+        print("\n${t.good[i]}/$all $what files valid${if t.bad[i] > 0 { ", ${t.bad[i]}/$all $what files INVALID" } else { "" }}")
+    }
+    print("\n")
+    if t.bad[0] + t.bad[1] + t.bad[2] > 0 { 1 } else { 0 }
+}
+
+/// Where the results of a query are: a folder, or a bucket with what comes before the names.
+priv struct Results { c: Option<Client>, bucket: str, before: str }
+
+priv fn Results.read(mut r: Results, name: str) -> Vec<u8> needs { World } fails { Stop } {
+    if r.c is .None {
+        let path = join_path(r.before, name)
+        return try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+    }
+    let ask = Dict.new()
+    ask.push("Bucket", text_of(r.bucket))
+    ask.push("Key", .Str("${r.before}$name"))
+    let c = r.c.clone() ?? { return [] }
+    body_of(c.must(c.op_named("GetObject"), .Map(ask), .None)?)
+}
+
+/// `d[name]`, as text.
+priv fn needed(v: V, name: str) -> str fails { Stop } {
+    match v {
+        .Map(d) => if d.has(name) { py_str(d.copy_of(name)) } else { fail general("'$name'") }
+        .List(_) => fail general("list indices must be integers or slices, not str")
+        .Str(_) => fail general("string indices must be integers, not 'str'")
+        _ => fail general("'${type_name(v)}' object is not subscriptable")
+    }
+}
+
+pub fn cloudtrail_verify(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let (folder, bucket, prefix) = (a.text("local_export_path") ?? "", a.text("s3_bucket") ?? "", a.text("s3_prefix") ?? "")
+    if folder == "" && bucket == "" { fail bad_params("Require parameter --s3-bucket or --local-export-path.") }
+    if folder != "" && (bucket != "" || prefix != "") { fail bad_params("Parameter --local-export-path can not be specified with parameter --s3-bucket nor --s3-prefix.") }
+    let c = client_for(root, service, top)?
+    let r = Results { c: .None, bucket, before: folder.clone() }
+    if folder == "" {
+        let g = top.g.clone()
+        g.endpoint = .None
+        r.c = .Some(Client.open(root, s3_number(root), top.s, g, top.s.region_or_own()?, find_lender(top.s, g)?)?)
+        r.before = if prefix == "" || prefix.ends_with("/") { prefix } else { "$prefix/" }
+    }
+    let data = r.read("result_sign.json")?
+    let text = match try std.text.from_utf8(data) { .Ok(s) => s, .Err(_) => fail general(not_utf8(data)) }
+    let own = try { parse_json(text)? } catch { BadJson { message } => fail general("InformationCollectionError: Unable to load result_sign.json file, due to $message") }
+    let files: Vec<V> = match own {
+        .Map(d) => { if !d.has("files") { fail general("'files'") }; match d.copy_of("files") { .List(l) => l.clone(), .Map(m) => if m.len() == 0 { [] } else { fail unsupported("This sign file") }, .Str(s) => if s == "" { [] } else { fail general("string indices must be integers, not 'str'") }, _ => fail general("ValidationError: Invalid sign file provided.") } }
+        _ => fail general("ValidationError: Invalid sign file provided.")
+    }
+    if files.len() == 0 { fail general("ValidationError: No export file was found in sign file.") }
+    let sums: Vec<str> = []
+    for f in files {
+        let name = needed(f, "fileName")?
+        let got = hex_sha256(r.read(name)?)
+        let want = needed(f, "fileHashValue")?
+        if got != want { fail general("ValidationError: File $name has inconsistent hash value with hash value recorded in sign file, hash value in sign file is $want , but get $got") }
+        sums.push(want)
+    }
+    let said = needed(own, "queryCompleteTime")?
+    let at = trail_date(said) ?? { fail general("Unable to parse date value: $said") }
+    let print_of = needed(own, "publicKeyFingerprint")?
+    let keys = public_keys(mut c, asked_time(at.epoch() * 1_000_000 + at.micros.to_i64()), key_time(plain_time(at) + 20 * 86_400_000_000))?
+    let value: Option<str> = .None
+    for k in keys { if value.is_none() && k.str_of("Fingerprint") == print_of { value = .Some(match k.copy_of("Value") { .Bytes(b) => to_base64(b), x => py_str(x) }) } }
+    let key = value ?? { fail general("No public keys found for key with fingerprint: $print_of") }
+    let der = match python_base64(key) { .Ok(b) => b.clone(), .Err(_) => fail general("ValidationError: Sign file invalid, unable to load PKCS #1 key: $key") }
+    let public = RsaPublic.read(der) ?? { fail general("7179 (AWS_ERROR_CAL_CRYPTO_OPERATION_FAILED): Unknown error when calling underlying Crypto library.") }
+    let made = match python_unhex(needed(own, "hashSignature")?) { .Ok(b) => b.clone(), .Err(e) => fail general(e) }
+    if !public.agrees(std.crypto.sha256(std.text.join(sums, " ")), made) { fail general("ValidationError: Invalid signature in sign file") }
+    print("Successfully validated sign and query result files\n")
+    0
+}

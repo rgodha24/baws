@@ -20,7 +20,7 @@ priv fn load_kube(path: str) -> Kube needs { std.sys.Fs } fails { Stop } {
     let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } =>
         if kind == .NotFound { return Kube { path: path.clone(), content: new_kube() } } else { fail general("Can't open kubeconfig for reading: ${os_error(kind)}: ${py_repr(path)}") }
     }
-    let v = try { parse_yaml(text)? } catch { BadYaml { line, what } => fail general("baws can't read the kubeconfig $path and has left it as it is: $what in line $line") }
+    let v = try { parse_yaml(text)? } catch { BadYaml { line, what } => fail general("baws can't read the kubeconfig $path and has left it as it is: $what in line $line").lacks(.Late) }
     if v.is_null() { return Kube { path: path.clone(), content: new_kube() } }
     let .Map(d) = v else { fail general("Content not a <class 'dict'>.") }
     let usual = new_kube()
@@ -74,7 +74,11 @@ pub fn update_kubeconfig(root: Table, service: u64, a: Asks, top: Top) -> u8 nee
     let status = cluster.str_of("status")
     if status != "ACTIVE" && status != "UPDATING" { fail general("Cluster status is $status") }
     let arn = cluster.str_of("arn")
-    let entry = two_of("cluster", two_of("certificate-authority-data", .Str(cluster.copy_of("certificateAuthority").str_of("data")), "server", cluster.copy_of("endpoint")), "name", text_of(arn))
+    let place = Dict.new()
+    place.push("certificate-authority-data", .Str(cluster.copy_of("certificateAuthority").str_of("data")))
+    place.push("server", cluster.copy_of("endpoint"))
+    if a.text("proxy_url") is .Some(p) { place.push("proxy-url", .Str(p)) }
+    let entry = two_of("cluster", .Map(place), "name", text_of(arn))
 
     let parts = arn.split(":")
     if parts.len() < 4 { fail general("list index out of range") }
@@ -83,7 +87,7 @@ pub fn update_kubeconfig(root: Table, service: u64, a: Asks, top: Top) -> u8 nee
     words.push(text_of(parts[3]))
     words.push(.Str("eks"))
     words.push(.Str("get-token"))
-    if cluster.copy_of("outpostConfig").is_null() { words.push(.Str("--cluster-name")); words.push(text_of(name)) } else { words.push(.Str("--cluster-id")); words.push(cluster.copy_of("id")) }
+    if cluster.copy_of("outpostConfig").is_null() || !cluster.copy_of("outpostConfig").copy_of("etcdInstanceType").is_null() { words.push(.Str("--cluster-name")); words.push(text_of(name)) } else { words.push(.Str("--cluster-id")); words.push(cluster.copy_of("id")) }
     words.push(.Str("--output"))
     words.push(.Str("json"))
     if a.text("role_arn") is .Some(role) { words.push(.Str("--role")); words.push(text_of(role)) }
@@ -109,8 +113,8 @@ pub fn update_kubeconfig(root: Table, service: u64, a: Asks, top: Top) -> u8 nee
     for p in paths { if chosen.is_none() { if (try load_kube(p)).ok() is .Some(k) { if k.has_cluster(arn) { chosen = .Some(k.clone()) } } } }
     let k = match chosen { .Some(k) => k.clone(), .None => load_kube(paths[0])? }
     let known = k.has_cluster(arn)
-    let own = a.text("alias") ?? ""
-    let context_name = if own == "" { user_name } else { own }
+    let context_name = a.text("alias") ?? ""
+    if context_name == "" { context_name = user_name.clone() }
     let context = two_of("context", two_of("cluster", text_of(arn), "user", text_of(user_name)), "name", text_of(context_name))
     k.insert("clusters", entry)
     k.insert("users", user)

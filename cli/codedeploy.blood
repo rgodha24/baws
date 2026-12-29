@@ -1,0 +1,424 @@
+/// `aws deploy push`, `register`, `deregister`, `install` and `uninstall`.
+namespace aws
+
+priv const ON_PREMISES: str = "codedeploy.onpremises.yml"
+priv const AGENT_DIR: str = "/etc/codedeploy-agent"
+
+/// Why a step failed, as the exception says it, and the code of the service if it was that.
+priv struct Amiss { text: str, code: Option<str> = .None }
+
+priv fn amiss(text: str) -> Amiss { Amiss { text: text.clone() } }
+
+priv fn Client.try_call(mut c: Client, name: str, ask: Dict) -> V needs { World } fails { Amiss } {
+    let op = c.op_named(name)
+    let r = try { c.ask(op, .Map(ask.clone()), .None)? } catch { Stop { text, .. } => fail amiss(bare_reason(text)) }
+    match move r { .Ok(v) => v, .Err(f) => fail Amiss { text: f.line(name), code: .Some(f.code.clone()) } }
+}
+
+/// `v[key]`.
+priv fn item(v: V, key: str) -> V fails { Amiss } { match v.get(key) { .Some(x) => x.to_owned(), .None => fail amiss("'$key'") } }
+
+priv fn region_of(top: Top) -> str needs { World } fails { Stop } {
+    let r = top.s.region_or_own()? ?? ""
+    if r == "" { fail bad_config("Region not specified.") }
+    r
+}
+
+/// The bucket and the key of `s3://BUCKET/KEY`.
+priv fn s3_place(option: str, text: str) -> (str, str) fails { Stop } {
+    if text.starts_with("s3://") {
+        let own = text[5..]
+        for i in 1..std.num.max(own.len(), 1u64) {
+            if own.byte(i - 1) == '\n' { break }
+            if own.byte(i) != '/' { continue }
+            let end = own.find_from("\n", i + 1) ?? own.len()
+            if end > i + 1 { return ("${own[..i]}", "${own[i + 1..end]}") }
+        }
+    }
+    fail bad_params("--$option must specify the Amazon S3 URL format as s3://<bucket>/<key>.")
+}
+
+// Pushing.
+priv const PART: u64 = 6291456
+
+priv fn send_bundle(mut c: Client, bucket: str, key: str, data: Vec<u8>) -> V needs { World } fails { Amiss } {
+    let own = dict_of([("Bucket", text_of(bucket)), ("Key", text_of(key))])
+    if data.len() < PART { let ask = own.clone(); ask.push("Body", .Bytes(data.clone())); return c.try_call("PutObject", ask)? }
+    let id = item(c.try_call("CreateMultipartUpload", own)?, "UploadId")?
+    own.push("UploadId", id)
+    let sent: Result<V, Amiss> = try {
+        let rows: Vec<V> = []
+        let at: u64 = 0
+        while at < data.len() {
+            let ask = own.clone()
+            ask.push("PartNumber", whole(rows.len() + 1))
+            ask.push("Body", .Bytes(data[at..std.num.min(at + PART, data.len())].to_vec()))
+            let v = c.try_call("UploadPart", ask)?
+            rows.push(.Map(dict_of([("PartNumber", whole(rows.len() + 1)), ("ETag", item(v, "ETag")?)])))
+            at += PART
+        }
+        let all = own.clone()
+        all.push("MultipartUpload", .Map(dict_of([("Parts", .List(rows))])))
+        .Ok(c.try_call("CompleteMultipartUpload", all)?)
+    } catch { e => .Err(e) }
+    match move sent {
+        .Ok(v) => v
+        .Err(e) => { if e.code.is_some() { let _ = c.try_call("AbortMultipartUpload", own)? }; fail e }
+    }
+}
+
+priv fn bundle_of(source: str, no_hidden: bool) -> Vec<u8> needs { World } fails { Stop } {
+    let top_dir = abs_path(source)
+    let files: Vec<str> = []
+    walk_files(source, no_hidden, mut files)?
+    check_zip_size(files)?
+    let entries: Vec<ZipEntry> = []
+    let spec = "$top_dir/appspec.yml"
+    let found = false
+    for f in files {
+        let path = abs_path(f)
+        if path == spec { found = true }
+        let name = "${path[std.num.min(top_dir.len() + 1, path.len())..]}"
+        entries.push(zip_entry(path, name)?)
+    }
+    if !found { fail general("$spec was not found") }
+    zip_of(entries, true)
+}
+
+pub fn deploy_push(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let place = a.text("s3_location") ?? ""
+    let (bucket, key) = if place == "" { ("", "") } else { s3_place("s3-location", place)? }
+    if a.is("ignore_hidden_files") && a.is("no_ignore_hidden_files") { fail bad_params("You cannot specify both --ignore-hidden-files and --no-ignore-hidden-files.") }
+    let about = a.text("description") ?? ""
+    if about == "" {
+        let now = std.sys.Clock.wall().ns / 1000
+        about = "Uploaded by AWS CLI ${When { wall: now / 1000000, micros: (now % 1000000).to_u32() }.iso()} UTC"
+    }
+    let c = client_for(root, service, top)?
+    let s3 = side_client(root, "s3api", top, top.s.region_or_own()?)?
+    s3.from_files = true
+    let source = a.text("source") ?? "."
+    let bundle = bundle_of(source, a.is("ignore_hidden_files"))?
+    let (tag, version): (str, V) = try {
+        if place == "" { fail amiss("'Namespace' object has no attribute 'bucket'") }
+        let v = send_bundle(mut s3, bucket, key, bundle)?
+        (py_str(item(v, "ETag")?).replace("\"", ""), v.copy_of("VersionId"))
+    } catch { Amiss { text, .. } => fail general("Failed to upload '$source' to '$place': $text") }
+    let object = dict_of([("bucket", text_of(bucket)), ("key", text_of(key)), ("bundleType", .Str("zip")), ("eTag", text_of(tag))])
+    let more: str = ""
+    if !version.is_null() { object.push("version", version.clone()); more = ",version=${py_str(version)}" }
+    let name = a.text("application_name") ?? ""
+    let revision = dict_of([("revisionType", .Str("S3")), ("s3Location", .Map(object))])
+    let _ = c.must(c.op_named("RegisterApplicationRevision"), .Map(dict_of([("applicationName", text_of(name)), ("revision", .Map(revision)), ("description", text_of(about))])), .None)?
+    print("To deploy with this revision, run:\naws deploy create-deployment --application-name $name --s3-location bucket=$bucket,key=$key,bundleType=zip,eTag=$tag$more --deployment-group-name <deployment-group-name> --deployment-config-name <deployment-config-name> --description <description>\n")
+    0
+}
+
+// Machines that are not on EC2.
+priv fn is_name_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '+' || b == '=' || b == ',' || b == '.' || b == '@' || b == '_' || b == '-' }
+
+/// `^[...]+$`, which lets a line end after it.
+priv fn all_name(s: str, slash: bool) -> bool {
+    let n = if s.ends_with("\n") { s.len() - 1 } else { s.len() }
+    for i in 0..n { if !(is_name_byte(s.byte(i)) || slash && s.byte(i) == '/') { return false } }
+    n > 0
+}
+
+priv fn check_instance(name: str) fails { Stop } {
+    if name == "" { return }
+    if !all_name(name, false) { fail bad_params("Instance name contains invalid characters.") }
+    if name.starts_with("i-") { fail bad_params("Instance name cannot start with 'i-'.") }
+    if name.len() > 100 { fail bad_params("Instance name cannot be longer than 100 characters.") }
+}
+
+priv fn check_tags(tags: Vec<V>) fails { Stop } {
+    if tags.len() > 10 { fail bad_params("Instances can only have a maximum of 10 tags.") }
+    for t in tags {
+        if char_count(py_str(t.need_key("Key")?)) > 128 { fail bad_params("Tag Key cannot be longer than 128 characters.") }
+        if char_count(py_str(t.need_key("Value")?)) > 256 { fail bad_params("Tag Value cannot be longer than 256 characters.") }
+    }
+}
+
+priv fn is_user_arn(arn: str) -> bool {
+    if !arn.starts_with("arn:aws:iam::") || arn.len() < 31 { return false }
+    for i in 13..25 { if !is_digit(arn.byte(i)) { return false } }
+    arn[25..].starts_with(":user/") && all_name("${arn[31..]}", true)
+}
+
+/// Ends a command whose steps say themselves how they went.
+priv fn given_up(text: str, advice: str) -> u8 needs { World } { warn("ERROR\n$text\n$advice\n"); 255 }
+
+priv const AGENT_RULES: str = "{\n    \"Version\": \"2012-10-17\",\n    \"Statement\": [ {\n        \"Action\": [ \"s3:Get*\", \"s3:List*\" ],\n        \"Effect\": \"Allow\",\n        \"Resource\": \"*\"\n    } ]\n}"
+
+/// A user for the instance, and the file with its keys.
+priv fn new_user(mut iam: Client, name: str, place: str) -> str needs { World } fails { Amiss } {
+    print("Creating the IAM user... ")
+    let arn = py_str(item(item(iam.try_call("CreateUser", dict_of([("Path", .Str("/AWS/CodeDeploy/")), ("UserName", text_of(name))]))?, "User")?, "Arn")?)
+    print("DONE\nIamUserArn: $arn\nCreating the IAM user access key... ")
+    let keys = item(iam.try_call("CreateAccessKey", dict_of([("UserName", text_of(name))]))?, "AccessKey")?
+    let id = py_str(item(keys, "AccessKeyId")?)
+    let secret = py_str(item(keys, "SecretAccessKey")?)
+    print("DONE\nAccessKeyId: $id\nSecretAccessKey: $secret\nCreating the IAM user policy... ")
+    let _ = iam.try_call("PutUserPolicy", dict_of([("UserName", text_of(name)), ("PolicyName", .Str("codedeploy-agent")), ("PolicyDocument", text_of(AGENT_RULES))]))?
+    print("DONE\nPolicyName: codedeploy-agent\nPolicyDocument: $AGENT_RULES\nCreating the on-premises instance configuration file named $ON_PREMISES...")
+    let text = "---\nregion: $place\niam_user_arn: $arn\naws_access_key_id: $id\naws_secret_access_key: $secret\n"
+    try { write_owned(ON_PREMISES, std.bytes.of_str(text))? } catch { Stop { text, .. } => fail amiss("Failed to create config file $ON_PREMISES: $text") }
+    print("DONE\n")
+    arn
+}
+
+pub fn deploy_register(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let place = region_of(top)?
+    let name = a.text("instance_name") ?? ""
+    check_instance(name)?
+    let tags: Vec<V> = match a.values.copy_of("tags") { .List(l) => l.clone(), _ => [] }
+    check_tags(tags)?
+    let arn = a.text("iam_user_arn") ?? ""
+    if arn != "" && !is_user_arn(arn) { fail bad_params("Invalid IAM user ARN.") }
+    let c = client_for(root, service, top)?
+    let iam = side_client(root, "iam", top, .Some(place.clone()))?
+    try {
+        if arn == "" { arn = new_user(mut iam, name, place)? }
+        print("Registering the on-premises instance... ")
+        let _ = c.try_call("RegisterOnPremisesInstance", dict_of([("instanceName", text_of(name)), ("iamUserArn", text_of(arn))]))?
+        print("DONE\n")
+        if tags.len() > 0 {
+            print("Adding tags to the on-premises instance... ")
+            let _ = c.try_call("AddTagsToOnPremisesInstances", dict_of([("tags", .List(tags.clone())), ("instanceNames", .List([text_of(name)]))]))?
+            print("DONE\n")
+        }
+    } catch { Amiss { text, .. } => return given_up(text, "Register the on-premises instance by following the instructions in \"Configure Existing On-Premises Instances by Using AWS CodeDeploy\" in the AWS CodeDeploy User Guide.") }
+    print("Copy the on-premises configuration file named $ON_PREMISES to the on-premises instance, and run the following command on the on-premises instance to install and configure the AWS CodeDeploy Agent:\naws deploy install --config-file $ON_PREMISES\n")
+    0
+}
+
+/// Lists what a user has, and deletes each page of it. That there is no such user is as good.
+priv fn delete_each(mut iam: Client, list: str, rows: str, delete: str, key: str, user: str) needs { World } fails { Amiss } {
+    let ask = dict_of([("UserName", text_of(user))])
+    try {
+        loop {
+            let page = iam.try_call(list, ask)?
+            if item(page, rows)? is .List(l) {
+                for x in l { let _ = iam.try_call(delete, dict_of([("UserName", text_of(user)), (key.clone(), if x is .Str(_) { x.clone() } else { item(x, key)? })]))? }
+            }
+            if !page.copy_of("IsTruncated").truthy() || !page.copy_of("Marker").truthy() { return }
+            ask.set("Marker", page.copy_of("Marker"))
+        }
+    } catch { e => if e.code != .Some("NoSuchEntity") { fail e } }
+}
+
+pub fn deploy_deregister(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let place = region_of(top)?
+    let name = a.text("instance_name") ?? ""
+    check_instance(name)?
+    let c = client_for(root, service, top)?
+    let iam = side_client(root, "iam", top, .Some(place))?
+    let own = dict_of([("instanceName", text_of(name))])
+    try {
+        print("Retrieving on-premises instance information... ")
+        let info = item(c.try_call("GetOnPremisesInstance", own)?, "instanceInfo")?
+        let arn = py_str(item(info, "iamUserArn")?)
+        let user = split_last(arn)
+        let tags = item(info, "tags")?
+        print("DONE\nIamUserArn: $arn\n")
+        if tags is .List(l) && l.len() > 0 {
+            print("Tags:")
+            for t in l { print(" Key=${py_str(item(t, "Key")?)},Value=${py_str(item(t, "Value")?)}") }
+            print("\nRemoving tags from the on-premises instance... ")
+            let _ = c.try_call("RemoveTagsFromOnPremisesInstances", dict_of([("tags", tags.clone()), ("instanceNames", .List([text_of(name)]))]))?
+            print("DONE\n")
+        }
+        print("Deregistering the on-premises instance... ")
+        let _ = c.try_call("DeregisterOnPremisesInstance", own)?
+        print("DONE\n")
+        if !a.is("no_delete_iam_user") {
+            print("Deleting the IAM user policies... ")
+            delete_each(mut iam, "ListUserPolicies", "PolicyNames", "DeleteUserPolicy", "PolicyName", user)?
+            print("DONE\nDeleting the IAM user access keys... ")
+            delete_each(mut iam, "ListAccessKeys", "AccessKeyMetadata", "DeleteAccessKey", "AccessKeyId", user)?
+            print("DONE\nDeleting the IAM user ($user)... ")
+            match try iam.try_call("DeleteUser", dict_of([("UserName", text_of(user))])) { .Ok(_) => {}, .Err(e) => if e.code != .Some("NoSuchEntity") { fail e.clone() } }
+            print("DONE\n")
+        }
+    } catch { Amiss { text, .. } => return given_up(text, "Deregister the on-premises instance by following the instructions in \"Configure Existing On-Premises Instances by Using AWS CodeDeploy\" in the AWS CodeDeploy User Guide.") }
+    print("Run the following command on the on-premises instance to uninstall the codedeploy-agent:\naws deploy uninstall\n")
+    0
+}
+
+// The agent on this machine.
+priv enum Distro { Ubuntu, Rhel }
+
+/// What is printed, held back as Python does: programs it starts write before it.
+priv struct Slow { held: str = "" }
+
+priv fn Slow.say(mut s: Slow, text: str) needs { World } { s.held.push(text); if text.contains("\n") && std.sys.Stdio.is_tty(1) { s.flush() } }
+
+priv fn Slow.flush(mut s: Slow) needs { World } { print(s.held); s.held = "" }
+
+/// The value of `KEY = value` in a line of `/etc/lsb-release`.
+priv fn lsb_value(line: str, key: str) -> Option<str> {
+    let at = std.text.lower(line).find(key) ?? return .None
+    let rest = "${line[at + key.len()..].trim()}"
+    if rest.starts_with("=") { .Some("${rest[1..].trim()}") } else { .None }
+}
+
+/// The name in the first line of a release file: all before ` release 7.1` or the first digit.
+priv fn release_name(line: str) -> str {
+    let at = line.len()
+    while at > 0 {
+        at = line[..at].rfind(" release ") ?? 0
+        if at > 0 && at + 9 < line.len() && (is_digit(line.byte(at + 9)) || line.byte(at + 9) == '.') { return "${line[..at]}" }
+    }
+    let end: u64 = 0
+    while end < line.len() && !is_digit(line.byte(end)) { end += 1 }
+    if end == 0 || end == line.len() { "" } else { "${line[..end]}" }
+}
+
+/// `linux_distribution()[0]`, as far as the two systems go that matter.
+priv fn distribution_name() -> str needs { World } {
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read("/etc/lsb-release") ?? []).split("\n") {
+        if lsb_value(line, "distrib_id") is .Some(v) { name = .Some(v.clone()) }
+        if lsb_value(line, "distrib_release") is .Some(v) { version = .Some(v.clone()) }
+    }
+    if (name ?? "") != "" && (version ?? "") != "" { return name ?? "" }
+    for e in std.sys.Fs.list("/etc") ?? [] {
+        for known in ["SuSE", "debian", "fedora", "redhat", "centos", "mandrake", "mandriva", "rocks", "slackware", "yellowdog", "gentoo", "UnitedLinux", "turbolinux", "arch", "mageia"] {
+            let hit = false
+            for tail in ["-release", "_release", "-version", "_version"] { if e.name.starts_with("$known$tail") { hit = true } }
+            if !hit { continue }
+            let text = std.text.from_utf8_lossy(std.sys.Fs.read("/etc/${e.name}") ?? [])
+            let own = release_name("${text[..text.find("\n") ?? text.len()]}")
+            return if own == "" { known.clone() } else { own }
+        }
+    }
+    ""
+}
+
+/// `validate_instance` and `validate_administrator`.
+priv fn check_machine() -> Distro needs { World } fails { Stop } {
+    let name = if std.os.target() is .MacOs { "" } else { distribution_name() }
+    let kind: Distro = if name.contains("Red Hat Enterprise Linux Server") { .Rhel } else if name.contains("Ubuntu") { .Ubuntu } else { fail general("Only Ubuntu Server, Red Hat Enterprise Linux Server and Windows Server operating systems are supported.") }
+    let url = "http://169.254.169.254/latest/meta-data/"
+    let ask = Wire { method: "GET", url, headers: url_headers(url), body: [] }
+    match try send_wire(ask, Times { connect: 1000, read: 1000 }) { .Ok(a) => if a.status < 400 { fail general("Amazon EC2 instances are not supported.") }, .Err(_) => {} }
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/status") ?? []).split("\n") {
+        if !line.starts_with("Uid:") { continue }
+        // Real, effective, saved.
+        let ids = line.split_whitespace()
+        if ids.len() > 2 && ids[2] == "0" { return kind }
+    }
+    fail general("You must run this command as sudo.")
+}
+
+priv fn os_amiss(kind: std.sys.IoKind, name: str) -> Amiss {
+    amiss("${match kind { .Other { code: 8 } => "[Errno 8] Exec format error", k => os_error(k) }}: ${py_repr(name)}")
+}
+
+/// `subprocess.check_call`.
+priv fn check_call(words: Vec<str>, env: Option<Vec<str>>) needs { World } fails { Amiss } {
+    let c = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut c, words[i]) }
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    c.env = env.clone()
+    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { kind, .. } => fail os_amiss(kind, words[0]) }
+    if run_wrong(words, out.status) is .Some(why) { fail amiss(why) }
+}
+
+/// Stops the agent. The reference looks for text in bytes when that fails, and says so whatever the reason.
+priv fn stop_agent() needs { World } fails { Amiss } {
+    let c = std.sys.command("service")
+    std.sys.arg(mut c, "codedeploy-agent")
+    std.sys.arg(mut c, "stop")
+    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { kind, .. } => fail os_amiss(kind, "service") }
+    if !(out.status is .Code { code: 0 }) { fail amiss("a bytes-like object is required, not 'str'") }
+}
+
+/// Creates a directory, or takes the right to write to it from all but its owner.
+priv fn guarded_dir(path: str) needs { World } fails { Amiss } {
+    if !is_dir(path) { try { std.sys.Fs.create_dir_mode(path, 0o755)? } catch { std.sys.IoError { kind, .. } => fail os_amiss(kind, path) } }
+    let s = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { kind, .. } => fail os_amiss(kind, path) }
+    if s.mode & 0o022 != 0 { try { chmod_path(path, (s.mode & 0o7755).to_u32())? } catch { std.sys.IoError { kind, .. } => fail os_amiss(kind, path) } }
+}
+
+priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs, std.sys.FsSys } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let done = try std.sys.FsSys.fchmod(fd.borrow().raw_fd(), mode)
+    std.sys.Fs.close(move fd)?
+    if done.is_err() { fail std.sys.io(.NotPermitted, path) }
+}
+
+priv fn put_config(from: str) needs { World } fails { Amiss } {
+    guarded_dir(AGENT_DIR)?
+    guarded_dir("$AGENT_DIR/conf")?
+    let to = "$AGENT_DIR/conf/$ON_PREMISES"
+    if from == to { try { chmod_path(to, 0o600)? } catch { std.sys.IoError { kind, .. } => fail os_amiss(kind, to) }; return }
+    let data = try { std.sys.Fs.read(from)? } catch { std.sys.IoError { kind, .. } => fail os_amiss(kind, from) }
+    try { write_owned(to, data)? } catch { Stop { text, .. } => fail amiss(text) }
+}
+
+priv fn install_agent(kind: Distro, mut s3: Client, bucket: str, key: str, name: str, place: str, top: Top) needs { World } fails { Amiss } {
+    match kind {
+        .Ubuntu => { check_call(["apt-get", "-y", "update"], .None)?; check_call(["apt-get", "-y", "install", "ruby2.0"], .None)? }
+        .Rhel => check_call(["yum", "-y", "install", "ruby"], .None)?
+    }
+    stop_agent()?
+    let v = s3.try_call("GetObject", dict_of([("Bucket", text_of(bucket)), ("Key", text_of(key))]))?
+    let body: Vec<u8> = match v.copy_of("Body") { .Bytes(b) => b.clone(), .Str(s) => std.bytes.of_str(s), _ => [] }
+    try { write_plain(name, body)? } catch { Stop { text, .. } => fail amiss(text) }
+    check_call(["chmod", "+x", "./$name"], .None)?
+    let keys = try { find_lender(top.s, top.g)?.borrow(top.s, top.g)? } catch { Stop { text, .. } => fail amiss(bare_reason(text)) }
+    let .Some(k) = keys else { fail amiss("'NoneType' object has no attribute 'access_key'") }
+    let more: Vec<(str, str)> = [("AWS_REGION", place.clone()), ("AWS_ACCESS_KEY_ID", k.id.clone()), ("AWS_SECRET_ACCESS_KEY", k.secret.clone())]
+    if k.token is .Some(t) { more.push(("AWS_SESSION_TOKEN", t.clone())) }
+    let env: Vec<str> = []
+    for e in Vars.all() { let mine = false; for m in more { if e.starts_with("${m.0}=") { mine = true } }; if !mine { env.push(e.clone()) } }
+    for m in more { env.push("${m.0}=${m.1}") }
+    check_call(["./$name", "auto"], .Some(env))?
+}
+
+pub fn deploy_install(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let place = region_of(top)?
+    let kind = check_machine()?
+    let s3 = side_client(root, "s3api", top, .Some(place.clone()))?
+    if is_file("$AGENT_DIR/conf/$ON_PREMISES") && !a.is("override_config") { fail general("The on-premises instance configuration file already exists. Specify --override-config to update the existing on-premises instance configuration file.") }
+    let from = a.text("agent_installer") ?? ""
+    let (bucket, key) = if from == "" { ("aws-codedeploy-$place", "latest/install") } else { s3_place("agent-installer", from)? }
+    let out = Slow {}
+    let done = try {
+        out.say("Creating the on-premises instance configuration file... ")
+        put_config(a.text("config_file") ?? "")?
+        out.say("DONE\n")
+        out.say("Installing the AWS CodeDeploy Agent... ")
+        install_agent(kind, mut s3, bucket, key, split_last(key), place, top)?
+        out.say("DONE\n")
+        ""
+    } catch { Amiss { text, .. } => { out.flush(); return given_up(text, "Install the AWS CodeDeploy Agent on the on-premises instance by following the instructions in \"Configure Existing On-Premises Instances by Using AWS CodeDeploy\" in the AWS CodeDeploy User Guide.") } }
+    let _ = done
+    out.flush()
+    0
+}
+
+pub fn deploy_uninstall(top: Top) -> u8 needs { World } fails { Stop } {
+    let _ = region_of(top)?
+    let kind = check_machine()?
+    let out = Slow {}
+    let done = try {
+        out.say("Uninstalling the AWS CodeDeploy Agent... ")
+        stop_agent()?
+        match kind { .Ubuntu => check_call(["dpkg", "-r", "codedeploy-agent"], .None)?, .Rhel => check_call(["yum", "-y", "erase", "codedeploy-agent"], .None)? }
+        out.say("DONE\n")
+        out.say("Deleting the on-premises instance configuration... ")
+        let path = "$AGENT_DIR/conf/$ON_PREMISES"
+        // `Fs.remove` would take an empty directory too.
+        match try std.sys.Fs.stat(path) { .Ok(s) => if s.kind == .Dir { fail os_amiss(.IsDir, path) }, .Err(_) => {} }
+        match try std.sys.Fs.remove(path) { .Ok(_) => {}, .Err(e) => if e.kind != .NotFound { fail os_amiss(e.kind, path) } }
+        out.say("DONE\n")
+        ""
+    } catch { Amiss { text, .. } => { out.flush(); return given_up(text, "Uninstall the AWS CodeDeploy Agent on the on-premises instance by following the instructions in \"Configure Existing On-Premises Instances by Using AWS CodeDeploy\" in the AWS CodeDeploy User Guide.") } }
+    let _ = done
+    out.flush()
+    0
+}

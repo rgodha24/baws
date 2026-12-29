@@ -1,0 +1,572 @@
+/// `aws agent-registry`: the skills of a registry, on this machine.
+namespace aws
+
+/// Where a skill came from, and what of it: its `package`, or only its text.
+struct RegSource { registry: str, record: str, endpoint: str, sha: str, content: str }
+
+/// A skill of ours in a folder.
+struct RegCopy { name: str, path: str, from: RegSource }
+
+/// A folder that skills go into; one that a person named is of no agent.
+struct RegFolder { agent: str, path: str, id: str }
+
+priv fn reg_folders(a: Asks) -> Vec<RegFolder> needs { World } fails { Stop } {
+    let agent = a.text("agent") ?? ""
+    let dir = a.text("target_directory") ?? ""
+    if agent != "" && dir != "" { fail bad_params("--agent and --target-directory cannot be used together.") }
+    if dir != "" { return [RegFolder { agent: "", path: expand_user(dir), id: "" }] }
+    let out: Vec<RegFolder> = []
+    let seen: Vec<str> = []
+    for f in universal_first(resolve_agents(agent)?) {
+        let real = kit_real_path(f.skills_dir())
+        if seen.contains(real) { continue }
+        seen.push(real)
+        out.push(RegFolder { agent: f.agent.name.clone(), path: f.skills_dir(), id: f.agent.id.clone() })
+    }
+    out
+}
+
+/// One line of how it went.
+priv fn reg_report(f: RegFolder, text: str) needs { std.sys.Stdio } { warn(if f.agent == "" { "$text\n" } else { "${f.agent}: $text\n" }) }
+
+// What is installed.
+
+priv fn reg_source_of(dir: str) -> Option<RegSource> needs { std.sys.Fs } {
+    let path = join_path(dir, REG_MARK)
+    let s = match try std.sys.Fs.lstat(path) { .Ok(s) => s, .Err(_) => return .None }
+    if s.kind != .File || s.len > 65536 { return .None }
+    let v = reg_read_object(path)
+    for key in ["registryId", "recordId", "endpoint", "sha256"] { if !(v.copy_of(key) is .Str(_)) { return .None } }
+    let content: str = match v.get("content") { .None => "package", .Some(c) => match c { .Str(s) => s.clone(), _ => return .None } }
+    .Some(RegSource { registry: v.str_of("registryId"), record: v.str_of("recordId"), endpoint: v.str_of("endpoint"), sha: v.str_of("sha256"), content })
+}
+
+priv fn RegSource.key(s: RegSource) -> str { "${s.registry}\n${s.record}\n${reg_same_place(s.endpoint)}" }
+
+priv fn RegSource.is_known(s: RegSource) -> bool { s.content == "package" || s.content == "skillMd" }
+
+priv fn RegSource.label(s: RegSource) -> str { match s.content { "package" => "package", "skillMd" => "SKILL.md", _ => reg_printable(py_repr(s.content)) } }
+
+priv fn RegSource.detail(s: RegSource, placed: bool) -> str {
+    "registry ${reg_printable(s.registry)}, record ${reg_printable(s.record)}${if placed { " at ${reg_printable(s.endpoint)}" } else { "" }}"
+}
+
+priv fn reg_is_skill(path: str) -> bool needs { std.sys.Fs } { !kit_is_link(path) && is_dir(path) && is_file(join_path(path, REG_FILE)) }
+
+/// The skills in a folder that came from a registry, whatever they are called there.
+priv fn reg_installed(folder: str) -> Vec<RegCopy> needs { Vars, std.sys.Fs } {
+    let root = kit_real_path(folder)
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(root) ?? [] { if names.len() < 10000 { names.push(e.name.clone()) } }
+    names.sort()
+    let out: Vec<RegCopy> = []
+    for n in names {
+        let path = join_path(root, n)
+        if n.starts_with(".") || !reg_folder_name(n) || !reg_is_skill(path) { continue }
+        if reg_source_of(path) is .Some(s) {
+            // One that Python can't take apart is of no registry.
+            let at = split_url(s.endpoint).authority
+            if at.contains("[") == at.contains("]") { out.push(RegCopy { name: n.clone(), path, from: s }) }
+        }
+    }
+    out
+}
+
+/// Where a skill of this name is or goes: right in the folder, and nowhere else.
+priv fn reg_skill_path(folder: str, name: str) -> str needs { Vars, std.sys.Fs } fails { Stop } {
+    let root = kit_real_path(folder)
+    reg_safe_name(name)?
+    let path = join_path(root, name)
+    let up = split_path(kit_real_path(path)).0
+    if (if up == "" { "/" } else { up }) != root { fail general("Refusing $path: it resolves outside $root.") }
+    path
+}
+
+// Asking the registry.
+
+struct RegPlane { c: Client, endpoint: str, place: str, bundle: str, signed: Option<str> }
+
+priv fn reg_plane(root: Table, service: u64, a: Asks, top: Top) -> RegPlane needs { World } fails { Stop } {
+    let place = top.s.region_or_own()? ?? ""
+    if place == "" { fail general("A region is required. Pass --region or configure a default region.") }
+    let jwt = (a.text("authorizer") ?? "") == "JWT"
+    let endpoint = reg_endpoint(root, service, top, place, jwt)?
+    let token: Option<(str, Option<str>)> = if jwt { .Some(reg_token(root, top, endpoint, a.text("registry_id") ?? "", a.text("client_id") ?? "", !a.is("no_browser"))?) } else { .None }
+    let c = client_for(root, service, top)?
+    let signed: Option<str> = .None
+    if token is .Some(t) { c.bearer = .Some(t.0.clone()); signed = t.1.clone() }
+    RegPlane { c, endpoint, place, bundle: top.g.times.bundle.clone(), signed }
+}
+
+priv fn reg_no_query(url: str, asked: bool) fails { Stop } {
+    if split_url(url).query == "" && !url.contains("#") { return }
+    let set: str = if asked { "--endpoint-url" } else { "AWS_ENDPOINT_URL_AGENT_REGISTRY, AWS_ENDPOINT_URL or endpoint_url in the config file" }
+    fail general("Refusing registry endpoint ${reg_origin(url)}: it has a query string or fragment, and a registry endpoint can only have a scheme, host and path. Remove the query string or fragment from $set.")
+}
+
+/// Where the calls go, by which a sign-in is kept and a skill is known.
+fn reg_endpoint(root: Table, service: u64, top: Top, place: str, secure: bool) -> str needs { World } fails { Stop } {
+    let g = Globals { sign: false, endpoint: top.g.endpoint.clone(), times: top.g.times.clone() }
+    let c = Client.open(root, service, top.s, g, .Some(place.clone()), Lender.none())?
+    let ask = Dict.new()
+    ask.push("registryId", .Str("endpointprobe"))
+    let url = c.home(c.op_named("ListDiscoverableRegistryRecords"), ask)?
+    reg_no_query(url, top.g.endpoint.is_some())?
+    let u = split_url(url)
+    let out = "${u.scheme}://${u.authority}${if u.path == "/" { "" } else { u.path.clone() }}"
+    if secure { reg_https(out, "registry endpoint")? }
+    kit_no_slash(out)
+}
+
+priv fn RegPlane.ask(mut p: RegPlane, name: str, ask: Dict) -> Result<V, Fault> needs { World } fails { Stop } {
+    let r = p.c.ask(p.c.op_named(name), .Map(ask.clone()), .None)?
+    if r is .Err(f) && f.status == 401 && p.signed is .Some(id) {
+        warn("If the registry's sign-in settings changed, run: aws agent-registry sign-out --registry-id $id\n")
+        p.signed = .None
+    }
+    r
+}
+
+priv fn RegPlane.must(mut p: RegPlane, name: str, ask: Dict) -> V needs { World } fails { Stop } { match move p.ask(name, ask)? { .Ok(v) => v, .Err(f) => fail refused_call(f, name) } }
+
+/// The records that are skills, from all pages.
+priv fn RegPlane.records(mut p: RegPlane, id: str) -> Vec<V> needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("registryId", text_of(id))
+    ask.push("filters", .List([two_of("name", .Str("recordType"), "values", .List([.Str("SKILL")]))]))
+    ask.push("maxResults", .Num("100"))
+    let out: Vec<V> = []
+    loop {
+        let v = p.must("ListDiscoverableRegistryRecords", ask)?
+        if v.copy_of("registryRecords") is .List(l) { for r in l { if r.copy_of("recordType").text_or("") == "SKILL" { out.push(r.clone()) } } }
+        let next = v.copy_of("nextToken")
+        if !next.truthy() { return out }
+        if ask.has("nextToken") && same_value(ask.copy_of("nextToken"), next) { fail general("Error during pagination: The same next token was received twice: ${py_show(one("nextToken", next))}") }
+        ask.set("nextToken", next)
+    }
+}
+
+priv fn reg_batch(id: str, records: Vec<str>) -> Dict {
+    let all: Vec<V> = []
+    for r in records { all.push(text_of(r)) }
+    let ask = Dict.new()
+    ask.push("entries", .List([two_of("registryId", text_of(id), "recordIds", .List(all))]))
+    ask
+}
+
+/// The part of a record that has the text of its `SKILL.md`.
+priv fn reg_skill_md(record: V) -> V { record.copy_of("descriptors").copy_of("agentSkillsDefinition").copy_of("additionalData").copy_of("skillMd") }
+
+/// What is wrong with a text as a `SKILL.md`.
+priv fn reg_bad_text(text: str) -> Option<str> {
+    if char_count(text) > 102400 { return .Some("its SKILL.md text has more than the 102,400 characters a record's SKILL.md can hold") }
+    if text.contains("\0") { return .Some("its SKILL.md text contains a NUL character") }
+    .None
+}
+
+// list-skills.
+
+/// The name of an error of the client, by what it says.
+priv fn reg_kind_of(s: Stop) -> str {
+    if s.kind != "" { return "${s.kind}Error" }
+    for x in [("Could not connect", "EndpointConnectionError"), ("Read timeout", "ReadTimeoutError"), ("Connect timeout", "ConnectTimeoutError"), ("Connection was closed", "ConnectionClosedError"), ("SSL validation", "SSLError"), ("Failed to connect to proxy", "ProxyConnectionError")] { if s.text.starts_with(x.0) { return x.1.clone() } }
+    "BotoCoreError"
+}
+
+/// The names of skills in their `SKILL.md`, by record. Without them the list is still worth something.
+priv fn RegPlane.names(mut p: RegPlane, id: str, records: Vec<str>) -> Dict needs { World } fails { Stop } {
+    let out = Dict.new()
+    let at: u64 = 0
+    while at < records.len() {
+        let end = std.num.min(at + 100, records.len())
+        let r: Result<Result<V, Fault>, Stop> = try { .Ok(p.ask("BatchGetDiscoverableRegistryRecord", reg_batch(id, records[at..end].to_vec()))?) } catch { s => .Err(s) }
+        let (v, why): (V, str) = match move r { .Ok(.Ok(v)) => (v, ""), .Ok(.Err(f)) => (.Null, if f.code == "" { "ClientError" } else { f.code.clone() }), .Err(s) => (.Null, reg_kind_of(s)) }
+        if why != "" { warn("Warning: could not read the SKILL.md names of the skills (${reg_printable(why)}), so skillName is left out.\n"); return Dict.new() }
+        if v.copy_of("registryRecords") is .List(l) {
+            for x in l {
+                let text = reg_skill_md(x).copy_of("data").text_or("")
+                if text.trim() == "" || reg_bad_text(text).is_some() { continue }
+                if reg_front_name(std.bytes.of_str(text), "the record's SKILL.md")? is .Ok(name) { if reg_folder_name(name) && records.contains(x.str_of("recordId")) { out.set(x.str_of("recordId"), text_of(name)) } }
+            }
+        }
+        at = end
+    }
+    out
+}
+
+pub fn registry_list(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let folders = reg_folders(a)?
+    let id = a.text("registry_id") ?? ""
+    let bare = reg_bare_id(id)?
+    let p = reg_plane(root, service, a, top)?
+    let here: Vec<Vec<str>> = []
+    for f in folders { let keys: Vec<str> = []; for c in reg_installed(f.path) { keys.push(c.from.key()) }; here.push(keys) }
+    let records = p.records(id)?
+    let wanted: Vec<str> = []
+    for r in records { let own = r.str_of("recordId"); if own != "" && !wanted.contains(own) { wanted.push(own) } }
+    let names = p.names(id, wanted)?
+    let o = output_of(top)?
+    let plain = o == "text" || o == "table"
+    let rows: Vec<V> = []
+    for r in records {
+        let row = Dict.new()
+        let own = r.str_of("recordId")
+        let skill = names.copy_of(own)
+        if r.get("name").is_none() && !skill.is_null() { row.push("skillName", skill.clone()) }
+        for key in ["name", "recordId", "description", "recordVersion"] {
+            if r.get(key).is_some() { row.push(key, r.copy_of(key)) }
+            if key == "name" && r.get(key).is_some() && !skill.is_null() { row.push("skillName", skill.clone()) }
+        }
+        // These go to a terminal as they are.
+        if plain { for i in 0..row.len() { if row.values[i] is .Str(s) { row.values[i] = .Str(reg_printable(s, char_count(s))) } } }
+        let key = RegSource { registry: bare.clone(), record: own, endpoint: p.endpoint.clone(), sha: "", content: "" }.key()
+        let agents: Vec<V> = []
+        for i in 0..folders.len() { if here[i].contains(key) { agents.push(two_of("id", text_of(folders[i].id), "name", text_of(folders[i].agent))) } }
+        row.push("installedFor", .List(agents))
+        rows.push(.Map(row))
+    }
+    let _ = show("list-skills", one("skills", .List(rows)), top)?
+    0
+}
+
+// install-skill.
+
+@derive(Copy, Eq)
+enum RegDo { Install, Update, Again, Same, Keep }
+
+/// Why nothing was put in a folder. `refused` when it may not be.
+priv struct RegBad { text: str, refused: bool = false }
+
+priv fn reg_newer(path: str) -> str { "Refusing to replace $path: it was installed by a newer version of the AWS CLI, which this one does not understand. Update the AWS CLI to install or update the skill here." }
+
+priv fn reg_uninstall(name: str, f: RegFolder) -> str {
+    "aws agent-registry uninstall-skill --name ${shell_quoted(name)} ${if f.id != "" { "--agent ${shell_quoted(f.id)}" } else { "--target-directory ${shell_quoted(f.path)}" }}"
+}
+
+priv fn reg_outcome(what: RegDo, name: str, path: str, old: Option<RegSource>, new: RegSource) -> str {
+    match what {
+        .Same => "$name is already up to date at $path."
+        .Keep => "$name at $path holds the record's package; the record now publishes no downloadable package, so it was left as it is. Pass --force to replace it with the SKILL.md text only."
+        .Again => "Reinstalled $name at $path."
+        .Install => "Installed $name to $path"
+        .Update => {
+            let .Some(was) = old else { return "" }
+            let (a, b) = (std.text.join(first_letters(reg_printable(was.sha), 12), ""), "${new.sha[..12]}")
+            if was.content == new.content { "Updated $name at $path ($a… → $b…)." } else { "Updated $name at $path (${was.label()} $a… → ${new.label()} $b…)." }
+        }
+    }
+}
+
+priv fn first_letters(s: str, n: u64) -> Vec<str> { let all = letters(s); all[..std.num.min(n, all.len())].to_vec() }
+
+/// What to do where a skill goes, and what is there.
+priv fn reg_plan_at(path: str, name: str, force: bool, new: RegSource, f: RegFolder) -> (RegDo, Option<RegSource>) needs { std.sys.Fs } fails { RegBad } {
+    if kit_is_link(path) { fail RegBad { text: "Refusing to replace $path: it is a symbolic link.", refused: true } }
+    if !kit_there_itself(path) { return (.Install, .None) }
+    if !reg_is_skill(path) { fail RegBad { text: "Refusing to replace $path: it has no $REG_FILE at its root, so it is not an installed skill.", refused: true } }
+    let elsewhere: str = "install into another folder with --agent or --target-directory"
+    let .Some(was) = reg_source_of(path) else { fail RegBad { text: "Refusing to replace $path: it has no readable $REG_MARK, so this command can't tell where it came from. Move or delete the folder yourself, or $elsewhere.", refused: true } }
+    if !was.is_known() { fail RegBad { text: reg_newer(path), refused: true } }
+    if was.key() == new.key() {
+        if was.content == "package" && new.content == "skillMd" && !force { return (.Keep, .Some(was)) }
+        if was.content != new.content || was.sha != new.sha { return (.Update, .Some(was)) }
+        return (if force { .Again } else { .Same }, .Some(was))
+    }
+    let placed = reg_same_place(was.endpoint) != reg_same_place(new.endpoint)
+    fail RegBad { text: "Refusing to replace $path: it was installed from ${was.detail(placed)}, not ${new.detail(placed)}. Uninstall it first with ${reg_uninstall(name, f)}, or $elsewhere.", refused: true }
+}
+
+/// What a record has to install.
+enum RegContent { Url(str), Text(Vec<u8>) }
+
+priv fn reg_content(record: V, asked: str) -> (RegContent, str) fails { Stop } {
+    let shown = reg_printable(asked)
+    let url = record.copy_of("artifact").copy_of("downloadUrl")
+    if url.truthy() {
+        let sha = record.copy_of("artifact").copy_of("sha256").text_or("")
+        let fits = sha.len() == 64
+        for i in 0..sha.len() { let b = sha.byte(i); if !(is_digit(b) || b >= 'a' && b <= 'f') { fits = false } }
+        if !fits { fail general("Record $shown does not publish a valid SHA-256 digest for its package (64 lowercase hexadecimal characters), so the download cannot be verified.") }
+        return (.Url(py_str(url)), sha)
+    }
+    let own = reg_skill_md(record)
+    let text = own.copy_of("data").text_or("")
+    if text.trim() != "" {
+        if reg_bad_text(text) is .Some(why) { fail general("Refusing to install record $shown: $why.") }
+        let data = std.bytes.of_str(text)
+        let sum = hex_sha256(data)
+        return (.Text(data), sum)
+    }
+    let link = own.copy_of("source").copy_of("fromUrl").copy_of("url").text_or("")
+    if link != "" { fail general("Record $shown publishes its SKILL.md only as a link to ${reg_printable(reg_origin(link))}. install-skill does not fetch from hosts a publisher chooses; the publisher must upload a package or put the SKILL.md text in the record.") }
+    fail general("Record $shown has no downloadable package and no SKILL.md text, so there is nothing to install.")
+}
+
+/// The one record of that name.
+priv fn RegPlane.named(mut p: RegPlane, id: str, name: str) -> str needs { World } fails { Stop } {
+    let found: Vec<(str, str)> = []
+    for r in p.records(id)? {
+        let own = r.copy_of("recordId").text_or("")
+        if own == "" || r.copy_of("name").text_or("") != name { continue }
+        let known = false
+        for f in found { if f.0 == own { known = true } }
+        if !known { found.push((own, r.copy_of("recordVersion").text_or(""))) }
+    }
+    if found.len() == 1 { return found[0].0.clone() }
+    let (shown, quoted) = (reg_printable(id), reg_printable(py_repr(name)))
+    if found.len() == 0 { fail general("Registry $shown has no skill record named $quoted; --record-name matches the record's name (name in list-skills), not its SKILL.md name (skillName). Run aws agent-registry list-skills --registry-id $shown to see the names.") }
+    let all: Vec<str> = []
+    for f in found { all.push(if f.1 != "" { "${reg_printable(f.0)} (${reg_printable(f.1)})" } else { reg_printable(f.0) }) }
+    fail general("Registry $shown has more than one skill record named $quoted: ${std.text.join(all, ", ")}. Pass --record-id to choose one.")
+}
+
+/// What is after `/record/` in an ARN.
+priv fn reg_after_record(id: str) -> Option<str> { match try id.rfind("/record/") { .Ok(i) => .Some("${id[i + 8..]}"), .Err(_) => .None } }
+
+priv fn RegPlane.record(mut p: RegPlane, id: str, asked: str) -> V needs { World } fails { Stop } {
+    let v = p.must("BatchGetDiscoverableRegistryRecord", reg_batch(id, [asked.clone()]))?
+    let some = false
+    if v.copy_of("registryRecords") is .List(l) {
+        for r in l {
+            some = true
+            let own = r.copy_of("recordId").text_or("")
+            if asked == own || asked == r.copy_of("recordArn").text_or("") || reg_after_record(asked) is .Some(bare) && bare == own { return r.clone() }
+        }
+    }
+    let why: Vec<str> = []
+    if v.copy_of("errors") is .List(l) { for e in l { let code = reg_shown(e.copy_of("errorCode")); why.push("${if code == "" { "error" } else { code }}: ${reg_shown(e.copy_of("message"))}") } }
+    if why.len() > 0 { fail general("Could not get record $asked from registry $id: ${std.text.join(why, "; ")}") }
+    if some { fail general("The registry returned a record other than $asked, so nothing was installed.") }
+    fail general("Record $asked was not found in registry $id, or you are not entitled to it.")
+}
+
+/// Whether a host is S3 in the region.
+priv fn reg_is_s3(host: str, place: str) -> bool {
+    let h = std.text.lower(host)
+    let ends: Vec<str> = ["s3-$place.amazonaws.com"]
+    for kind in ["s3", "s3-fips", "s3-accesspoint", "s3-accesspoint-fips"] { for dual in ["", ".dualstack"] { for cn in ["", ".cn"] { ends.push("$kind$dual.$place.amazonaws.com$cn") } } }
+    if place == "us-east-1" { ends.push("s3.amazonaws.com") }
+    for e in ends {
+        if h == e { return true }
+        if !h.ends_with(".$e") { continue }
+        let bucket = "${h[..h.len() - e.len() - 1]}"
+        let fits = bucket != "" && !bucket.starts_with(".") && !bucket.starts_with("-")
+        for i in 0..bucket.len() { let b = bucket.byte(i); if !(b >= 'a' && b <= 'z' || is_digit(b) || b == '.' || b == '-') { fits = false } }
+        if fits { return true }
+    }
+    false
+}
+
+priv fn RegPlane.download(p: RegPlane, url: str) -> Vec<u8> needs { World } fails { Stop } {
+    let from = reg_origin(url)
+    let data = try { reg_fetch(url, .None, "download URL", p.bundle)? } catch { e => match e {
+        .Status { code, .. } => fail general("Download from $from failed with HTTP $code.${if code == 403 { " The download URL may have expired; run the command again." } else { "" }}")
+        .Unreached { reason } => fail general("Download from $from failed: ${reg_printable(reason)}")
+        .Own { stop } => fail stop.clone()
+        .Other { text } => fail general("Download from $from failed: ${reg_printable(text)}")
+    } }
+    if data.len() > 268435456 { fail general("Archive exceeds 268435456 bytes; refusing to continue.") }
+    data
+}
+
+/// Another copy of the same record stays, and is spoken of.
+priv fn reg_report_others(f: RegFolder, copies: Vec<RegCopy>, path: str) needs { std.sys.Stdio, std.sys.Fs } {
+    for c in copies {
+        if !kit_there_itself(c.path) || reg_same_file(c.path, path) { continue }
+        reg_report(f, "An earlier install of this record is at ${c.path}; uninstall it with ${reg_uninstall(c.name, f)} if you no longer need it.")
+    }
+}
+
+priv fn reg_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) { .Ok(s) => s, .Err(_) => return false }
+    let y = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) { .Ok(s) => s, .Err(_) => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+/// What goes into a folder: a package, or a text alone.
+priv enum RegGoods { Package(RegPackage), Text(Vec<u8>) }
+
+/// Fills a new folder beside the old one, and puts it in its place.
+priv fn reg_install(goods: RegGoods, name: str, path: str, new: RegSource, force: bool, f: RegFolder) -> (RegDo, Option<RegSource>) needs { World } fails { RegBad } {
+    let up = split_path(path).0
+    let staged = "$up/.$name.staging-${kit_token_hex(4)}"
+    try {
+        kit_make_dirs(up)?
+        try { std.sys.Fs.create_dir_mode(staged, 0o700)? } catch { std.sys.IoError { kind, .. } => fail os_fail(kind, staged) }
+    } catch { OsFail { text } => fail RegBad { text } }
+    let done: Result<(RegDo, Option<RegSource>), RegBad> = try { .Ok(reg_fill_and_swap(goods, name, staged, path, new, force, f)?) } catch { b => .Err(b) }
+    if kit_there_itself(staged) { reg_remove_rest(staged) }
+    done?
+}
+
+priv fn reg_remove_rest(path: str) needs { World } { if (try reg_remove_tree(path)) is .Err(OsFail { text }) { warn("Warning: could not remove $path (${reg_printable(text)}). Remove it by hand.\n") } }
+
+priv fn reg_fill_and_swap(goods: RegGoods, name: str, staged: str, path: str, new: RegSource, force: bool, f: RegFolder) -> (RegDo, Option<RegSource>) needs { World } fails { RegBad } {
+    try {
+        match goods {
+            .Package(p) => p.unpack(staged)?
+            .Text(data) => { reg_write_new("$staged/$REG_FILE", data, 0o644)?; reg_set_mode(staged, 0o755) }
+        }
+        let d = Dict.new()
+        d.push("registryId", text_of(new.registry))
+        d.push("recordId", text_of(new.record))
+        d.push("endpoint", text_of(new.endpoint))
+        d.push("sha256", text_of(new.sha))
+        d.push("content", text_of(new.content))
+        reg_write_new("$staged/$REG_MARK", std.bytes.of_str("${json_text(.Map(d), Style {})}\n"), 0o644)?
+    } catch { OsFail { text } => fail RegBad { text }, s => fail RegBad { text: s.text.clone() } }
+    // Somebody else may have been here meanwhile.
+    let (what, was) = reg_plan_at(path, name, force, new, f)?
+    if what == .Same || what == .Keep { return (what, was) }
+    let old: Option<str> = .None
+    try {
+        if kit_there_itself(path) {
+            let aside = "${split_path(path).0}/.$name.old-${kit_token_hex(4)}"
+            kit_move_path(path, aside)?
+            old = .Some(aside)
+        }
+        kit_move_path(staged, path)?
+    } catch { OsFail { text } => {
+        if old is .Some(aside) { if (try kit_move_path(aside, path)) is .Err(OsFail { text: why }) { warn("Warning: could not restore the previous install to $path (${reg_printable(why)}). It is in $aside.\n") } }
+        fail RegBad { text }
+    } }
+    if old is .Some(aside) { reg_remove_rest(aside) }
+    (what, was)
+}
+
+/// Whether it is in the folder now.
+priv fn reg_install_into(goods: RegGoods, name: str, f: RegFolder, copies: Vec<RegCopy>, new: RegSource, force: bool) -> bool needs { World } {
+    let path = try { reg_skill_path(f.path, name)? } catch { s => { reg_report(f, s.text); return false } }
+    let (what, was) = try {
+        let first = reg_plan_at(path, name, force, new, f)?
+        if first.0 == .Same || first.0 == .Keep { first } else { reg_install(goods, name, path, new, force, f)? }
+    } catch { RegBad { text, refused } => { reg_report(f, if refused { text } else { "Could not install $name to $path: ${reg_printable(text)}" }); return false } }
+    reg_report(f, reg_outcome(what, name, path, was, new))
+    reg_report_others(f, copies, path)
+    true
+}
+
+pub fn registry_install(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let (asked, name, force) = (a.text("record_id") ?? "", a.text("record_name") ?? "", a.is("force"))
+    if (asked == "") == (name == "") { fail bad_params("Specify exactly one of --record-id and --record-name.") }
+    let folders = reg_folders(a)?
+    if folders.len() == 0 { fail bad_params("No supported AI coding agents found. Pass --target-directory <dir> to install into a folder of your choice, or --agent <id> once that agent is set up on this machine.") }
+    let p = reg_plane(root, service, a, top)?
+    let id = a.text("registry_id") ?? ""
+    if name != "" { asked = p.named(id, name)?; warn("Record ${reg_printable(py_repr(name))} is ${reg_printable(asked)}.\n") }
+    let record = p.record(id, asked)?
+    let own = record.copy_of("recordId").text_or("")
+    if own == "" { own = reg_after_record(asked) ?? asked.clone() }
+    let called = record.copy_of("name").text_or("")
+    let shown = reg_printable(if called != "" { called } else { own })
+    let (content, sha) = reg_content(record, asked)?
+    let new = RegSource { registry: reg_bare_id(id)?, record: own.clone(), endpoint: p.endpoint.clone(), sha: sha.clone(), content: if content is .Url(_) { "package" } else { "skillMd" } }
+    let left: Vec<(RegFolder, Vec<RegCopy>)> = []
+    let failed = false
+    for f in folders {
+        let copies: Vec<RegCopy> = []
+        for c in reg_installed(f.path) { if c.from.key() == new.key() { copies.push(c.clone()) } }
+        let newer: Option<str> = .None
+        let done: Option<(RegDo, RegCopy)> = .None
+        for c in copies { if !c.from.is_known() && newer.is_none() { newer = .Some(c.path.clone()) } }
+        if newer is .Some(path) { reg_report(f, reg_newer(path)); failed = true; continue }
+        if !force {
+            for c in copies { if done.is_none() && c.from.content == new.content && c.from.sha == new.sha { done = .Some((.Same, c.clone())) } }
+            for c in copies { if done.is_none() && c.from.content == "package" && new.content == "skillMd" { done = .Some((.Keep, c.clone())) } }
+        }
+        if done is .Some(d) {
+            reg_report(f, reg_outcome(d.0, d.1.name, d.1.path, .Some(d.1.from.clone()), new))
+            reg_report_others(f, copies, d.1.path)
+            continue
+        }
+        left.push((f.clone(), copies))
+    }
+    let code: u8 = if failed { 1 } else { 0 }
+    if left.len() == 0 { return code }
+    let skill = ""
+    let goods: RegGoods = match content {
+        .Text(data) => {
+            skill = reg_declared(reg_front_name(data, "the record's SKILL.md")?, shown)?
+            warn("Installing the SKILL.md text published on record ${reg_printable(own)}; the record has no package, so only SKILL.md is installed.\n")
+            .Text(data.clone())
+        }
+        .Url(url) => {
+            reg_https(url, "download URL")?
+            if !reg_is_s3(reg_host(split_url(url).authority).0, p.place) { fail general("Refusing to download from ${reg_origin(url)}: the download URL must point at Amazon S3 in ${p.place}.") }
+            warn("Downloading $shown from ${reg_origin(url)}...\n")
+            let data = p.download(url)?
+            let actual = hex_sha256(data)
+            if actual != sha { fail general("Refusing to install $shown: the archive does not match the SHA-256 digest published on the record.\n  expected $sha\n  actual   $actual") }
+            warn("Verified SHA-256 $sha\n")
+            let package = reg_package(move data)?
+            skill = reg_declared(package.name.clone(), shown)?
+            .Package(package)
+        }
+    }
+    if called != "" && called != skill { warn("Record ${reg_printable(py_repr(called))} installs as skill ${reg_printable(py_repr(skill))}.\n") }
+    for l in left { if !reg_install_into(goods, skill, l.0, l.1, new, force) { code = 1 } }
+    code
+}
+
+// uninstall-skill.
+
+/// A path with its last part as the disk has it: some don't care for case.
+priv fn reg_on_disk(path: str) -> str needs { std.sys.Fs } {
+    let (up, name) = split_path(path)
+    let found = path.clone()
+    for e in std.sys.Fs.list(up) ?? [] {
+        if e.name == name { return path.clone() }
+        if found == path && reg_fold(e.name) == reg_fold(name) && reg_same_file(join_path(up, e.name), path) { found = join_path(up, e.name) }
+    }
+    found
+}
+
+pub fn registry_uninstall(a: Asks) -> u8 needs { World } fails { Stop } {
+    let name = a.text("name") ?? ""
+    reg_safe_name(name)?
+    let folders = reg_folders(a)?
+    let found: Vec<(RegFolder, str, RegSource)> = []
+    let failed = false
+    for f in folders {
+        let path = try { reg_skill_path(f.path, name)? } catch { s => { reg_report(f, s.text); failed = true; continue } }
+        if !kit_there_itself(path) { continue }
+        let why: str = if kit_is_link(path) { "it is a symbolic link" } else if !is_dir(path) { "it is not a directory" } else if !is_file(join_path(path, REG_FILE)) { "it has no $REG_FILE at its root, so it does not look like an installed skill" } else { "" }
+        if why != "" { reg_report(f, "Refusing to remove $path: $why."); failed = true; continue }
+        let own = reg_on_disk(path)
+        match reg_source_of(own) {
+            .Some(s) => found.push((f.clone(), own, s))
+            .None => { reg_report(f, "Skipping $own: it has no readable $REG_MARK, so it wasn't installed by aws agent-registry install-skill. Delete it yourself if you no longer need it."); failed = true }
+        }
+    }
+    if found.len() == 0 {
+        if failed { return 1 }
+        if folders.len() == 0 { fail general("No skill named $name is installed: no supported AI coding agents were found.") }
+        let all: Vec<str> = []
+        for f in folders { all.push(f.path.clone()) }
+        fail general("No skill named $name is installed in ${std.text.join(all, ", ")}.")
+    }
+    if !a.is("yes") && !reg_confirmed(found)? { return 1 }
+    for x in found {
+        if kit_is_link(x.1) { reg_report(x.0, "Refusing to remove ${x.1}: it is a symbolic link."); failed = true; continue }
+        if (try reg_remove_tree(x.1)) is .Err(OsFail { text }) { reg_report(x.0, "Could not remove ${x.1}: ${reg_printable(text)}"); failed = true; continue }
+        let (dir, own) = split_path(x.1)
+        reg_report(x.0, "Uninstalled $own from $dir (installed from ${x.2.detail(false)})")
+    }
+    if failed { 1 } else { 0 }
+}
+
+priv fn reg_confirmed(found: Vec<(RegFolder, str, RegSource)>) -> bool needs { World } fails { Stop } {
+    if !std.sys.Stdio.is_tty(0) {
+        let all: Vec<str> = []
+        for x in found { all.push(x.1.clone()) }
+        fail general("Refusing to remove ${std.text.join(all, ", ")} without confirmation: standard input is not a terminal. Pass --yes to remove ${if found.len() == 1 { "it" } else { "them" }}.")
+    }
+    if found.len() == 1 { print("Remove ${found[0].1} (from ${found[0].2.detail(false)})? [y/N]: ") } else {
+        let all = "Remove these ${found.len()} folders?\n"
+        for x in found { all.push("  ${x.1} (from ${x.2.detail(false)})\n") }
+        print("${all}[y/N]: ")
+    }
+    match std.text.lower(kit_input()?.trim()) { "y" | "yes" => return true, _ => {} }
+    warn("Aborted, nothing was removed.\n")
+    false
+}

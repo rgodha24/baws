@@ -22,15 +22,24 @@ priv fn takes_shorthand(t: Table, r: u64) -> bool {
     s.kind == STRUCTURE || s.kind == MAP || s.kind == LIST && !is_scalar(t.shape(t.at_ref(s.a).shape).kind)
 }
 
-/// The few arguments that were lists of names before they were lists of structures.
-priv fn is_old_list(command: str, operation: str, name: str) -> bool {
+/// The member that a bare word is for, of the few arguments that were lists of names before they were lists of structures.
+priv fn old_member(command: str, operation: str, name: str) -> str {
     match "$command $operation $name" {
-        "firehose put-record-batch records" | "workspaces reboot-workspaces reboot-workspace-requests"
-        | "workspaces rebuild-workspaces rebuild-workspace-requests" | "workspaces terminate-workspaces terminate-workspace-requests"
-        | "elb remove-tags tags" | "elb describe-instance-health instances"
-        | "elb deregister-instances-from-load-balancer instances" | "elb register-instances-with-load-balancer instances" => true
-        _ => false
+        "firehose put-record-batch records" => "Data"
+        "workspaces reboot-workspaces reboot-workspace-requests" | "workspaces rebuild-workspaces rebuild-workspace-requests"
+        | "workspaces terminate-workspaces terminate-workspace-requests" => "WorkspaceId"
+        "elb remove-tags tags" => "Key"
+        "elb describe-instance-health instances" | "elb deregister-instances-from-load-balancer instances"
+        | "elb register-instances-with-load-balancer instances" => "InstanceId"
+        _ => ""
     }
+}
+
+/// Whether a word begins with the name of a member and `=`.
+priv fn names_member(t: Table, s: Shape, word: str) -> bool {
+    let text = std.text.trim_start(word)
+    let cut = text.find("=") ?? { return false }
+    t.member_named(s, text[..cut].trim()).is_some()
 }
 
 /// The value of a `file://` argument, or the value.
@@ -68,10 +77,18 @@ priv fn short(t: Table, option: str, r: u64, command: str, operation: str, value
     let s = t.shape(t.at_ref(r).shape)
     if s.kind == LIST {
         let m = t.shape(t.at_ref(s.a).shape)
-        if m.kind == STRUCTURE && m.count == 1 && is_old_list(command, operation, "${option[2..]}") {
-            let key = t.str(t.member(m.start).name)
+        let key = old_member(command, operation, "${option[2..]}")
+        if m.kind == STRUCTURE && key != "" && value is .List(words) {
             let out: Vec<V> = []
-            if value is .List(words) { for w in words { let d = Dict.new(); d.push(key, w.clone()); out.push(.Map(d)) } }
+            for w in words {
+                if m.count > 1 && names_member(t, m, py_str(w)) {
+                    if short(t, option, r, "", "", .List([w.clone()]))? is .List(one) { for x in one { out.push(x.clone()) } }
+                    continue
+                }
+                let d = Dict.new()
+                d.push(key, w.clone())
+                out.push(.Map(d))
+            }
             return .List(out)
         }
     }
@@ -193,7 +210,7 @@ pub fn unpacked(t: Table, option: str, r: u64, value: V) -> V needs { Vars, std.
             let out: Vec<V> = []
             for x in items {
                 out.push(try { unpacked(t, option, s.a, x)? } catch {
-                    Stop { code, text } => { if code == 255 { fail bad_param(option, py_str(items[0])) }; fail Stop { code, text } }
+                    s => { if s.code == 255 { fail bad_param(option, py_str(items[0])) }; fail s }
                 })
             }
             .List(out)

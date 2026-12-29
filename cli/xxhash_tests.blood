@@ -1,0 +1,57 @@
+/// Against awscrt, the library the reference takes them from.
+namespace aws
+
+test "xxhash" {
+    let all: Vec<(u64, str, str, str)> = [
+        (0, "70bbN1HY6Zk=", "LQaABTjTlMI=", "maoG0wFHmNhgAcMkRo1Jfw=="),
+        (1, "qWx/DOhYu7c=", "TFzKRdD0gR8=", "SVtiBz73DKRMXMpF0PSBHw=="),
+        (2, "rDeMWZPNX5o=", "p+JQyXcQ/yc=", "ErKEeqDeWqqn4lDJdxD/Jw=="),
+        (3, "VuaVdjKkh/k=", "FfcJOxc9AFw=", "RvZsuTU4FWUV9wk7Fz0AXA=="),
+        (4, "xg0VseP/jwQ=", "3KAS+VgRtrk=", "f+/u/7TQ6rO5h8pdkkFXKg=="),
+        (5, "gIgVhYYk3U4=", "spDK/HslQ0U=", "L7sWcStL8dV1KoaYI1P08w=="),
+        (7, "r778PWxvmo4=", "dWGGnCPaPBs=", "kZTvvdsNdSyQ2NQOi1ypxA=="),
+        (8, "PaXHqiaWg+A=", "3sappDV1mC4=", "gDxnWoRsxsJWu4Ns621Lqg=="),
+        (9, "Sxepup4hXAk=", "y+OTOZ8X/70=", "1GVWhy0jDyJDdmc1gDEBVA=="),
+        (12, "j+irHB/QZm4=", "Rqr5LHVQr6Q=", "SEgMiA5Jdv0vZdurkMgK8g=="),
+        (16, "oZrUKbArxBM=", "fkhMGNdIldA=", "ZQ/jCMVmdH34U92UYU36Bw=="),
+        (17, "/p8P637u3Ak=", "IIveXuK+1Ac=", "GCFzALUTLVp4w0n+gbLybA=="),
+        (31, "SnTzoaOa1KE=", "qTdlKwEZyhE=", "p1kecGabc/hF6GLhrJIWJA=="),
+        (32, "jVfWpGccxD0=", "A98KxSVdFEY=", "MiD/X+UHs8BXJuB5cWxqYg=="),
+        (33, "Ysn9Ie2FdmQ=", "GZo2ISLXH0Y=", "kaTFatG5HYg7JSdTAMi0Tg=="),
+        (64, "e7q7xFcp0X4=", "3TBwKrRrN0U=", "+b+nfaCJGpY2xfflR0JrxA=="),
+        (65, "85gMNLrmXcE=", "+rNrhRuUziA=", "VkLF045ueH3Q0deIRZCjMA=="),
+        (96, "Gksgc4UFG1U=", "0kXNJUFYKYI=", "WYYdGts+UaJjRRvgee3XBw=="),
+        (97, "uAFu7/OSvl0=", "YOPh0NQ3hbM=", "CRL2aFeXWxP6QTi33ETkWw=="),
+        (128, "clpbmzvt/pQ=", "+Stw6qIaYog=", "tPh7mdLbilEeBPrZ8MrLTQ=="),
+        (129, "KPyDYmQ2J9c=", "+PdnE/K7YPo=", "aIFjNlDNiSTFG8iHl2rvYw=="),
+        (130, "EDgKuRYf/n4=", "MDosOCPDw0o=", "1P6mZpb7mf+lgW7+/HNZCA=="),
+        (159, "hqljO8iJEuo=", "oye3yuJ8jhA=", "I9c9LPqDxLBHEJgPWEMvHQ=="),
+        (160, "wcgSn85kH6o=", "yQkR/870YeI=", "wAC3iN9tu8T2YYFOZmlzkQ=="),
+        (161, "ZHIUyWa9bmI=", "8R7YT3C63i4=", "mrIO/VB1AHs1FEQihNqNRw=="),
+        (192, "X5kogkhNkQs=", "CEAo+gbwHTA=", "1EecqkvqDc7Y1vvUdQFiNg=="),
+        (239, "iP3XKFlG0rM=", "yqm3pYhGR0U=", "dayy7Nlws5lt9cdhNWpQVw=="),
+        (240, "1DBSCuPtL8Y=", "zMc3UXLEHwM=", "3leqsx53ov+T4XODP3WrZg=="),
+        (241, "0/UEltW/J+A=", "CztjCUjOSgA=", "krmRpxkvPwgLO2MJSM5KAA=="),
+        (255, "LD20u1Z/cx4=", "iZMhcGhs3Zo=", "Pmi35BXOflyJkyFwaGzdmg=="),
+        (256, "fB/3sdV8ENU=", "7IW3W6/mynQ=", "JO4wYzylLGrshbdbr+bKdA=="),
+        (257, "b/FYl2WHhOA=", "Eu8P9jOEFFk=", "D4SaTz4ztsIS7w/2M4QUWQ=="),
+        (511, "oxanDTlee7I=", "D+yPturh34s=", "97GSie11aEMP7I+26uHfiw=="),
+        (512, "F72YZsHIzlg=", "78LlLRwv+6o=", "IIDH02p+pLvvwuUtHC/7qg=="),
+        (1023, "RHi0S/hKNd8=", "8NMwziszAPs=", "jo7XVqofAfrw0zDOKzMA+w=="),
+        (1024, "FJqkSXLNrgA=", "I7yIDr8NKcY=", "TBcnHJBt95IjvIgOvw0pxg=="),
+        (1025, "LJ0LA4tKSzU=", "wJ/fvDmMfYI=", "cKTrG5aR13/An9+8OYx9gg=="),
+        (1088, "jUdcvPLmKjE=", "oWutZ4Q8WkU=", "/Pnf4rC6Jxuha61nhDxaRQ=="),
+        (1089, "nJT2/D46vHg=", "giMnqGqtlXw=", "mrx9oxNPtXiCIyeoaq2VfA=="),
+        (2048, "alMe8tZVlOw=", "Gfb5yYczE3M=", "sxiXaxd6OMcZ9vnJhzMTcw=="),
+        (4096, "4hF0voLceNk=", "o8GfgXTN4Ls=", "SdOEKzPVHoqjwZ+BdM3guw=="),
+        (5000, "qlsmTwWspNQ=", "VZ//ksK3+O4=", "O/YKqJx/7qpVn/+Swrf47g=="),
+        (65537, "7IDyL8rP+FI=", "1rVJo/0dQRI=", "pyYsWF0GX1XWtUmj/R1BEg=="),
+    ]
+    for x in all {
+        let d: Vec<u8> = []
+        for i in 0..x.0 { d.push(((i * 31 + 7) & 255).to_u8()) }
+        assert checksum("xxhash64", d) == .Some(x.1.clone())
+        assert checksum("xxhash3", d) == .Some(x.2.clone())
+        assert checksum("xxhash128", d) == .Some(x.3.clone())
+    }
+}

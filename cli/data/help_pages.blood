@@ -11,7 +11,10 @@ priv fn help_part(i: u64, from: u64, to: u64) -> Vec<u8> {
         3 => HELP_3[from..to].to_vec()
         4 => HELP_4[from..to].to_vec()
         5 => HELP_5[from..to].to_vec()
-        _ => HELP_6[from..to].to_vec()
+        6 => HELP_6[from..to].to_vec()
+        7 => HELP_7[from..to].to_vec()
+        8 => HELP_8[from..to].to_vec()
+        _ => HELP_9[from..to].to_vec()
     }
 }
 
