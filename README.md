@@ -86,6 +86,7 @@ behind, their modes included. It takes about five minutes.
 | `test/sso.py`        | `sso login` with a browser that is a script, and tokens that run out     | 216 of 216            |
 | `test/prompts.py`    | `configure sso` and `sso-session` on an emulated terminal: text, colours and cursor after every key | 70 of 70, 559 screens |
 | `test/tls.py`        | certificates, proxies, trailing checksums, endpoint discovery, how connections end and are used again | 55 of 55 |
+| `test/stall.py`      | a network that loses a connection's packets, against what is expected of baws alone | 5 of 5 |
 
 What the comparison leaves out: `User-Agent`, dates, random ids, and in `aws s3` the transfer speed, how often progress is shown
 for large files, and the order in which parallel transfers end.
@@ -97,9 +98,9 @@ not end in time and those whose answer is in random order (`get-spot-placement-s
 How the released binaries were tested:
 
 - **Linux x86-64:** all suites in the table. The run against the real AWS used an earlier, dynamically linked build.
-- **Linux ARM:** all suites but `prompts.py`, with one of the three seeds, under emulation and not on real hardware. What differs is
+- **Linux ARM:** all suites but `prompts.py` and `stall.py`, with one of the three seeds, under emulation and not on real hardware. What differs is
   the machine's name in `--version`, and a time stamp of a test's own file.
-- **macOS:** `by_hand.py`, `commands.py`, `s3.py`, `sso.py`, `prompts.py` and the help pages, on an M3. Not `diff.py` or `tls.py`. What
+- **macOS:** `by_hand.py`, `commands.py`, `s3.py`, `sso.py`, `prompts.py` and the help pages, on an M3. Not `diff.py`, `tls.py` or `stall.py`. What
   differs comes from the Python the reference ran on there, but for the end of one aborted upload. The tests need the reference
   from `pip` in a virtual environment.
 
@@ -117,11 +118,13 @@ These fail with a message that says so:
 
 These differ:
 
-- `User-Agent` says `baws/0.1.1`, since that is what it is. `baws --version` says what `aws` does, for the scripts that read it.
+- `User-Agent` says `baws/0.1.2`, since that is what it is. `baws --version` says what `aws` does, for the scripts that read it.
 - `eks update-kubeconfig` writes down the name of the program it was run as, so that `kubectl` finds it.
 - TLS 1.2 and HTTPS proxies are missing. Of 508 public endpoints that
   answered in us-east-1, eu-west-1 and the global region, 504 take TLS 1.3; the other 4 are the data endpoints of AWS IoT. Old
   proxies that open TLS, and other stores that speak S3, may have 1.2 only.
+- A connection that AWS hasn't answered after a second gets a second one beside it, and the first to get through is used. The
+  reference waits for its connect timeout, 60 seconds, before it tries again.
 - An answer that is cut short is an error. The reference goes on with the half that came.
 - The login page of `sso login` comes back to 127.0.0.1 only. The reference listens on every address of the machine.
 - The prompts of `configure sso` have no selection, numeric arguments, or search (`Ctrl-Space`, `Esc 3`, `Ctrl-R`), and into a pipe they write

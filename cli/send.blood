@@ -242,14 +242,62 @@ priv fn Line.secure(mut l: Line, host: str, times: Times) needs { Web } fails { 
     }
 }
 
+/// How long the first try to connect is alone, in nanoseconds.
+priv const PATIENCE: u64 = 1_000_000_000
+
+/// A socket that is connected to `at`. Now and then a network loses all that one connection sends, which the
+/// reference waits out for a minute. After a second a new one is tried beside it, and the first to get through is taken.
+priv fn reach(at: std.sys.SocketAddr, limit: u64) -> std.os.Fd needs { Web } fails { Snag } {
+    let poll = try { std.sys.Poll.open()? } catch { _ => fail .Refused }
+    let tries = Vec.new_linear<std.os.Fd>()
+    let got: Result<std.os.Fd, Snag> = try { .Ok(first_through(at, limit, mut poll, mut tries)?) } catch { e => .Err(e) }
+    std.sys.Poll.close(mut poll) ?? ()
+    for fd in move tries { std.sys.Net.close(move fd) ?? () }
+    let fd = match move got { .Ok(fd) => fd, .Err(e) => fail e }
+    // `send` writes all there is only when it can wait.
+    if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(_) { std.sys.Net.close(move fd) ?? (); fail .Refused }
+    fd
+}
+
+priv fn first_through(at: std.sys.SocketAddr, limit: u64, mut poll: std.sys.Poller, mut tries: Vec<std.os.Fd>) -> std.os.Fd needs { Web } fails { Snag } {
+    let began = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    let next: Option<u64> = .Some(began)
+    loop {
+        let now = std.sys.Clock.now()
+        if limit > 0 && now >= began + limit * 1_000_000 { fail .Silent }
+        if next is .Some(due) && now >= due {
+            next = if tries.len() == 0 { .Some(began + PATIENCE) } else { .None }
+            match move (try std.sys.Net.connect_start(at)) {
+                .Ok(.Connected { fd }) => return fd
+                .Ok(.InProgress { fd }) => {
+                    let armed = try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: tries.len() }, std.sys.Interest.of(.Writable))
+                    tries.push_linear(move fd)
+                    if armed is .Err(_) { fail .Refused }
+                }
+                // The first one may still get through when there can't be a second.
+                .Err(_) => if tries.len() == 0 { fail .Refused }
+            }
+        }
+        let end: Option<u64> = if limit == 0 { .None } else { .Some(began + limit * 1_000_000) }
+        if next is .Some(due) { end = .Some(std.num.min(due, end ?? due)) }
+        let left: Option<u64> = if end is .Some(e) { let now = std.sys.Clock.now(); .Some(if e > now { e - now } else { 0 }) } else { .None }
+        let n = std.sys.Poll.wait(mut poll, mut events, left) ?? fail .Refused
+        if n > 0 {
+            let i = events[0].token.raw
+            try { std.sys.Net.connect_finish(tries[i])? } catch { e => { if e.kind is .TimedOut { fail .Silent }; fail .Refused } }
+            return try { tries.remove(i)? } catch { std.NotFound { .. } => fail .Refused }
+        }
+    }
+}
+
 priv fn dial(host: str, port: u16, limit: u64) -> Line needs { Web } fails { Snag } {
     let bare = if host.starts_with("[") && host.ends_with("]") { "${host[1..host.len() - 1]}" } else { host.clone() }
     let places: Vec<str> = if (try std.sys.IpAddr.parse(bare)) is .Ok(_) { [bare.clone()] } else { try { std.sys.Dns.resolve(bare)? } catch { _ => fail .Refused } }
     let why: Snag = .Refused
     for p in places {
         let at = try { std.sys.SocketAddr.parse_ip(p, port)? } catch { _ => continue }
-        let wait: Option<std.os.Timespec> = if limit == 0 { .None } else { .Some(std.os.Timespec { sec: (limit / 1000).to_i64(), nsec: ((limit % 1000) * 1_000_000).to_i64() }) }
-        let fd = try { std.sys.Net.connect(at, wait)? } catch { e => { why = if e.kind is .TimedOut { .Silent } else { .Refused }; continue } }
+        let fd = try { reach(at, limit)? } catch { e => { why = e; continue } }
         let poll = try { std.sys.Poll.open()? } catch { _ => { std.sys.Net.close(move fd) ?? (); fail .Refused } }
         let l = Line { fd, poll, session: .None, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), fresh: true }
         let armed = try std.sys.Poll.register_fd(mut l.poll, l.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
