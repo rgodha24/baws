@@ -528,7 +528,7 @@ pub fn Client.op_named(c: Client, name: str) -> Op {
     c.t.op(i)
 }
 
-pub const AGENT: str = "baws/0.1.0"
+pub const AGENT: str = "baws/0.1.1"
 
 /// Up to a second, then up to two, four and so on to twenty.
 priv fn wait_before(tries: u64) needs { std.sys.Clock, std.sys.Random } {

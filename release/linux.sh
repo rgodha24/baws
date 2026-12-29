@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")/.."
 [ -e .toolchain ] || ln -s ~/.toolchain .toolchain
-tools="musl-dev clang lld"
+tools="musl-dev clang lld gcc-aarch64-linux-gnu"
 dpkg -s $tools > /dev/null 2>&1 || sudo DEBIAN_FRONTEND=noninteractive apt-get install -yqq $tools > /dev/null 2>&1
 # The usual linker knows this machine only; lld knows both.
 mkdir -p ~/cc; printf '#!/bin/sh\nexec /usr/bin/clang -fuse-ld=lld "$@"\n' > ~/cc/clang; chmod +x ~/cc/clang

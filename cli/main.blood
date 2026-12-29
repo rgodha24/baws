@@ -3,5 +3,5 @@ namespace aws
 pub fn main() needs { std.sys.Host } {
     std.sys.Process.ignore_sigpipe()
     let kept = provide { std.sys.FsSys, std.os.UnameSys } { kept_vars() }
-    provide { Vars.Live(kept), std.tasks.PoolTasks } { std.sys.Process.exit(run(std.os.args())) }
+    provide { Vars.Live(kept), Lines.Live, std.tasks.PoolTasks } { std.sys.Process.exit(run(std.os.args())) }
 }

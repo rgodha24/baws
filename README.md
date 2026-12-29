@@ -11,10 +11,21 @@ the same requests and end with the same exit codes as `aws` 2.27.2, and is teste
 | `aws ec2 describe-instances help`        | 10 ms   | 339 ms     |
 | `aws sts get-caller-identity`, real AWS  | 167 ms  | 421 ms     |
 | `aws --version` on a Mac (M3)            | 1.8 ms  | 342 ms     |
-| Size, help pages included                | 12.9 MB, one static file | 142 MB, and Python |
+| Size, help pages included                | 13.0 MB, one static file | 142 MB, and Python |
 
 Times are medians, on Linux and without the network where nothing else is said. The Linux `aws` is that of nixpkgs, the Mac one is
 Amazon's package. `ec2` is the slowest service to load, since its model is the largest.
+
+Scripts gain that on every call. These were written by coding agents for everyday work, only read, and gave the same answers from
+the real AWS (medians of three runs, two for the last):
+
+| Script                                            | baws   | aws 2.27.2 |
+| ------------------------------------------------- | ------ | ---------- |
+| Roles and policies of instance profiles, 85 calls | 23.7 s | 45.8 s     |
+| State of instances, 14 calls                      | 3.6 s  | 8.0 s      |
+| Quotas, 11 calls                                  | 3.0 s  | 5.7 s      |
+| Routes and DNS settings of networks, 7 calls      | 1.8 s  | 3.9 s      |
+| An instance type in every region, long lists      | 34.4 s | 40.2 s     |
 
 Not affiliated with AWS.
 
@@ -74,7 +85,7 @@ behind, their modes included. It takes about five minutes.
 | `test/s3.py`         | `aws s3` against a store that remembers                                  | 464 of 464            |
 | `test/sso.py`        | `sso login` with a browser that is a script, and tokens that run out     | 216 of 216            |
 | `test/prompts.py`    | `configure sso` and `sso-session` on an emulated terminal: text, colours and cursor after every key | 70 of 70, 559 screens |
-| `test/tls.py`        | certificates, proxies, trailing checksums, endpoint discovery, how connections end | 38 of 38    |
+| `test/tls.py`        | certificates, proxies, trailing checksums, endpoint discovery, how connections end and are used again | 55 of 55 |
 
 What the comparison leaves out: `User-Agent`, dates, random ids, and in `aws s3` the transfer speed, how often progress is shown
 for large files, and the order in which parallel transfers end.
@@ -106,9 +117,9 @@ These fail with a message that says so:
 
 These differ:
 
-- `User-Agent` says `baws/0.1.0`, since that is what it is. `baws --version` says what `aws` does, for the scripts that read it.
+- `User-Agent` says `baws/0.1.1`, since that is what it is. `baws --version` says what `aws` does, for the scripts that read it.
 - `eks update-kubeconfig` writes down the name of the program it was run as, so that `kubectl` finds it.
-- TLS 1.2, HTTPS proxies and connection reuse are missing. Each request has a connection of its own. Of 508 public endpoints that
+- TLS 1.2 and HTTPS proxies are missing. Of 508 public endpoints that
   answered in us-east-1, eu-west-1 and the global region, 504 take TLS 1.3; the other 4 are the data endpoints of AWS IoT. Old
   proxies that open TLS, and other stores that speak S3, may have 1.2 only.
 - An answer that is cut short is an error. The reference goes on with the half that came.
