@@ -1,0 +1,107 @@
+/// What the model says of parameters, checked as botocore checks it.
+namespace aws
+
+/// `validate_parameters(params, shape)`.
+pub fn validate(t: Table, r: u64, v: V) needs { std.sys.Clock } fails { Stop } {
+    let said: Vec<str> = []
+    check(t, r, v, "", mut said)
+    if said.len() > 0 { fail bad_params("Parameter validation failed:\n${std.text.join(said, "\n")}") }
+}
+
+priv fn shown(name: str) -> str { if name == "" { "input" } else if name.starts_with(".") { "${name[1..]}" } else { name.clone() } }
+
+priv fn wrong_type(mut said: Vec<str>, name: str, v: V, valid: str) {
+    said.push("Invalid type for parameter ${shown(name)}, value: ${py_str(v)}, type: ${py_type(v)}, valid types: $valid")
+}
+
+/// The least a shape takes, in digits.
+priv fn least_of(r: Ref, s: Shape) -> Option<str> {
+    if s.flags & HAS_MIN != 0 { return .Some("${((s.min_high << 32) | s.min_low).to_i64()}") }
+    if r.flags & HOST_LABEL != 0 { return .Some("1") }
+    .None
+}
+
+priv fn check_length(mut said: Vec<str>, name: str, n: u64, r: Ref, s: Shape) {
+    if least_of(r, s) is .Some(least) { if num_less("$n", least) { said.push("Invalid length for parameter ${shown(name)}, value: $n, valid min length: $least") } }
+}
+
+priv fn check_range(mut said: Vec<str>, name: str, v: V, r: Ref, s: Shape) {
+    let .Some(least) = least_of(r, s) else { return }
+    let low = match v {
+        .Num(n) => num_less(n, least)
+        .Float(f) => f < (std.num.parse_f64(least) ?? 0.0)
+        .Bool(b) => num_less(if b { "1" } else { "0" }, least)
+        _ => false
+    }
+    if low { said.push("Invalid value for parameter ${shown(name)}, value: ${py_str(v)}, valid min value: $least") }
+}
+
+priv fn member_names(t: Table, s: Shape) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in s.start..s.start + s.count { out.push(t.str(t.member(i).name)) }
+    out
+}
+
+/// A document holds only what JSON has, and that is all there is here but what a file gives.
+priv fn check_document(v: V, name: str, mut said: Vec<str>) {
+    match v {
+        .Map(d) => { for i in 0..d.len() { check_document(d.values[i], d.keys[i], mut said) } }
+        .List(l) => { for i in 0..l.len() { check_document(l[i], "$name[$i]", mut said) } }
+        .Bytes(_) | .File(_) => said.push("Invalid type for document parameter ${shown(name)}, value: ${py_str(v)}, type: ${py_type(v)}, valid types: <class 'str'>, <class 'int'>, <class 'bool'>, <class 'float'>, <class 'list'>, <class 'dict'>")
+        _ => {}
+    }
+}
+
+priv fn check(t: Table, at: u64, v: V, name: str, mut said: Vec<str>) needs { std.sys.Clock } {
+    let r = t.at_ref(at)
+    let s = t.shape(r.shape)
+    if is_json_header(r, s) { return }
+    match s.kind {
+        STRUCTURE => {
+            if s.flags & DOCUMENT != 0 { check_document(v, name, mut said); return }
+            let .Map(d) = v else { wrong_type(mut said, name, v, "<class 'dict'>"); return }
+            if s.flags & UNION != 0 && d.len() != 1 {
+                let all = std.text.join(member_names(t, s), ". ")
+                if d.len() == 0 { said.push("Must set one of the following keys for tagged unionstructure ${shown(name)}: $all.") }
+                else { said.push("Invalid number of parameters set for tagged union structure ${shown(name)}. Can only set one of the following keys: $all.") }
+            }
+            for want in t.names(s.a) { if !d.has(want) { said.push("Missing required parameter in ${shown(name)}: \"$want\"") } }
+            let known: Vec<(u64, u64)> = []
+            for i in 0..d.len() {
+                match t.member_named(s, d.keys[i]) {
+                    .Some(m) => known.push((i, m.to))
+                    .None => said.push("Unknown parameter in ${shown(name)}: \"${d.keys[i]}\", must be one of: ${std.text.join(member_names(t, s), ", ")}")
+                }
+            }
+            for k in known { check(t, k.1, d.values[k.0], "$name.${d.keys[k.0]}", mut said) }
+        }
+        LIST => {
+            let .List(items) = v else { wrong_type(mut said, name, v, "<class 'list'>, <class 'tuple'>"); return }
+            check_length(mut said, name, items.len(), r, s)
+            for i in 0..items.len() { check(t, s.a, items[i], "$name[$i]", mut said) }
+        }
+        MAP => {
+            let .Map(d) = v else { wrong_type(mut said, name, v, "<class 'dict'>"); return }
+            for i in 0..d.len() {
+                check(t, s.a, text_of(d.keys[i]), "$name (key: ${d.keys[i]})", mut said)
+                check(t, s.b, d.values[i], "$name.${d.keys[i]}", mut said)
+            }
+        }
+        STRING => {
+            let .Str(text) = v else { wrong_type(mut said, name, v, "<class 'str'>"); return }
+            check_length(mut said, name, char_count(text), r, s)
+        }
+        INTEGER | LONG => {
+            if !(v is .Num(_) | .Bool(_)) { wrong_type(mut said, name, v, "<class 'int'>"); return }
+            check_range(mut said, name, v, r, s)
+        }
+        FLOAT | DOUBLE => {
+            if !(v is .Num(_) | .Bool(_) | .Float(_)) { wrong_type(mut said, name, v, "<class 'float'>, <class 'decimal.Decimal'>, <class 'int'>"); return }
+            check_range(mut said, name, v, r, s)
+        }
+        BOOLEAN => if !(v is .Bool(_)) { wrong_type(mut said, name, v, "<class 'bool'>") }
+        TIMESTAMP => if when_of(v).is_none() { wrong_type(mut said, name, v, "<class 'datetime.datetime'>, timestamp-string") }
+        BLOB => if !(v is .Str(_) | .Bytes(_) | .File(_)) { wrong_type(mut said, name, v, "<class 'bytes'>, <class 'bytearray'>, file-like object") }
+        _ => {}
+    }
+}

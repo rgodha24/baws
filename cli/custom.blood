@@ -1,0 +1,198 @@
+/// The commands the reference has by hand, and what all of them share.
+namespace aws
+
+/// What a command made by hand was given.
+pub struct Asks { pub values: Dict, pub command: str }
+
+pub fn Asks.text(a: Asks, key: str) -> Option<str> { match a.values.copy_of(key) { .Null => .None, v => .Some(py_str(v)) } }
+
+pub fn Asks.is(a: Asks, key: str) -> bool { a.values.copy_of(key).truthy() }
+
+/// `BasicCommand.__call__`: finds the subcommand, or else reads the arguments and runs.
+pub fn special_command(root: Table, t: Table, service: u64, c: Cmd, command: str, mut top: Top) -> u8 needs { World } fails { Stop } {
+    if top.s.broken is .Some(why) && c.sub_count == 0 { fail general(why) }
+    let args: Vec<Arg> = []
+    for i in c.args..c.args + c.arg_count { args.push(t.arg(i)) }
+    if c.sub_count > 0 {
+        if sub_words(t, c, args, top.words)? is .Some(found) {
+            top.words = found.1.clone()
+            let k = c.subs
+            while !t.is(t.cmd(k).name, found.0) { k += 1 }
+            let words = command.split(" ")
+            if words[words.len() - 1] == "wait" { return operation(root, t, service, t.cmd(k), words[0], found.0, .Some(found.0.clone()), mut top)? }
+            return special_command(root, t, service, t.cmd(k), "$command ${found.0}", mut top)?
+        }
+    }
+    if top.words.len() == 1 && top.words[0] == "help" { return help(command)? }
+    let actions: Vec<Action> = []
+    for a in args { if a.nargs != 99 { actions.push(action_of(t, a, a.required)) } }
+    if c.sub_count > 0 { actions.push(sub_action(t, c.subs, c.sub_count, "subcommand", MAYBE)) }
+    let p = try { parse_args(actions, top.words)? } catch { e => fail usage_stop(e) }
+    let words = command.split(" ")
+    for a in args {
+        if a.nargs == 99 { continue }
+        let key = t.str(a.dest)
+        let v = p.values.copy_of(key)
+        if v.is_null() { continue }
+        let option = if a.option != 0 { t.str(a.option) } else { t.str(a.name) }
+        if !(a.extra != 0 && t.field_is(a.extra, "no_paramfile")) { v = load_param(option, v)? }
+        if a.model != 0 && t.is(a.name, key.replace("_", "-")) {
+            let plain = v is .Bool(_) || v is .Num(_) || v is .List(_) && t.shape(t.at_ref(a.model - 1).shape).kind != LIST
+            if !plain { v = unpack(t, option, a.model - 1, "custom", words[words.len() - 1], v)? }
+            if !(v is .List(_) && plain) { validate(t, a.model - 1, v)? }
+        }
+        p.values.set(key, move v)
+    }
+    if p.rest.len() > 0 { fail bad_params("Unknown options: ${std.text.join(p.rest, ",")}") }
+    let asks = Asks { values: p.values, command: command.clone() }
+    run_special(root, service, asks, c.sub_count > 0, mut top)?
+}
+
+priv fn run_special(root: Table, service: u64, a: Asks, has_subs: bool, mut top: Top) -> u8 needs { World } fails { Stop } {
+    match a.command {
+        "configure" => configure(top)?
+        "configure list" => configure_list(top)?
+        "configure get" => configure_get(a, top)?
+        "configure set" => configure_set(a, top)?
+        "configure list-profiles" => { for name in top.s.profile_names() { print("$name\n") }; 0 }
+        "configure import" => configure_import(a)?
+        "configure export-credentials" => export_credentials(a, top)?
+        "ecr get-login-password" | "ecr-public get-login-password" => login_password(root, service, top)?
+        "rds generate-db-auth-token" => {
+            let pairs: Vec<(str, str)> = [("Action", "connect"), ("DBUser", a.text("username") ?? "")]
+            connect_token(root, service, top, "${a.text("hostname") ?? ""}:${a.text("port") ?? ""}", pairs, "rds-db", "900", .None)?
+        }
+        "dsql generate-db-connect-auth-token" => connect_token(root, service, top, a.text("hostname") ?? "", [("Action", "DbConnect")], "dsql", a.text("expires_in") ?? "900", top.s.place)?
+        "dsql generate-db-connect-admin-auth-token" => connect_token(root, service, top, a.text("hostname") ?? "", [("Action", "DbConnectAdmin")], "dsql", a.text("expires_in") ?? "900", top.s.place)?
+        "eks get-token" => eks_token(root, a, top)?
+        "eks update-kubeconfig" => update_kubeconfig(root, service, a, top)?
+        "logs tail" => logs_tail(root, service, a, top)?
+        "s3 ls" => s3_ls(root, s3_number(root), a, top)?
+        "s3 website" => s3_website(root, s3_number(root), a, top)?
+        "s3 presign" => s3_presign(root, s3_number(root), a, top)?
+        "s3 mb" => s3_mb(root, s3_number(root), a, top)?
+        "s3 rb" => s3_rb(root, s3_number(root), a, top)?
+        "s3 cp" | "s3 mv" | "s3 rm" | "s3 sync" => s3_transfer(root, s3_number(root), a, top)?
+        "sso login" => sso_login(a, top)?
+        "configure sso" => configure_sso(root, a, mut top)?
+        "configure sso-session" => configure_sso_session(root, top)?
+        "sso logout" => sso_logout(root, top)?
+        "codecommit credential-helper store" | "codecommit credential-helper erase" => 0
+        _ => {
+            if has_subs { fail too_few(a.command) }
+            fail unsupported("The command ${a.command}")
+        }
+    }
+}
+
+priv fn s3_number(root: Table) -> u64 { service_number(root, "s3api") ?? 0 }
+
+/// `create_client_from_parsed_globals`.
+pub fn client_for(root: Table, service: u64, top: Top) -> Client needs { World } fails { Stop } {
+    let lender = if top.g.sign { find_lender(top.s, top.g)? } else { Lender.none() }
+    Client.open(root, service, top.s, top.g, top.s.region_or_own()?, move lender)?
+}
+
+priv fn login_password(root: Table, service: u64, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let v = c.must(c.op_named("GetAuthorizationToken"), .Map(Dict.new()), .None)?
+    let auth = match v.copy_of("authorizationData") { .List(l) => if l.len() > 0 { l[0].clone() } else { fail general("list index out of range") }, x => x }
+    let text = std.text.from_utf8_lossy(lenient_base64(auth.str_of("authorizationToken")) ?? [])
+    let parts = text.split(":")
+    if parts.len() != 2 { fail general(if parts.len() < 2 { "not enough values to unpack (expected 2, got ${parts.len()})" } else { "too many values to unpack (expected 2)" }) }
+    print("${parts[1]}\n")
+    0
+}
+
+/// A signed URL that a database takes as a password.
+priv fn connect_token(root: Table, service: u64, top: Top, host: str, pairs: Vec<(str, str)>, name: str, expires: str, place: Option<str>) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let at = place.clone() ?? c.own.clone() ?? ""
+    let url = c.presign(Wire { method: "GET", url: "https://$host/", headers: [], body: [] }, pairs, at, name, expires)?
+    print("${url[8..]}\n")
+    0
+}
+
+/// `validate_mutually_exclusive` for two arguments.
+priv fn not_both(a: Asks, x: str, y: str) fails { Stop } {
+    for i in 0..a.values.len() {
+        let key = a.values.keys[i].clone()
+        if a.values.values[i].is_null() || key != x && key != y { continue }
+        let other: str = if key == x { y } else { x }
+        for j in 0..i { if a.values.keys[j] == other && !a.values.values[j].is_null() { fail bad_params("The key \"$key\" cannot be specified when one of the following keys are also specified: $other") } }
+    }
+}
+
+priv fn eks_token(root: Table, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let sts = service_number(root, "sts") ?? 0
+    // The options of the endpoint and of signing are not for this client.
+    let g = Globals { times: top.g.times.clone(), raw_blobs: top.g.raw_blobs, wire_times: top.g.wire_times }
+    let c = Client.open(root, sts, top.s, g, top.s.region_or_own()?, find_lender(top.s, g)?)?
+    if a.text("role_arn") is .Some(role) {
+        let ask = Dict.new()
+        ask.push("RoleArn", text_of(role))
+        ask.push("RoleSessionName", .Str("EKSGetTokenAuth"))
+        let v = c.must(c.op_named("AssumeRole"), .Map(ask), .None)?.copy_of("Credentials")
+        let k = Keys { id: v.str_of("AccessKeyId"), secret: v.str_of("SecretAccessKey"), token: .Some(v.str_of("SessionToken")) }
+        c = Client.open(root, sts, top.s, g, top.s.region_or_own()?, Lender.of(k))?
+    }
+    not_both(a, "cluster_name", "cluster_id")?
+    let id = a.text("cluster_id") ?? ""
+    if id == "" { id = a.text("cluster_name") ?? "" }
+    if id == "" { fail Stop { code: 1, text: "Either parameter --cluster-name or --cluster-id must be specified.\n" } }
+    let url = c.presign_call("GetCallerIdentity", .Map(Dict.new()), [("x-k8s-aws-id", id)], "60")?
+    let sum = to_base64(url).replace("+", "-").replace("/", "_").replace("=", "")
+    let status = Dict.new()
+    status.push("expirationTimestamp", .Str(When { wall: std.sys.Clock.wall().ns / 1_000_000_000 + 14 * 60 }.zulu()))
+    status.push("token", .Str("k8s-aws-v1.$sum"))
+    let out = Dict.new()
+    out.push("kind", .Str("ExecCredential"))
+    out.push("apiVersion", .Str(exec_version()))
+    out.push("spec", .Map(Dict.new()))
+    out.push("status", .Map(status))
+    let code = show("get-token", .Map(out), top)?
+    print("\n")
+    code
+}
+
+/// The version of the API that `kubectl` asked with.
+priv fn exec_version() -> str needs { Vars, std.sys.Stdio } {
+    let usual: str = "client.authentication.k8s.io/v1beta1"
+    let raw = Vars.var("KUBERNETES_EXEC_INFO") ?? ""
+    if raw == "" { return usual }
+    let v = try { parse_json(raw)? } catch { _ => {
+        warn("Error parsing KUBERNETES_EXEC_INFO, defaulting to $usual. This is likely a bug in your Kubernetes client. Please update your Kubernetes client.\n")
+        return usual
+    } }
+    let own = v.str_of("apiVersion")
+    match own {
+        "client.authentication.k8s.io/v1" | "client.authentication.k8s.io/v1beta1" => own
+        "client.authentication.k8s.io/v1alpha1" => { warn("Kubeconfig user entry is using deprecated API version $own. Run 'aws eks update-kubeconfig' to update.\n"); own }
+        _ => { warn("Unrecognized API version in KUBERNETES_EXEC_INFO, defaulting to $usual. This is likely due to an outdated AWS CLI. Please update your AWS CLI.\n"); usual }
+    }
+}
+
+/// Ends every SSO session that has a token here, and forgets the tokens and the keys got with them.
+priv fn sso_logout(root: Table, top: Top) -> u8 needs { World } fails { Stop } {
+    let dir = expand_user(TOKENS_DIR)
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${e.name}"
+        let v = try { parse_json(std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []))? } catch { _ => continue }
+        if v.get("accessToken").is_none() { continue }
+        if v.str_of("region") != "" {
+            let ask = Dict.new()
+            ask.push("accessToken", v.copy_of("accessToken"))
+            let g = Globals { sign: false, times: top.g.times.clone() }
+            let c = Client.open(root, service_number(root, "sso") ?? 0, top.s, g, .Some(v.str_of("region")), Lender.none())?
+            let _ = c.ask(c.op_named("Logout"), .Map(ask), .None)?
+        }
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let keys = expand_user(KEYS_DIR)
+    for e in std.sys.Fs.list(keys) ?? [] {
+        let path = "$keys/${e.name}"
+        let v = try { parse_json(std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []))? } catch { _ => continue }
+        if v.str_of("ProviderType") == "sso" { let _ = try std.sys.Fs.remove(path) }
+    }
+    0
+}

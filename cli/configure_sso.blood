@@ -1,0 +1,169 @@
+/// `aws configure sso` and `aws configure sso-session`: asks for all that a login needs, and writes it down.
+namespace aws
+
+/// What is asked for and written: the options of a session, or those of a profile without one.
+priv struct Setup { typist: Typist, sessions: Dict, urls: Vec<str>, regions: Vec<str>, name: Option<str> = .None, held: Dict }
+
+priv fn Setup.open(root: Table, top: Top) -> Setup fails { Stop } {
+    if top.s.broken is .Some(why) { fail general(why) }
+    if top.s.credentials_broken is .Some(why) { fail general(why) }
+    let urls: Vec<str> = []
+    for all in [top.s.profiles.clone(), top.s.sso_sessions.clone()] { for v in all.values { let u = v.str_of("sso_start_url"); if u != "" && !urls.contains(u) { urls.push(u) } } }
+    Setup { typist: Typist {}, sessions: top.s.sso_sessions.clone(), urls, regions: root.names_in(root.field(root.meta_word(0), "sso_regions")), held: Dict.new() }
+}
+
+priv fn Setup.name_it(mut f: Setup, name: str) { f.name = .Some(name.clone()); f.held = match f.sessions.copy_of(name) { .Map(d) => d.clone(), _ => Dict.new() } }
+
+priv fn bare(words: Vec<str>) -> Vec<(str, str)> { let out: Vec<(str, str)> = []; for w in words { out.push((w.clone(), "")) }; out }
+
+/// Asks for an option that has a value or not, and gives the one it has then.
+priv fn Setup.option(mut f: Setup, key: str, text: str, words: Vec<(str, str)>, check: Check) -> str needs { World } fails { Stop } {
+    let now = str_in(f.held, key)
+    let said = f.typist.ask(Question { prompt: "$text [${if f.held.has(key) { now.clone() } else { "None" }}]: ", words: words.clone(), check, usual: now != "" })?
+    let v = if said == "" { now } else { said }
+    if v != "" { f.held.set(key, text_of(v)) }
+    v
+}
+
+priv fn Setup.session(mut f: Setup, needed: bool) -> Option<str> needs { World } fails { Stop } {
+    let names = f.sessions.keys.clone()
+    names.sort()
+    let prompt = match f.name { .Some(n) => "SSO session name [$n]: ", .None => if needed { "SSO session name: " } else { "SSO session name (Recommended): " } }
+    let said = f.typist.ask(Question { prompt, words: bare(names), check: if needed { .Needed } else { .Nothing }, usual: f.name.is_some(), known: .Some(f.sessions.clone()) })?
+    let name: Option<str> = if said == "" { f.name.clone() } else { .Some(said) }
+    if name is .Some(n) { f.name_it(n) } else { f.held = Dict.new() }
+    name
+}
+
+priv fn Setup.url(mut f: Setup) -> str needs { World } fails { Stop } { let words = bare(f.urls); f.option("sso_start_url", "SSO start URL", words, .Url)? }
+
+priv fn Setup.region(mut f: Setup) -> str needs { World } fails { Stop } { let words = bare(f.regions); f.option("sso_region", "SSO region", words, .Needed)? }
+
+priv fn Setup.scopes(mut f: Setup) -> Vec<str> needs { World } fails { Stop } {
+    if !f.held.has("sso_registration_scopes") { f.held.push("sso_registration_scopes", .Str(USUAL_SCOPE)) }
+    let words: Vec<(str, str)> = [(USUAL_SCOPE.clone(), "Grants access to AWS IAM Identity Center accounts and permission sets")]
+    for i in 0..f.sessions.len() {
+        for scope in split_scopes(f.sessions.values[i].str_of("sso_registration_scopes")) {
+            let found = false
+            for k in 0..words.len() { if words[k].0 == scope { found = true; if k > 0 { words[k].1 = "${words[k].1}, ${f.sessions.keys[i]}" } } }
+            if !found { words.push((scope.clone(), "Used in SSO sessions: ${f.sessions.keys[i]}")) }
+        }
+    }
+    split_scopes(f.option("sso_registration_scopes", "SSO registration scopes", words, .Scopes)?)
+}
+
+priv fn Setup.write(f: Setup) needs { World } fails { Stop } { if f.name is .Some(n) { update_config(expand_user(config_path()), quoted_section("sso-session", n), f.held)? } }
+
+pub fn configure_sso_session(root: Table, top: Top) -> u8 needs { World } fails { Stop } {
+    let f = Setup.open(root, top)?
+    let name = f.session(true)? ?? ""
+    let _ = f.url()?
+    let _ = f.region()?
+    let _ = f.scopes()?
+    f.write()?
+    print("\nCompleted configuring SSO session: $name\nRun the following to login and refresh access token for this session:\n\naws sso login --sso-session $name\n")
+    0
+}
+
+/// All rows of an answer that comes in pages, or `None` when the token is no good for it.
+priv fn all_rows(mut c: Client, name: str, ask: Dict, key: str) -> Option<Vec<V>> needs { World } fails { Stop } {
+    let out: Vec<V> = []
+    let next = ask.clone()
+    loop {
+        match c.ask(c.op_named(name), .Map(next.clone()), .None)? {
+            .Ok(v) => {
+                if v.copy_of(key) is .List(l) { for x in l { out.push(x.clone()) } }
+                let more = v.str_of("nextToken")
+                if more == "" { return .Some(out) }
+                next.set("nextToken", text_of(more))
+            }
+            .Err(f) => if f.code == "UnauthorizedException" { return .None } else { fail refused_call(f.line(name)) }
+        }
+    }
+}
+
+priv fn account_line(a: V) -> str {
+    let id = a.str_of("accountId")
+    let known: Vec<str> = []
+    for key in ["accountName", "emailAddress"] { if a.get(key).is_some() { known.push(a.str_of(key)) } }
+    if known.len() == 0 { id } else { "${std.text.join(known, ", ")} ($id)" }
+}
+
+/// Asks for an account and a role in it, and puts them into `kept` as they are known. Both, or `None`.
+priv fn Setup.role(mut f: Setup, mut c: Client, token: V, mut kept: Dict) -> Option<(str, str)> needs { World } fails { Stop } {
+    let ask = Dict.new()
+    ask.push("accessToken", token.copy_of("accessToken"))
+    let .Some(accounts) = all_rows(mut c, "ListAccounts", ask, "accountList")? else { return .None }
+    if accounts.len() == 0 { fail general("No AWS accounts are available to you.") }
+    let which: u64 = 0
+    if accounts.len() == 1 { print("The only AWS account available to you is: ${accounts[0].str_of("accountId")}\n") } else {
+        print("There are ${accounts.len()} AWS accounts available to you.\n")
+        let lines: Vec<str> = []
+        for a in accounts { lines.push(account_line(a)) }
+        which = f.typist.pick(lines)?
+    }
+    let account = accounts[which].str_of("accountId")
+    print("Using the account ID $account\n")
+    kept.set("sso_account_id", text_of(account))
+    ask.push("accountId", text_of(account))
+    let .Some(roles) = all_rows(mut c, "ListAccountRoles", ask, "roleList")? else { return .None }
+    if roles.len() == 0 { fail general("No roles are available for the account $account") }
+    which = 0
+    if roles.len() == 1 { print("The only role available to you is: ${roles[0].str_of("roleName")}\n") } else {
+        print("There are ${roles.len()} roles available to you.\n")
+        let lines: Vec<str> = []
+        for r in roles { lines.push(r.str_of("roleName")) }
+        which = f.typist.pick(lines)?
+    }
+    let role = roles[which].str_of("roleName")
+    print("Using the role name \"$role\"\n")
+    kept.set("sso_role_name", text_of(role))
+    .Some((account, role))
+}
+
+pub fn configure_sso(root: Table, a: Asks, mut top: Top) -> u8 needs { World } fails { Stop } {
+    let f = Setup.open(root, top)?
+    let asked = top.s.asked_profile()
+    let own = match top.s.profiles.copy_of(asked ?? "default") { .Map(d) => d.clone(), _ => Dict.new() }
+    // The profile may not be there yet, and nothing of it is needed to log in.
+    top.s.profile = .Some("default")
+    if !top.s.profiles.has("default") { top.s.profiles.push("default", .Map(Dict.new())) }
+    if own.has("sso_session") { f.name_it(str_in(own, "sso_session")) }
+    let kept = Dict.new()
+    let known = f.sessions.clone()
+    let name = f.session(false)?
+    let anew = false
+    let portal = if name is .Some(n) && known.has(n) { kept.push("sso_session", text_of(n)); session_portal(top.s, n)? } else {
+        if name is .Some(n) { kept.push("sso_session", text_of(n)); anew = true } else { print("\u{1b}[1mWARNING: Configuring using legacy format (e.g. without an SSO session).\nConsider re-running \"configure sso\" command and providing a session name.\n\u{1b}[0m") }
+        for key in ["sso_start_url", "sso_region"] { if own.has(key) { f.held.set(key, own.copy_of(key)) } }
+        let url = f.url()?
+        let place = f.region()?
+        Portal { url, place, session: name.clone(), scopes: if anew { .Some(f.scopes()?) } else { .None } }
+    }
+    if name.is_none() { for i in 0..f.held.len() { kept.set(f.held.keys[i], f.held.values[i].clone()) } }
+    let token = log_in(portal, top, !a.is("no_browser"), a.is("use_device_code"), anew)?
+    let c = inner("sso", top.s, top.g, .Some(portal.place.clone()), false, Lender.none())?
+    let found = f.role(mut c, token, mut kept)?
+    if found.is_none() { print("Unable to list AWS accounts and/or roles. Skipping configuring AWS credential provider for profile.\n") }
+
+    for one in [("region", "Default client Region", ""), ("output", "CLI default output format (json if not specified)", "json text table yaml yaml-stream")] {
+        let now = str_in(own, one.0)
+        let said = f.typist.ask(Question { prompt: "${one.1} [${if own.has(one.0) { now.clone() } else { "None" }}]: ", words: if one.2 == "" { [] } else { bare(one.2.split(" ")) } })?
+        let v = if said == "" { now } else { said }
+        if v != "" { kept.set(one.0, text_of(v)) }
+    }
+    let profile = asked ?? ""
+    if profile == "" {
+        let usual: str = match found { .Some(r) => "${r.1}-${r.0}", .None => "" }
+        profile = f.typist.ask(Question { prompt: "Profile name [${if usual == "" { "None" } else { usual.clone() }}]: ", check: .Needed, usual: usual != "" })?
+        if profile == "" { profile = usual }
+    }
+    if kept.len() > 0 { update_config(expand_user(config_path()), section_of(profile), kept)? }
+    f.write()?
+    print(if found.is_none() { "Successfully configured SSO for profile: $profile\n" }
+        else if std.text.lower(profile) == "default" { "The AWS CLI is now configured to use the default profile.\nRun the following command to verify your configuration:\n\naws sts get-caller-identity\n" }
+        else { "To use this profile, specify the profile name using --profile, as shown:\n\naws sts get-caller-identity --profile $profile\n" })
+    0
+}
+
+priv fn str_in(d: Dict, key: str) -> str { match d.copy_of(key) { .Null => "", v => py_str(v) } }

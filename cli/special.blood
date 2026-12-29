@@ -1,0 +1,562 @@
+/// The arguments that the reference makes by hand, and what they do.
+namespace aws
+
+priv fn is_unset(v: V) -> bool { v is .File(p) && p == "" }
+
+/// Sets `path` of the object `key` of `d`, which it makes when there is none.
+priv fn put_in(mut d: Dict, key: str, inner: str, move v: V) {
+    let held = match d.copy_of(key) { .Map(m) => m.clone(), _ => Dict.new() }
+    held.set(inner, move v)
+    d.set(key, .Map(held))
+}
+
+/// The same in the first of a list.
+priv fn put_first(mut d: Dict, key: str, inner: str, move v: V, start: Dict) {
+    let items: Vec<V> = match d.copy_of(key) { .List(l) => l.clone(), _ => [.Map(start.clone())] }
+    let held = if items.len() == 0 { start.clone() } else { match items[0] { .Map(m) => m.clone(), _ => Dict.new() } }
+    held.set(inner, move v)
+    if items.len() == 0 { items.push(.Map(held)) } else { items[0] = .Map(held) }
+    d.set(key, .List(items))
+}
+
+priv fn merge_in(mut d: Dict, key: str, v: V) {
+    let held = match d.copy_of(key) { .Map(m) => m.clone(), _ => Dict.new() }
+    if v is .Map(more) { for i in 0..more.len() { held.set(more.keys[i], more.values[i].clone()) } }
+    d.set(key, .Map(held))
+}
+
+priv fn int_of(text: str) -> V fails { Stop } {
+    match py_int(text) { .Some(n) => .Num(n), .None => fail general("invalid literal for int() with base 10: ${py_repr(text)}") }
+}
+
+priv fn float_of(text: str) -> V fails { Stop } {
+    match py_parse_float(text) { .Some(f) => .Float(f), .None => fail general("could not convert string to float: ${py_repr(text)}") }
+}
+
+/// `Decimal(text)`: a number is said as it was given.
+priv fn decimal_of(text: str) -> V fails { Stop } {
+    let t = text.trim()
+    let i: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
+    let digits: str = ""
+    let after: i64 = 0
+    let dot = false
+    while i < t.len() && (is_digit(t.byte(i)) || t.byte(i) == '.' && !dot) { if t.byte(i) == '.' { dot = true } else { std.text.push_byte(mut digits, t.byte(i)); if dot { after += 1 } }; i += 1 }
+    let bad = general("[<class 'decimal.ConversionSyntax'>]")
+    if digits == "" { if py_parse_float(text) is .Some(f) { return .Float(f) }; fail bad }
+    let power: i64 = 0
+    if i < t.len() && (t.byte(i) == 'e' || t.byte(i) == 'E') { power = match py_int(t[i + 1..]) { .Some(n) => std.num.parse_i64(n) ?? 0, .None => fail bad } } else if i < t.len() { fail bad }
+    let cut: u64 = 0
+    while cut + 1 < digits.len() && digits.byte(cut) == '0' { cut += 1 }
+    digits = "${digits[cut..]}"
+    let sign = if t.starts_with("-") { "-" } else { "" }
+    // `to-scientific-string` of the decimal arithmetic specification.
+    let exp = power - after
+    let far = exp + digits.len().to_i64() - 1
+    if exp <= 0 && far >= -6 {
+        if exp == 0 { return .Num("$sign$digits") }
+        let point = digits.len().to_i64() + exp
+        if point > 0 { return .Num("$sign${digits[..point.to_u64()]}.${digits[point.to_u64()..]}") }
+        return .Num("${sign}0.${std.text.repeat("0", (0 - point).to_u64())}$digits")
+    }
+    let tail = if digits.len() > 1 { ".${digits[1..]}" } else { "" }
+    .Num("$sign${digits[..1]}${tail}E${if far >= 0 { "+" } else { "" }}$far")
+}
+
+/// Whether `zipfile` would open it.
+pub fn check_zip(v: V) needs {} fails { Stop } {
+    let b: Vec<u8> = match v { .Bytes(b) => b.clone(), .Str(s) => std.bytes.of_str(s), _ => [] }
+    let bad = bad_params("--zip-file must be a zip file with the fileb:// prefix.\nExample usage:  --zip-file fileb://path/to/file.zip")
+    if b.len() < 22 { fail bad }
+    let at = b.len() - 22
+    loop {
+        if b[at] == 0x50 && b[at + 1] == 0x4b && b[at + 2] == 5 && b[at + 3] == 6 { break }
+        if at == 0 || b.len() - at > 65557 { fail bad }
+        at -= 1
+    }
+    let size = std.bytes.load_u32_le(b, at + 12).to_u64()
+    if size > at { fail bad }
+    if size > 0 { let from = at - size; if !(b[from] == 0x50 && b[from + 1] == 0x4b && b[from + 2] == 1 && b[from + 3] == 2) { fail bad } }
+}
+
+priv fn writable_path(path: str) -> str needs { Vars, std.sys.Fs } fails { Stop } {
+    let out = expand_path(path)
+    let cut: u64 = 0
+    for i in 0..out.len() { if out.byte(i) == '/' { cut = i + 1 } }
+    let dir = if cut == 0 { "." } else { "${out[..cut]}" }
+    if !(std.sys.Fs.exists(dir) ?? false) { fail bad_params("Unable to write to file: $out") }
+    out
+}
+
+priv fn unique(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let b = std.sys.Random.bytes(4) ?? [1, 2, 3, 4]
+    "$prefix-${std.sys.Clock.wall().ns / 1000000000}-${std.bytes.load_u32_le(b, 0) % 1000000 + 1}"
+}
+
+priv fn distribution() -> V needs { std.sys.Clock, std.sys.Random } {
+    let text = "{\"CallerReference\": \"${unique("cli")}\", \"Origins\": {\"Quantity\": 0, \"Items\": []}, \"DefaultCacheBehavior\": {\"TargetOriginId\": \"placeholder\", \"ForwardedValues\": {\"QueryString\": false, \"Cookies\": {\"Forward\": \"none\"}}, \"TrustedSigners\": {\"Enabled\": false, \"Quantity\": 0}, \"ViewerProtocolPolicy\": \"allow-all\", \"MinTTL\": 0}, \"Enabled\": true, \"Comment\": \"\"}"
+    try { parse_json(text)? } catch { _ => .Null }
+}
+
+pub fn special_argument(t: Table, op: Op, a: Arg, command: str, name: str, value: V, all: Dict, mut made: Made) needs { World } fails { Stop } {
+    let option = t.str(a.option)
+    let own = t.str(a.name)
+    let kind = t.str(a.kind - 16)
+    let text = match value { .Str(s) => s.clone(), .Null => "", v => py_str(v) }
+    match kind {
+        "PositiveBooleanArgument" => {
+            if is_unset(value) { return }
+            let on = Dict.new()
+            on.push("Value", .Bool(true))
+            made.params.set(t.str(a.serialized), if value.is_null() { .Map(on) } else { unpack(t, option, a.model - 1, command, name, value)? })
+            return
+        }
+        "NegativeBooleanParameter" => {
+            if is_unset(value) || !value.truthy() { return }
+            let off = Dict.new()
+            off.push("Value", .Bool(false))
+            made.params.set(t.str(a.serialized), .Map(off))
+            return
+        }
+        "NoAssociatePublicIpAddressArgument" => { if value is .Bool(false) { put_first(mut made.params, "NetworkInterfaces", "AssociatePublicIpAddress", .Bool(false), first_card()) }; return }
+        "InjectingArgument" => { put_in(mut made.params, t.str(a.serialized), t.field_str(a.extra, "original_member_name"), value.clone()); return }
+        "FileArgument" | "StatefulArgument" | "QueryOutFileArgument" => {
+            if value.is_null() { return }
+            let kept = Dict.new()
+            kept.push("at", .Str(if kind == "StatefulArgument" { text } else { writable_path(text)? }))
+            kept.push("query", .Str(if a.extra == 0 { "" } else { t.field_str(a.extra, "query") }))
+            made.notes.set(own, .Map(kept))
+            return
+        }
+        _ => {}
+    }
+    if value.is_null() { return }
+    match kind {
+        "FlattenedArgument" => flattened(t, a, text, mut made)?
+        "PutMetricArgument" => {
+            let none = Dict.new()
+            let (key, v): (str, V) = match own {
+                "metric-name" => ("MetricName", .Str(text))
+                "unit" => ("Unit", .Str(text))
+                "timestamp" => ("Timestamp", .Str(text))
+                "value" => ("Value", decimal_of(text)?)
+                "storage-resolution" => ("StorageResolution", int_of(text)?)
+                "dimensions" => {
+                    let out: Vec<V> = []
+                    for p in pairs_of(text)? { let d = Dict.new(); d.push("Name", text_of(p.0)); d.push("Value", text_of(p.1)); out.push(.Map(d)) }
+                    ("Dimensions", .List(out))
+                }
+                _ => { let d = Dict.new(); for p in pairs_of(text)? { d.set(p.0, decimal_of(p.1)?) }; ("StatisticValues", .Map(d)) }
+            }
+            put_first(mut made.params, "MetricData", key, move v, none)
+        }
+        "ProtocolArgument" => {
+            if text == "" { return }
+            let said = text.clone()
+            match py_int(text) {
+                .Some(n) => { let i = std.num.parse_i64(n) ?? 1000; if (i < 0 || i > 255) && i != -1 { fail bad_params("protocol numbers must be in the range 0-255 or -1 to specify all protocols") } }
+                .None => match text {
+                    "tcp" | "udp" | "icmp" => {}
+                    "all" => said = "-1"
+                    _ => fail bad_params("protocol parameter should be one of: tcp|udp|icmp|all or any valid protocol number.")
+                }
+            }
+            put_first(mut made.params, "IpPermissions", "IpProtocol", .Str(said), Dict.new())
+        }
+        "PortArgument" => {
+            if text == "" { return }
+            let cut = text.find("-") ?? text.len()
+            let (from, to) = if text == "-1" || text == "all" { ("-1", "-1") } else if cut < text.len() { ("${text[..cut]}", "${text[cut + 1..]}") } else { (text.clone(), text.clone()) }
+            let bad = bad_params("port parameter should be of the form <from[-to]> (e.g. 22 or 22-25)")
+            put_first(mut made.params, "IpPermissions", "FromPort", match py_int(from) { .Some(n) => .Num(n), .None => fail bad.clone() }, Dict.new())
+            put_first(mut made.params, "IpPermissions", "ToPort", match py_int(to) { .Some(n) => .Num(n), .None => fail bad }, Dict.new())
+        }
+        "CidrArgument" => { if text != "" { let d = Dict.new(); d.push("CidrIp", .Str(text)); put_first(mut made.params, "IpPermissions", "IpRanges", .List([.Map(d)]), Dict.new()) } }
+        "SourceGroupArgument" => { if text != "" { group_pair(mut made.params, if text.starts_with("sg-") { "GroupId" } else { "GroupName" }, text) } }
+        "GroupOwnerArgument" => { if text != "" { group_pair(mut made.params, "UserId", text) } }
+        "BundleArgument" => {
+            if text == "" { return }
+            let store = match made.params.copy_of("Storage") { .Map(m) => m.clone(), _ => Dict.new() }
+            put_in(mut store, "S3", t.field_str(a.extra, "storage_param"), .Str(text))
+            made.params.set("Storage", .Map(store))
+        }
+        "CountArgument" => {
+            // What the reference says, for it lacks an import.
+            let bad = general("name 'ParamValidationError' is not defined")
+            let ends = text.split(":")
+            if ends.len() > 2 { fail bad }
+            made.params.set("MinCount", match py_int(ends[0]) { .Some(n) => .Num(n), .None => fail bad.clone() })
+            made.params.set("MaxCount", match py_int(ends[ends.len() - 1]) { .Some(n) => .Num(n), .None => fail bad })
+        }
+        "SecondaryPrivateIpAddressesArgument" => {
+            let .List(items) = value else { return }
+            if items.len() == 0 { return }
+            let out: Vec<V> = []
+            for x in items { let d = Dict.new(); d.push("PrivateIpAddress", x.clone()); d.push("Primary", .Bool(false)); out.push(.Map(d)) }
+            let had = match made.params.copy_of("NetworkInterfaces") { .List(l) => l.len() > 0 && l[0].get("PrivateIpAddresses").is_some(), _ => false }
+            if !had { put_first(mut made.params, "NetworkInterfaces", "PrivateIpAddresses", .List(out), first_card()) }
+        }
+        "SecondaryPrivateIpAddressCountArgument" => { if value.truthy() && text != "0" { put_first(mut made.params, "NetworkInterfaces", "SecondaryPrivateIpAddressCount", value.clone(), first_card()) } }
+        "AssociatePublicIpAddressArgument" => { if value is .Bool(true) { put_first(mut made.params, "NetworkInterfaces", "AssociatePublicIpAddress", .Bool(true), first_card()) } }
+        "ZipFileArgument" => { check_zip(value)?; put_in(mut made.params, t.field_str(a.extra, "param_to_replace"), "ZipFile", value.clone()) }
+        "ReplacedZipFileArgument" => {
+            let v = unpack(t, option, a.model - 1, command, name, value)?
+            if v.get("ZipFile").is_some() { fail bad_params("ZipFile cannot be provided as part of the $option argument.  Please use the '--zip-file' option instead to specify a zip file.") }
+            merge_in(mut made.params, t.field_str(a.extra, "param_to_replace"), v)
+        }
+        "OriginalArgument" => {
+            let v = unpack(t, option, a.model - 1, command, name, value)?
+            let message = t.field_str(a.extra, "error_message")
+            if message != "" && v.get(t.field_str(a.extra, "original_member_name")).is_some() { fail bad_params(message) }
+            merge_in(mut made.params, t.str(a.serialized), v)
+        }
+        "_NestedBlobArgumentParamOverwrite" => put_in(mut made.params, t.field_str(a.extra, "param_to_overwrite"), t.field_str(a.extra, "source_arg_blob_member"), value.clone())
+        "AddressesArgument" => { if value.truthy() { put_in(mut made.params, "Destination", t.field_str(a.extra, "json_key"), value.clone()) } }
+        "BodyArgument" => {
+            if text == "" { return }
+            let key = t.field_str(a.extra, "json_key")
+            let message = match made.params.copy_of("Message") { .Map(m) => m.clone(), _ => { let d = Dict.new(); d.push("Subject", .Map(Dict.new())); d.push("Body", .Map(Dict.new())); d } }
+            let data = Dict.new()
+            data.push("Data", .Str(text))
+            if key == "Subject" { message.set("Subject", .Map(data)) } else { put_in(mut message, "Body", key, .Map(data)) }
+            made.params.set("Message", .Map(message))
+        }
+        "ConfigurationRecorderArgument" => merge_in(mut made.params, "ConfigurationRecorder", unpack(t, option, a.model - 1, command, name, value)?)
+        "RecordingGroupArgument" => put_in(mut made.params, "ConfigurationRecorder", "recordingGroup", unpack(t, option, a.model - 1, command, name, value)?)
+        "S3LocationArgument" => {
+            let v = unpack(t, option, a.model - 1, command, name, value)?
+            let place = Dict.new()
+            for k in ["bucket", "key", "bundleType"] {
+                if !v.copy_of(k).truthy() { fail bad_params("--s3-location must specify bucket, key and bundleType.") }
+                place.push(k, v.copy_of(k))
+            }
+            for k in ["eTag", "version"] { if v.get(k).is_some() { place.push(k, v.copy_of(k)) } }
+            revision(mut made.params, "S3", "s3Location", place)
+        }
+        "GitHubLocationArgument" => {
+            let v = unpack(t, option, a.model - 1, command, name, value)?
+            let place = Dict.new()
+            for k in ["repository", "commitId"] {
+                if !v.copy_of(k).truthy() { fail bad_params("--github-location must specify repository and commitId.") }
+                place.push(k, v.copy_of(k))
+            }
+            revision(mut made.params, "GitHub", "gitHubLocation", place)
+        }
+        "TagsArgument" => {
+            let out: Vec<V> = []
+            if value is .List(items) { for x in items { let s = py_str(x); let cut = s.find("=") ?? s.len(); let d = Dict.new(); d.push("Key", .Str("${s[..cut]}")); d.push("Value", .Str(if cut < s.len() { "${s[cut + 1..]}" } else { "" })); out.push(.Map(d)) } }
+            made.params.set("Tags", .List(out))
+        }
+        "CreatedBefore" => made.params.set("CreatedBefore", value.clone())
+        "CreatedAfter" => made.params.set("CreatedAfter", value.clone())
+        "ClusterStatesArgument" | "ActiveStateArgument" | "TerminatedStateArgument" | "FailedStateArgument" => {
+            if value is .Bool(false) { return }
+            if made.params.copy_of("ClusterStates").truthy() { fail bad_params("aws: error: You can specify only one of the cluster state filters: --cluster-states, --active, --terminated, --failed.") }
+            made.params.set("ClusterStates", match kind {
+                "ActiveStateArgument" => .List([.Str("STARTING"), .Str("BOOTSTRAPPING"), .Str("RUNNING"), .Str("WAITING"), .Str("TERMINATING")])
+                "TerminatedStateArgument" => .List([.Str("TERMINATED")])
+                "FailedStateArgument" => .List([.Str("TERMINATED_WITH_ERRORS")])
+                _ => value.clone()
+            })
+        }
+        "PathsArgument" => {
+            let paths = Dict.new()
+            paths.push("Quantity", whole(match value { .List(l) => l.len(), _ => 0 }))
+            paths.push("Items", value.clone())
+            let batch = Dict.new()
+            batch.push("CallerReference", .Str(unique("cli")))
+            batch.push("Paths", .Map(paths))
+            made.params.set("InvalidationBatch", .Map(batch))
+        }
+        "OriginDomainName" => {
+            if !made.params.has("DistributionConfig") { made.params.push("DistributionConfig", distribution()) }
+            let id = unique(text)
+            let item = Dict.new()
+            item.push("Id", .Str(id.clone()))
+            item.push("DomainName", .Str(text.clone()))
+            item.push("OriginPath", .Str(""))
+            let how = Dict.new()
+            if text.ends_with(".s3.amazonaws.com") { how.push("OriginAccessIdentity", .Str("")); item.push("S3OriginConfig", .Map(how)) }
+            else { how.push("HTTPPort", whole(80)); how.push("HTTPSPort", whole(443)); how.push("OriginProtocolPolicy", .Str("http-only")); item.push("CustomOriginConfig", .Map(how)) }
+            let origins = Dict.new()
+            origins.push("Quantity", whole(1))
+            origins.push("Items", .List([.Map(item)]))
+            let config = match made.params.copy_of("DistributionConfig") { .Map(m) => m.clone(), _ => Dict.new() }
+            config.set("Origins", .Map(origins))
+            put_in(mut config, "DefaultCacheBehavior", "TargetOriginId", .Str(id))
+            made.params.set("DistributionConfig", .Map(config))
+        }
+        "CreateDefaultRootObject" => {
+            if !made.params.has("DistributionConfig") { made.params.push("DistributionConfig", distribution()) }
+            put_in(mut made.params, "DistributionConfig", "DefaultRootObject", .Str(text))
+        }
+        "UpdateDefaultRootObject" => made.notes.set("root object", .Str(text))
+        "PipelineDefinitionArgument" => {
+            let d = parsed_definition(text)?
+            made.params.set("pipelineObjects", pipeline_objects(d)?)
+            if !made.params.has("parameterObjects") && d.get("parameters").is_some() { made.params.push("parameterObjects", pipeline_parameters(d)?) }
+            if !made.params.has("parameterValues") && d.get("values").is_some() { made.params.push("parameterValues", pipeline_values(d)) }
+        }
+        "ParameterObjectsArgument" => { let d = parsed_definition(text)?; made.params.set("parameterObjects", if d.get("parameters").is_some() { pipeline_parameters(d)? } else { .Null }) }
+        "ParameterValuesArgument" | "ParameterValuesInlineArgument" => {
+            if !made.params.copy_of("parameterValues").is_null() { fail bad_params("Only parameter-values or parameter-values-uri is allowed") }
+            if kind == "ParameterValuesArgument" { let d = parsed_definition(text)?; made.params.set("parameterValues", if d.get("values").is_some() { pipeline_values(d) } else { .Null }); return }
+            let given = Dict.new()
+            if value is .List(items) {
+                for x in items {
+                    let s = py_str(x)
+                    let cut = s.find("=") ?? s.len()
+                    if cut == s.len() { fail bad_params("Error in parameter: Invalid inline parameter format: $s\n") }
+                    add_value(mut given, "${s[..cut]}", .Str("${s[cut + 1..]}"))
+                }
+            }
+            let d = Dict.new()
+            d.push("values", .Map(given))
+            made.params.set("parameterValues", pipeline_values(.Map(d)))
+        }
+        _ => fail unsupported("The argument $option of $command $name")
+    }
+}
+
+priv fn first_card() -> Dict { let d = Dict.new(); d.push("DeviceIndex", whole(0)); d }
+
+priv fn group_pair(mut params: Dict, key: str, text: str) {
+    let had: Vec<V> = match params.copy_of("IpPermissions") { .List(l) => if l.len() > 0 { match l[0].copy_of("UserIdGroupPairs") { .List(p) => p.clone(), _ => [] } } else { [] }, _ => [] }
+    let pair = if had.len() > 0 { match had[0] { .Map(m) => m.clone(), _ => Dict.new() } } else { Dict.new() }
+    pair.set(key, text_of(text))
+    put_first(mut params, "IpPermissions", "UserIdGroupPairs", .List([.Map(pair)]), Dict.new())
+}
+
+priv fn revision(mut params: Dict, kind: str, key: str, place: Dict) {
+    let out = Dict.new()
+    out.push("revisionType", text_of(kind))
+    out.push(key, .Map(place.clone()))
+    params.set("revision", .Map(out))
+}
+
+/// `k=v,k=v`, where quotes keep a comma.
+priv fn pairs_of(text: str) -> Vec<(str, str)> fails { Stop } {
+    let parts: Vec<str> = []
+    if !text.contains("\"") && !text.contains("'") { for p in text.split(",") { parts.push(p.clone()) } } else {
+        let now: Vec<u8> = []
+        let quote: u8 = 0
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if quote != 0 { if b == quote { quote = 0 } else { now.push(b) }; continue }
+            if b == '"' || b == '\'' { quote = b; continue }
+            if b == ',' { parts.push(std.text.from_utf8_lossy(now)); now = []; continue }
+            now.push(b)
+        }
+        parts.push(std.text.from_utf8_lossy(now))
+    }
+    let out: Vec<(str, str)> = []
+    for p in parts {
+        let ends = p.split("=")
+        if ends.len() < 2 { fail general("not enough values to unpack (expected 2, got 1)") }
+        if ends.len() > 2 { fail general("too many values to unpack (expected 2)") }
+        out.push((ends[0].clone(), ends[1].clone()))
+    }
+    out
+}
+
+priv fn flattened(t: Table, a: Arg, text: str, mut made: Made) fails { Stop } {
+    let into = t.field_str(a.extra, "into")
+    let key = t.field_str(a.extra, "property")
+    let v: V = match t.field_str(a.extra, "type") {
+        "boolean" => .Bool(std.text.lower(text) != "false")
+        "integer" | "long" => int_of(text)?
+        "float" | "double" => float_of(text)?
+        _ => text_of(text)
+    }
+    if !t.field_is(a.extra, "hydrates") {
+        if t.field_is(a.extra, "listed") { put_first(mut made.params, into, key, move v, Dict.new()) } else { put_in(mut made.params, into, key, move v) }
+        return
+    }
+    let field = match made.params.copy_of("IndexField") { .Map(m) => m.clone(), _ => Dict.new() }
+    if !field.has("IndexFieldType") { fail bad_params("You must pass the --type option.") }
+    let kind: str = ""
+    for part in py_str(field.copy_of("IndexFieldType")).split("-") { if part != "" { kind.push("${std.text.upper(part[..1])}${std.text.lower(part[1..])}") } }
+    if kind == "Latlon" { kind = "LatLon" }
+    let dot = key.find(".") ?? 0
+    let last = "${key[dot + 1..]}"
+    if last == "DefaultValue" { v = match kind { "Int" | "IntArray" => int_of(text)?, "Double" | "DoubleArray" => float_of(text)?, _ => text_of(text) } }
+    put_in(mut field, "${kind}Options", last, move v)
+    made.params.set("IndexField", .Map(field))
+}
+
+// Data Pipeline's own way to write a pipeline.
+priv fn parsed_definition(text: str) -> V fails { Stop } { try { parse_json(text)? } catch { BadJson { message } => fail general(message) } }
+
+priv fn definition_field(key: str, v: V) -> V {
+    let d = Dict.new()
+    d.push("key", text_of(key))
+    if v is .Map(m) && m.len() == 1 && m.keys[0] == "ref" { d.push("refValue", m.values[0].clone()) } else { d.push("stringValue", v.clone()) }
+    .Map(d)
+}
+
+priv fn definition_fields(own: Dict) -> V {
+    let order: Vec<u64> = []
+    for i in 0..own.len() { order.push(i) }
+    order.sort_by { a, b => own.keys[a].cmp(own.keys[b]) }
+    let out: Vec<V> = []
+    for i in order { match own.values[i] { .List(l) => { for x in l { out.push(definition_field(own.keys[i], x)) } }, v => out.push(definition_field(own.keys[i], v)) } }
+    .List(out)
+}
+
+priv fn pipeline_objects(d: V) -> V fails { Stop } {
+    let .List(items) = d.copy_of("objects") else { fail bad_params("Error in pipeline definition: Missing \"objects\" key\n") }
+    let out: Vec<V> = []
+    for x in items {
+        let own = match x { .Map(m) => m.clone(), _ => Dict.new() }
+        let .Some(id) = own.take("id") else { fail bad_params("Error in pipeline definition: Missing \"id\" key of element: ${json_text(x, Style {})}\n") }
+        let o = Dict.new()
+        o.push("id", id.clone())
+        o.push("name", match own.take("name") { .Some(n) => n.clone(), .None => id.clone() })
+        o.push("fields", definition_fields(own))
+        out.push(.Map(o))
+    }
+    .List(out)
+}
+
+priv fn pipeline_parameters(d: V) -> V fails { Stop } {
+    let out: Vec<V> = []
+    if d.copy_of("parameters") is .List(items) {
+        for x in items {
+            let own = match x { .Map(m) => m.clone(), _ => Dict.new() }
+            let .Some(id) = own.take("id") else { fail bad_params("Error in pipeline definition: Missing \"id\" key of parameter: ${json_text(x, Style {})}\n") }
+            let o = Dict.new()
+            o.push("id", id.clone())
+            o.push("attributes", definition_fields(own))
+            out.push(.Map(o))
+        }
+    }
+    .List(out)
+}
+
+priv fn pipeline_values(d: V) -> V {
+    let out: Vec<V> = []
+    if d.copy_of("values") is .Map(all) {
+        for i in 0..all.len() {
+            let each: Vec<V> = match all.values[i] { .List(l) => l.clone(), v => [v.clone()] }
+            for v in each { let o = Dict.new(); o.push("id", text_of(all.keys[i])); o.push("stringValue", v.clone()); out.push(.Map(o)) }
+        }
+    }
+    .List(out)
+}
+
+priv fn add_value(mut d: Dict, key: str, move v: V) {
+    match d.copy_of(key) {
+        .Null => if d.has(key) { d.set(key, .List([.Null, move v])) } else { d.push(key, move v) }
+        .List(l) => { let more = l.clone(); more.push(move v); d.set(key, .List(more)) }
+        old => { let was = old.clone(); d.set(key, .List([was, move v])) }
+    }
+}
+
+priv fn definition_of(v: V) -> V {
+    let d = match v { .Map(m) => m.clone(), _ => { return v.clone() } }
+    if d.take("pipelineObjects") is .Some(l) {
+        let out: Vec<V> = []
+        if l is .List(items) { for x in items {
+            let o = Dict.new()
+            o.push("id", x.copy_of("id"))
+            o.push("name", x.copy_of("name"))
+            if x.copy_of("fields") is .List(fields) { for f in fields {
+                let r = Dict.new()
+                r.push("ref", f.copy_of("refValue"))
+                add_value(mut o, f.str_of("key"), if f.get("stringValue").is_some() { f.copy_of("stringValue") } else { .Map(r) })
+            } }
+            out.push(.Map(o))
+        } }
+        d.set("objects", .List(out))
+    }
+    if d.take("parameterObjects") is .Some(l) {
+        let out: Vec<V> = []
+        if l is .List(items) { for x in items {
+            let o = Dict.new()
+            o.push("id", x.copy_of("id"))
+            if x.copy_of("attributes") is .List(all) { for f in all { add_value(mut o, f.str_of("key"), f.copy_of("stringValue")) } }
+            out.push(.Map(o))
+        } }
+        d.set("parameters", .List(out))
+    }
+    if d.take("parameterValues") is .Some(l) {
+        let o = Dict.new()
+        if l is .List(items) { for x in items { add_value(mut o, x.str_of("id"), x.copy_of("stringValue")) } }
+        d.set("values", .Map(o))
+    }
+    .Map(d)
+}
+
+/// `validate_mutually_exclusive`, by the groups of the tables.
+pub fn check_exclusive(all: V, values: Dict) fails { Stop } {
+    let .List(rules) = all else { return }
+    for rule in rules {
+        let .List(groups) = rule else { continue }
+        let now: Option<u64> = .None
+        for i in 0..values.len() {
+            if values.values[i].is_null() { continue }
+            for g in 0..groups.len() {
+                let .List(names) = groups[g] else { continue }
+                let mine = false
+                let said: Vec<str> = []
+                for n in names { let s = py_str(n); if s == values.keys[i] { mine = true }; said.push(s) }
+                if !mine { continue }
+                if now is .Some(k) {
+                    if k != g { let first: Vec<str> = []; if groups[k] is .List(l) { for n in l { first.push(py_str(n)) } }; fail bad_params("The key \"${values.keys[i]}\" cannot be specified when one of the following keys are also specified: ${std.text.join(first, ", ")}") }
+                } else { now = .Some(g) }
+                break
+            }
+        }
+    }
+}
+
+/// Arguments that do not go together.
+pub fn check_together(command: str, name: str, args: Vec<Arg>, t: Table, values: Dict) fails { Stop } {
+    if command != "ec2" { return }
+    match name {
+        "authorize-security-group-ingress" | "authorize-security-group-egress" | "revoke-security-group-ingress" | "revoke-security-group-egress" => if values.copy_of("ip_permissions").truthy() {
+            for k in ["protocol", "port", "cidr", "source_group", "group_owner"] { if values.copy_of(k).truthy() { fail bad_params("The --$k option is not compatible with the --ip-permissions option ") } }
+        }
+        "bundle-instance" => if values.copy_of("storage").truthy() {
+            for k in ["bucket", "prefix", "owner_akid", "owner_sak", "policy"] { if values.copy_of(k).truthy() { fail bad_params("Mixing the --storage option with the simple, scalar options is not recommended.") } }
+        }
+        "run-instances" => if values.copy_of("network_interfaces").truthy() {
+            for k in ["secondary_private_ip_addresses", "secondary_private_ip_address_count", "associate_public_ip_address"] { if values.copy_of(k).truthy() { fail bad_params("Mixing the --network-interfaces option with the simple, scalar options is not supported.") } }
+        }
+        _ => {}
+    }
+    for a in args {
+        if !t.is_class(a, "PositiveBooleanArgument") { continue }
+        let own = t.str(a.py_name)
+        if !is_unset(values.copy_of(own)) && !is_unset(values.copy_of("no_$own")) { fail bad_params("Cannot specify both the \"--${t.str(a.name)}\" option and the \"--no-${t.str(a.name)}\" option.") }
+    }
+}
+
+/// The `after-call` handlers of those arguments.
+pub fn after_command(command: str, name: str, move v: V, made: Made) -> V needs { World } fails { Stop } {
+    if command == "datapipeline" && name == "get-pipeline-definition" { return definition_of(v) }
+    if command == "iam" && name == "create-virtual-mfa-device" {
+        let method = made.notes.copy_of("bootstrap-method").str_of("at")
+        let device = match v.copy_of("VirtualMFADevice") { .Map(m) => m.clone(), _ => { return v } }
+        if device.copy_of(method) is .Str(s) {
+            let path = made.notes.copy_of("outfile").str_of("at")
+            write_plain(path, lenient_base64(s) ?? [])?
+            let _ = device.take("QRCodePNG")
+            let _ = device.take("Base32StringSeed")
+            let out = match v { .Map(m) => m.clone(), _ => Dict.new() }
+            out.set("VirtualMFADevice", .Map(device))
+            return .Map(out)
+        }
+        return v
+    }
+    for i in 0..made.notes.len() {
+        let query = made.notes.values[i].str_of("query")
+        if query == "" { continue }
+        let found = try { parse_query(query)?.search(v)? } catch { _ => V.Null }
+        let path = made.notes.values[i].str_of("at")
+        let text = if found.is_null() { "" } else { py_str(found) }
+        try { write_private(path, text)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+    }
+    v
+}
+
+pub fn too_few(command: str) -> Stop { bad_params("usage: aws [options] $command <subcommand> [parameters]\naws: error: too few arguments") }

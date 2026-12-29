@@ -1,0 +1,509 @@
+/// An HTTP answer as the output of an operation, in the order the model has its members.
+namespace aws
+
+pub struct Answer {
+    pub status: u64
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    /// Whether it came before the body of the request was asked for.
+    pub refused: bool = false
+}
+
+pub fn Answer.header(a: Answer, name: str) -> Option<str> {
+    let want = std.text.lower(name)
+    for h in a.headers { if std.text.lower(h.0) == want { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// An error a service answered with.
+pub struct Fault {
+    pub code: str
+    pub message: str
+    /// All that it said, for the few that say more.
+    pub more: V = .Null
+    pub status: u64 = 0
+    pub headers: Vec<(str, str)> = []
+    /// How often it was asked again, when that was as often as is allowed.
+    pub retried: Option<u64> = .None
+}
+
+/// How times are shown: as ISO 8601 or as they came.
+pub struct Reads { pub wire_times: bool = false }
+
+priv fn reason(status: u64) -> str {
+    match status {
+        300 => "Multiple Choices"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        305 => "Use Proxy"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        407 => "Proxy Authentication Required"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Content Too Large"
+        414 => "URI Too Long"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        418 => "I'm a Teapot"
+        421 => "Misdirected Request"
+        422 => "Unprocessable Content"
+        423 => "Locked"
+        424 => "Failed Dependency"
+        425 => "Too Early"
+        426 => "Upgrade Required"
+        428 => "Precondition Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        451 => "Unavailable For Legal Reasons"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        506 => "Variant Also Negotiates"
+        507 => "Insufficient Storage"
+        508 => "Loop Detected"
+        510 => "Not Extended"
+        511 => "Network Authentication Required"
+        _ => ""
+    }
+}
+
+priv fn cannot(what: str) -> Stop { general(what) }
+
+/// What an answer that is not an error holds.
+pub fn read_answer(t: Table, c: Call, a: Answer, reads: Reads) -> V needs { std.sys.Clock } fails { Stop } {
+    if c.op.output == 0 {
+        // Even with no output, one that answers in XML must be XML.
+        if c.protocol == "query" || c.protocol == "ec2" { let _ = dom_of(a.body)? }
+        return .Map(Dict.new())
+    }
+    let at = c.op.output - 1
+    match c.protocol {
+        "query" | "ec2" => {
+            let d = dom_of(a.body)?
+            let r = t.at_ref(at)
+            let start: u64 = 0
+            if r.wrapper != 0 {
+                let found = d.named(0, t.str(r.wrapper))
+                if found.len() == 0 { fail cannot(py_repr(t.str(r.wrapper))) }
+                start = found[0]
+            }
+            let x = XmlReader { reads: Reads { ..reads } }
+            x.structure(t, d, at, [start])?
+        }
+        "json" => json_body(t, at, json_or_message(a.body), reads)?
+        "smithy-rpc-v2-cbor" => {
+            if a.body.len() == 0 { return .Map(Dict.new()) }
+            let cur = Cbor { data: a.body.clone(), reads: Reads { ..reads } }
+            json_shape(t, at, cur.item()?, reads, true)?
+        }
+        _ => rest_answer(t, c, at, a, reads)?
+    }
+}
+
+priv fn dom_of(body: [u8]) -> Dom fails { Stop } {
+    try { parse_dom(body)? } catch { BadXml { message } => fail cannot("Unable to parse response ($message), invalid XML received. Further retries may succeed:\n${py_show(.Bytes(body.to_vec()))}") }
+}
+
+/// JSON, or whatever it is as a message.
+priv fn json_or_message(body: [u8]) -> V {
+    if body.len == 0 { return .Map(Dict.new()) }
+    let text = std.text.from_utf8_lossy(body)
+    try { parse_json(text)? } catch { _ => { let d = Dict.new(); d.push("message", .Str(text)); .Map(d) } }
+}
+
+priv fn json_body(t: Table, at: u64, v: V, reads: Reads) -> V needs { std.sys.Clock } fails { Stop } {
+    if !(v is .Map(_)) && !v.is_null() { fail cannot("'${py_type(v)[8..py_type(v).len() - 2]}' object has no attribute 'get'") }
+    let out = json_shape(t, at, v, reads, false)?
+    if out.is_null() { .Map(Dict.new()) } else { out }
+}
+
+pub fn shown_time(v: V, reads: Reads) -> V needs { std.sys.Clock } fails { Stop } {
+    if reads.wire_times { return v.clone() }
+    let .Some(w) = when_of(v) else { fail cannot("Invalid timestamp \"${py_str(v)}\": Unknown string format: ${py_str(v)}") }
+    .Str(w.iso())
+}
+
+priv fn one_member(t: Table, s: Shape, d: Dict) -> Option<str> fails { Stop } {
+    let n: u64 = 0
+    let tag: str = ""
+    for i in 0..d.len() { if d.keys[i] != "__type" && !d.values[i].is_null() { n += 1; if tag == "" { tag = d.keys[i].clone() } } }
+    if n != 1 { fail cannot("Invalid service response: ${t.str(s.name)} must have one and only one member set.") }
+    for i in s.start..s.start + s.count {
+        let m = t.member(i)
+        let r = t.at_ref(m.to)
+        if t.is(if r.flags & HAS_NAME != 0 { r.name } else { m.name }, tag) { return .None }
+    }
+    .Some(tag)
+}
+
+priv fn unknown_member(tag: str) -> V {
+    let inner = Dict.new()
+    inner.push("name", text_of(tag))
+    let out = Dict.new()
+    out.push("SDK_UNKNOWN_MEMBER", .Map(inner))
+    .Map(out)
+}
+
+/// A value of JSON or CBOR as its shape has it.
+pub fn json_shape(t: Table, at: u64, v: V, reads: Reads, cbor: bool) -> V needs { std.sys.Clock } fails { Stop } {
+    let r = t.at_ref(at)
+    let s = t.shape(r.shape)
+    match s.kind {
+        STRUCTURE => {
+            if s.flags & DOCUMENT != 0 { return v.clone() }
+            let .Map(d) = v else { return .Null }
+            if s.flags & UNION != 0 { if one_member(t, s, d)? is .Some(tag) { if !cbor { return unknown_member(tag) } } }
+            let out = Dict.new()
+            for i in s.start..s.start + s.count {
+                let m = t.member(i)
+                let own = t.at_ref(m.to)
+                let name = t.str(m.name)
+                let key = if own.flags & HAS_NAME != 0 && !cbor { t.str(own.name) } else { name.clone() }
+                if d.get(key) is .Some(x) { if !x.is_null() { out.push(name, json_shape(t, m.to, x, reads, cbor)?) } }
+            }
+            .Map(out)
+        }
+        LIST => {
+            let .List(items) = v else { return .Null }
+            let out: Vec<V> = Vec.with_capacity(items.len())
+            for x in items { out.push(json_shape(t, s.a, x, reads, cbor)?) }
+            .List(out)
+        }
+        MAP => {
+            let .Map(d) = v else { return .Null }
+            let out = Dict.new()
+            for i in 0..d.len() { out.push(d.keys[i], json_shape(t, s.b, d.values[i], reads, cbor)?) }
+            .Map(out)
+        }
+        // CBOR's own reader has made its times text already.
+        TIMESTAMP => if cbor { v.clone() } else { shown_time(v, reads)? }
+        _ => v.clone()
+    }
+}
+
+// XML.
+priv struct XmlReader { reads: Reads }
+
+priv fn child_name(t: Table, m: Member, r: Ref, s: Shape) -> str {
+    if s.kind == LIST && r.flags & FLATTENED != 0 {
+        let of = t.at_ref(s.a)
+        if of.flags & HAS_NAME != 0 { return t.str(of.name) }
+    }
+    if r.flags & HAS_NAME != 0 { t.str(r.name) } else { t.str(m.name) }
+}
+
+priv fn XmlReader.structure(x: XmlReader, t: Table, d: Dom, at: u64, nodes: Vec<u64>) -> V needs { std.sys.Clock } fails { Stop } {
+    let s = t.shape(t.at_ref(at).shape)
+    let node = nodes[0]
+    let out = Dict.new()
+    if s.flags & UNION != 0 {
+        let tags = Dict.new()
+        for k in d.all[node].kids { tags.set(d.all[k].tag, .Bool(true)) }
+        if one_member(t, s, tags)? is .Some(tag) { return unknown_member(tag) }
+    }
+    for i in s.start..s.start + s.count {
+        let m = t.member(i)
+        let r = t.at_ref(m.to)
+        if r.location != 0 || r.flags & EVENT_HEADER != 0 { continue }
+        let found = d.named(node, child_name(t, m, r, t.shape(r.shape)))
+        if found.len() > 0 { out.push(t.str(m.name), x.shape(t, d, m.to, found)?) }
+        else if r.flags & XML_ATTRIBUTE != 0 {
+            let want = t.str(r.name)
+            for a in d.all[node].attributes { if a.0 == want { out.push(t.str(m.name), text_of(a.1)) } }
+        }
+    }
+    .Map(out)
+}
+
+priv fn XmlReader.shape(x: XmlReader, t: Table, d: Dom, at: u64, nodes: Vec<u64>) -> V needs { std.sys.Clock } fails { Stop } {
+    let r = t.at_ref(at)
+    let s = t.shape(r.shape)
+    match s.kind {
+        STRUCTURE => x.structure(t, d, at, nodes)?
+        LIST => {
+            let items = if r.flags & FLATTENED != 0 || nodes.len() > 1 { nodes.clone() } else { d.all[nodes[0]].kids.clone() }
+            let out: Vec<V> = []
+            for n in items { out.push(x.shape(t, d, s.a, [n])?) }
+            .List(out)
+        }
+        MAP => {
+            let entries = if r.flags & FLATTENED != 0 || nodes.len() > 1 { nodes.clone() } else { d.all[nodes[0]].kids.clone() }
+            let key = t.at_ref(s.a)
+            let value = t.at_ref(s.b)
+            let key_tag = if key.name != 0 { t.str(key.name) } else { "key" }
+            let value_tag = if value.name != 0 { t.str(value.name) } else { "value" }
+            let out = Dict.new()
+            for e in entries {
+                let k: str = ""
+                let v: V = .Null
+                for n in d.all[e].kids {
+                    let tag = d.all[n].tag.clone()
+                    if tag == key_tag { k = py_str(x.shape(t, d, s.a, [n])?) }
+                    else if tag == value_tag { v = x.shape(t, d, s.b, [n])? }
+                    else { fail cannot("Unknown tag: $tag") }
+                }
+                out.set(k, move v)
+            }
+            .Map(out)
+        }
+        _ => {
+            let text = d.all[nodes[0]].text.clone()
+            scalar(s, text, x.reads)?
+        }
+    }
+}
+
+/// A scalar out of text: an element's, or a header's.
+priv fn scalar(s: Shape, text: str, reads: Reads) -> V needs { std.sys.Clock } fails { Stop } {
+    match s.kind {
+        BOOLEAN => .Bool(text == "true")
+        INTEGER | LONG => {
+            let .Some(n) = py_int(text) else { fail cannot("invalid literal for int() with base 10: ${py_repr(text)}") }
+            .Num(n)
+        }
+        FLOAT | DOUBLE => {
+            let .Some(f) = py_parse_float(text) else { fail cannot("could not convert string to float: ${py_repr(text)}") }
+            .Float(f)
+        }
+        TIMESTAMP => shown_time(text_of(text), reads)?
+        _ => .Str(text.clone())
+    }
+}
+
+// CBOR.
+priv struct Cbor { data: Vec<u8>, at: u64 = 0, reads: Reads }
+
+priv fn Cbor.number(mut c: Cbor, n: u64) -> u64 fails { Stop } {
+    if c.at + n > c.data.len() { fail cannot("End of stream reached; this indicates a malformed CBOR response from the server or an issue in botocore") }
+    let out: u64 = 0
+    for _ in 0..n { out = (out << 8) | c.data[c.at].to_u64(); c.at += 1 }
+    out
+}
+
+priv fn Cbor.size(mut c: Cbor, info: u64) -> u64 fails { Stop } {
+    if info < 24 { return info }
+    if info > 27 { fail cannot("Invalid CBOR integer returned from the service; unparsable additional info found for major type 0 or 1: $info") }
+    c.number(1u64 << (info - 24))?
+}
+
+priv fn Cbor.ended(mut c: Cbor) -> bool { if c.at < c.data.len() && c.data[c.at] == 0xff { c.at += 1; true } else { false } }
+
+priv fn Cbor.string(mut c: Cbor, info: u64) -> Vec<u8> fails { Stop } {
+    if info == 31 {
+        let out: Vec<u8> = []
+        while !c.ended() { let head = c.number(1)?; let part = c.string(head & 31)?; out.push_bytes(part) }
+        return out
+    }
+    let n = c.size(info)?
+    if c.at + n > c.data.len() { fail cannot("End of stream reached; this indicates a malformed CBOR response from the server or an issue in botocore") }
+    let out = c.data.view_range(c.at, c.at + n).to_vec()
+    c.at += n
+    out
+}
+
+priv fn Cbor.item(mut c: Cbor) -> V needs { std.sys.Clock } fails { Stop } {
+    let head = c.number(1)?
+    let info = head & 31
+    match head >> 5 {
+        0 => .Num("${c.size(info)?}")
+        1 => { let n = c.size(info)?; .Num(if n == std.u64.MAX { "-18446744073709551616" } else { "-${n + 1}" }) }
+        2 => .Bytes(c.string(info)?)
+        3 => .Str(std.text.from_utf8_lossy(c.string(info)?))
+        4 => {
+            let out: Vec<V> = []
+            if info == 31 { while !c.ended() { out.push(c.item()?) } } else { for _ in 0..c.size(info)? { out.push(c.item()?) } }
+            .List(out)
+        }
+        5 => {
+            let out = Dict.new()
+            let left = if info == 31 { std.u64.MAX } else { c.size(info)? }
+            while left > 0 {
+                if info == 31 && c.ended() { break }
+                let key = py_str(c.item()?)
+                let value = c.item()?
+                if !value.is_null() { out.set(key, move value) }
+                left -= 1
+            }
+            .Map(out)
+        }
+        6 => {
+            let tag = c.size(info)?
+            let v = c.item()?
+            if tag != 1 { fail cannot("Found CBOR tag not supported by botocore: $tag") }
+            shown_time(v, c.reads)?
+        }
+        _ => match info {
+            20 => .Bool(false)
+            21 => .Bool(true)
+            22 | 23 => .Null
+            25 => .Float(half(c.number(2)?))
+            26 => .Float(std.f32.from_bits(c.number(4)?.to_u32()).to_f64())
+            27 => .Float(std.f64.from_bits(c.number(8)?))
+            _ => fail cannot("Invalid additional info found for major type 7: $info.  This indicates an unsupported simple type or an indefinite float value")
+        }
+    }
+}
+
+priv fn half(bits: u64) -> f64 {
+    let sign: f64 = if bits >> 15 == 1 { -1.0 } else { 1.0 }
+    let e = (bits >> 10) & 31
+    let m = (bits & 1023).to_f64()
+    if e == 31 { return if m == 0.0 { sign / 0.0 } else { 0.0 / 0.0 } }
+    let v = if e == 0 { m / 16777216.0 } else { (1024.0 + m) / 33554432.0 * (1u64 << e).to_f64() }
+    sign * v
+}
+
+// REST.
+priv fn rest_answer(t: Table, c: Call, at: u64, a: Answer, reads: Reads) -> V needs { std.sys.Clock } fails { Stop } {
+    let s = t.shape(t.at_ref(at).shape)
+    let out = Dict.new()
+    for i in s.start..s.start + s.count {
+        let m = t.member(i)
+        let r = t.at_ref(m.to)
+        let name = t.str(m.name)
+        match r.location {
+            IN_STATUS => out.push(name, whole(a.status))
+            IN_HEADERS => {
+                let prefix = std.text.lower(t.str(r.name))
+                let d = Dict.new()
+                for h in a.headers { if std.text.lower(h.0).starts_with(prefix) { d.set("${h.0[prefix.len()..]}", text_of(h.1)) } }
+                out.push(name, .Map(d))
+            }
+            IN_HEADER => {
+                let .Some(text) = a.header(if r.flags & HAS_NAME != 0 { t.str(r.name) } else { name.clone() }) else { continue }
+                out.push(name, header_shape(t, m.to, text, c.protocol == "rest-json", reads)?)
+            }
+            _ => {}
+        }
+    }
+    let json = c.protocol == "rest-json"
+    if s.payload != 0 {
+        let name = t.str(s.payload)
+        let .Some(m) = t.member_named(s, name) else { return .Map(out) }
+        let r = t.at_ref(m.to)
+        let kind = t.shape(r.shape).kind
+        if kind == STRING || kind == BLOB || r.flags & EVENT_STREAM != 0 { out.set(name, .Str(std.text.from_utf8_lossy(a.body))) }
+        else if json { let v = json_shape(t, m.to, json_or_message(a.body), reads, false)?; out.set(name, move v) }
+        else if a.body.len() == 0 { out.set(name, .Map(Dict.new())) }
+        else { let d = dom_of(a.body)?; let x = XmlReader { reads: Reads { ..reads } }; out.set(name, x.shape(t, d, m.to, [0])?) }
+        return .Map(out)
+    }
+    let body: V = if json { json_body(t, at, json_or_message(a.body), reads)? }
+        else if a.body.len() == 0 { .Map(Dict.new()) }
+        else { let d = dom_of(a.body)?; let x = XmlReader { reads: Reads { ..reads } }; x.structure(t, d, at, [0])? }
+    if body is .Map(more) { for i in 0..more.len() { out.set(more.keys[i], more.values[i].clone()) } }
+    .Map(out)
+}
+
+priv fn header_shape(t: Table, at: u64, text: str, json: bool, reads: Reads) -> V needs { std.sys.Clock } fails { Stop } {
+    let r = t.at_ref(at)
+    let s = t.shape(r.shape)
+    if s.kind == LIST {
+        let out: Vec<V> = []
+        for p in text.split(",") { out.push(header_shape(t, s.a, p.trim(), json, reads)?) }
+        return .List(out)
+    }
+    if is_json_header(r, s) {
+        let raw = std.text.from_utf8_lossy(std.enc.base64_decode_vec(text, .Standard) ?? [])
+        return try { parse_json(raw)? } catch { BadJson { message } => fail cannot(message) }
+    }
+    if json && s.kind == BOOLEAN { return .Bool(std.text.lower(text) == "true") }
+    scalar(s, text, reads)?
+}
+
+// Errors.
+pub fn read_fault(t: Table, c: Call, a: Answer) -> Fault fails { Stop } {
+    if a.status >= 500 {
+        let text = std.text.from_utf8_lossy(a.body).trim()
+        if text == "" || text.starts_with("<html>") { return Fault { code: "${a.status}", message: reason(a.status) } }
+    }
+    match c.protocol {
+        "query" | "ec2" | "rest-xml" => xml_fault(c, a)?
+        "smithy-rpc-v2-cbor" => {
+            let cur = Cbor { data: a.body.clone(), reads: Reads { wire_times: true } }
+            let v: V = if a.body.len() == 0 { .Map(Dict.new()) } else { provide { std.sys.Clock.Fixed } { cur.item()? } }
+            let code = match v.get("__type") { .Some(x) => py_str(x), .None => "${a.status}" }
+            let f = Fault { code: short_code(code), message: said(v), more: v }
+            query_code(a, mut f)
+            f
+        }
+        _ => {
+            let v = json_or_message(a.body)
+            let f = Fault { code: "", message: said(v), more: v.clone() }
+            let given = match v.get("__type") { .Some(x) => py_str(x), .None => "${a.status}" }
+            f.code = short_code(given)
+            query_code(a, mut f)
+            if c.protocol == "rest-json" {
+                let other: Option<str> = match a.header("x-amzn-errortype") {
+                    .Some(h) => .Some(h.clone())
+                    .None => match v.get("code") { .Some(x) => .Some(py_str(x)), .None => match v.get("Code") { .Some(x) => .Some(py_str(x)), .None => .None } }
+                }
+                if other is .Some(code) {
+                    let cut = code.find(":") ?? code.len()
+                    let head = "${code[..cut]}"
+                    f.code = match try head.rfind("#") { .Ok(i) => "${head[i + 1..]}", .Err(_) => head.clone() }
+                }
+            }
+            f
+        }
+    }
+}
+
+priv fn said(v: V) -> str {
+    match v.get("message") { .Some(x) => py_str(x), .None => match v.get("Message") { .Some(x) => py_str(x), .None => "" } }
+}
+
+priv fn short_code(code: str) -> str {
+    let out = "${code[..code.find(":") ?? code.len()]}"
+    match try out.rfind("#") { .Ok(i) => "${out[i + 1..]}", .Err(_) => out.clone() }
+}
+
+/// The code of the query protocol that a service still says, for those who knew it.
+priv fn query_code(a: Answer, mut f: Fault) {
+    if a.header("x-amzn-query-error") is .Some(h) {
+        let parts = h.split(";")
+        if parts.len() == 2 && parts[0] != "" { f.code = parts[0].clone() }
+    }
+}
+
+priv fn xml_fault(c: Call, a: Answer) -> Fault fails { Stop } {
+    let by_status = Fault { code: "${a.status}", message: reason(a.status) }
+    if c.protocol == "rest-xml" && a.body.len() == 0 { return by_status }
+    let dom = try { parse_dom(a.body)? } catch {
+        BadXml { message } => { if c.protocol == "rest-xml" { return by_status }; fail cannot("Unable to parse response ($message), invalid XML received. Further retries may succeed:\n${py_show(.Bytes(a.body.clone()))}") }
+    }
+    let v = dom.plain(0)
+    if dom.all[0].tag == "Error" && c.protocol == "rest-xml" { return fault_of(v) }
+    let from = if v.get("Errors").is_some() && c.protocol != "rest-xml" { v.copy_of("Errors") } else { v.clone() }
+    match from.get("Error") {
+        .Some(e) => fault_of(e)
+        .None => if c.protocol == "rest-xml" { Fault { code: "", message: "", more: v } } else { Fault { code: "Unknown", message: "Unknown", more: v } }
+    }
+}
+
+priv fn known(e: V, key: str) -> str { match e.get(key) { .Some(v) => py_str(v), .None => "Unknown" } }
+
+priv fn fault_of(e: V) -> Fault { Fault { code: known(e, "Code"), message: known(e, "Message"), more: e.clone() } }
+
+/// What a client error says.
+pub fn Fault.line(f: Fault, operation: str) -> str {
+    let more: str = match f.retried { .Some(n) => " (reached max retries: $n)", .None => "" }
+    "An error occurred (${f.code}) when calling the $operation operation$more: ${f.message}"
+}

@@ -1,0 +1,718 @@
+/// `--query`: JMESPath, as `jmespath` 1.0.1 reads and runs it.
+namespace aws
+
+pub struct BadQuery { pub message: str }
+
+@derive(Copy, std.Eq)
+priv enum Tk { Eof, Word, Quoted, Literal, RBracket, RParen, Comma, RBrace, Number, Current, ExpRef, Colon, Pipe, Or, And, Equal, Gt, Lt, Gte, Lte, Ne, Flatten, Star, Filter, Dot, Not, LBrace, LBracket, LParen }
+
+priv fn Tk.power(k: Tk) -> u64 {
+    match k {
+        .Pipe => 1
+        .Or => 2
+        .And => 3
+        .Equal | .Gt | .Lt | .Gte | .Lte | .Ne => 5
+        .Flatten => 9
+        .Star => 20
+        .Filter => 21
+        .Dot => 40
+        .Not => 45
+        .LBrace => 50
+        .LBracket => 55
+        .LParen => 60
+        _ => 0
+    }
+}
+
+priv fn Tk.name(k: Tk) -> str {
+    match k {
+        .Eof => "eof"
+        .Word => "unquoted_identifier"
+        .Quoted => "quoted_identifier"
+        .Literal => "literal"
+        .RBracket => "rbracket"
+        .RParen => "rparen"
+        .Comma => "comma"
+        .RBrace => "rbrace"
+        .Number => "number"
+        .Current => "current"
+        .ExpRef => "expref"
+        .Colon => "colon"
+        .Pipe => "pipe"
+        .Or => "or"
+        .And => "and"
+        .Equal => "eq"
+        .Gt => "gt"
+        .Lt => "lt"
+        .Gte => "gte"
+        .Lte => "lte"
+        .Ne => "ne"
+        .Flatten => "flatten"
+        .Star => "star"
+        .Filter => "filter"
+        .Dot => "dot"
+        .Not => "not"
+        .LBrace => "lbrace"
+        .LBracket => "lbracket"
+        .LParen => "lparen"
+    }
+}
+
+priv struct Token { kind: Tk, value: V, start: u64 }
+
+@derive(Copy, std.Eq)
+priv enum Do { Identity, Field, Sub, Index, Slice, Project, ValueProject, FilterProject, Flatten, Compare, Or, And, Not, Literal, Many, Object, Call, Ref }
+
+priv struct Step {
+    kind: Do
+    name: str = ""
+    value: V = .Null
+    kids: Vec<u64> = []
+    /// The three numbers of a slice.
+    part: [Option<i64>; 3] = [Option<i64>.None, Option<i64>.None, Option<i64>.None]
+}
+
+/// An expression, ready to run.
+pub struct Query { text: str, steps: Vec<Step>, root: u64 }
+
+// Reading.
+priv struct Lex { chars: Vec<u32>, at: u64 = 0, over: bool = false, text: str }
+
+priv fn Lex.now(l: Lex) -> u32 { if l.over { 0xffffffffu32 } else { l.chars[l.at] } }
+
+priv fn Lex.next(mut l: Lex) -> u32 {
+    if l.at + 1 >= l.chars.len() { l.over = true } else { l.at += 1 }
+    l.now()
+}
+
+priv fn Lex.from(l: Lex, at: u64) -> str {
+    let out: str = ""
+    for i in at..l.chars.len() { std.text.push_scalar(mut out, l.chars[i]) }
+    out
+}
+
+priv fn blanks(n: u64) -> str { std.text.repeat(" ", n) }
+
+priv fn Lex.wrong(l: Lex, at: u64, message: str) -> BadQuery { BadQuery { message: "Bad jmespath expression: $message:\n${l.text}\n${blanks(at)}^" } }
+
+priv fn Lex.until(mut l: Lex, stop: u32, shown: str) -> str fails { BadQuery } {
+    let start = l.at
+    let out: str = ""
+    let _ = l.next()
+    while l.now() != stop {
+        if l.now() == '\\' { out.push("\\"); let _ = l.next() }
+        if l.over { fail l.wrong(start, "Unclosed $shown delimiter") }
+        std.text.push_scalar(mut out, l.now())
+        let _ = l.next()
+    }
+    let _ = l.next()
+    out
+}
+
+priv fn starts_name(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+
+priv fn digit32(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn Lex.either(mut l: Lex, then: u32, yes: Tk, no: Tk, yes_text: str, no_text: str) -> Token {
+    let start = l.at
+    if l.next() == then { let _ = l.next(); Token { kind: yes, value: text_of(yes_text), start } } else { Token { kind: no, value: text_of(no_text), start } }
+}
+
+priv fn tokens(text: str) -> Vec<Token> fails { BadQuery } {
+    if text == "" { fail BadQuery { message: "Invalid JMESPath expression: cannot be empty." } }
+    let l = Lex { chars: scalars(text), text: text.clone() }
+    let out: Vec<Token> = []
+    while !l.over {
+        let c = l.now()
+        let start = l.at
+        let simple: Option<(Tk, str)> = match c {
+            '.' => .Some((Tk.Dot, "."))
+            '*' => .Some((Tk.Star, "*"))
+            ']' => .Some((Tk.RBracket, "]"))
+            ',' => .Some((Tk.Comma, ","))
+            ':' => .Some((Tk.Colon, ":"))
+            '@' => .Some((Tk.Current, "@"))
+            '(' => .Some((Tk.LParen, "("))
+            ')' => .Some((Tk.RParen, ")"))
+            '{' => .Some((Tk.LBrace, "{"))
+            '}' => .Some((Tk.RBrace, "}"))
+            _ => .None
+        }
+        if simple is .Some(s) { out.push(Token { kind: s.0, value: text_of(s.1), start }); let _ = l.next(); continue }
+        if starts_name(c) {
+            let word: str = ""
+            loop {
+                std.text.push_scalar(mut word, l.now())
+                let n = l.next()
+                if l.over || !(starts_name(n) || digit32(n)) { break }
+            }
+            out.push(Token { kind: .Word, value: .Str(word), start })
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { let _ = l.next(); continue }
+        if c == '-' || digit32(c) {
+            let word: str = ""
+            loop {
+                std.text.push_scalar(mut word, l.now())
+                let n = l.next()
+                if l.over || !digit32(n) { break }
+            }
+            if word == "-" { fail l.wrong(start, "Unknown token '-'") }
+            out.push(Token { kind: .Number, value: .Num(py_int(word) ?? "0"), start })
+            continue
+        }
+        match c {
+            '[' => {
+                let n = l.next()
+                if n == ']' { let _ = l.next(); out.push(Token { kind: .Flatten, value: text_of("[]"), start }) }
+                else if n == '?' { let _ = l.next(); out.push(Token { kind: .Filter, value: text_of("[?"), start }) }
+                else { out.push(Token { kind: .LBracket, value: text_of("["), start }) }
+            }
+            '\'' => { let raw = l.until('\'', "'")?; out.push(Token { kind: .Literal, value: .Str(raw.replace("\\'", "'")), start }) }
+            '|' => out.push(l.either('|', .Or, .Pipe, "||", "|"))
+            '&' => out.push(l.either('&', .And, .ExpRef, "&&", "&"))
+            '<' => out.push(l.either('=', .Lte, .Lt, "<=", "<"))
+            '>' => out.push(l.either('=', .Gte, .Gt, ">=", ">"))
+            '!' => out.push(l.either('=', .Ne, .Not, "!=", "!"))
+            '`' => {
+                let raw = l.until('`', "`")?.replace("\\`", "`")
+                let v = try { parse_json(raw)? } catch { _ => try { parse_json("\"${std.text.trim_start(raw)}\"")? } catch { _ => fail l.wrong(start, "Bad token $raw") } }
+                out.push(Token { kind: .Literal, value: v, start })
+            }
+            '"' => {
+                let raw = "\"${l.until('"', "\"")?}\""
+                let v = try { parse_json(raw)? } catch { BadJson { message } => fail l.wrong(start, message[..message.find(":") ?? message.len()]) }
+                out.push(Token { kind: .Quoted, value: v, start })
+            }
+            '=' => {
+                if l.next() == '=' { out.push(Token { kind: .Equal, value: text_of("=="), start }); let _ = l.next() }
+                else { fail l.wrong(if l.over { l.at } else { l.at - 1 }, "Unknown token '='") }
+            }
+            _ => { let shown: str = ""; std.text.push_scalar(mut shown, c); fail l.wrong(l.at, "Unknown token $shown") }
+        }
+    }
+    out.push(Token { kind: .Eof, value: text_of(""), start: l.chars.len() })
+    out
+}
+
+priv struct Parse { text: str, tokens: Vec<Token>, at: u64 = 0, steps: Vec<Step> }
+
+pub fn parse_query(text: str) -> Query fails { BadQuery } {
+    let p = Parse { text: text.clone(), tokens: tokens(text)?, steps: [] }
+    let root = p.expression(0)?
+    if p.kind() != .Eof { fail p.wrong(p.at, "Unexpected token: ${py_str(p.tokens[p.at].value)}") }
+    Query { text: text.clone(), steps: p.steps, root }
+}
+
+priv fn Parse.kind(p: Parse) -> Tk { p.tokens[std.num.min(p.at, p.tokens.len() - 1)].kind }
+
+priv fn Parse.ahead(p: Parse, n: u64) -> Tk { p.tokens[std.num.min(p.at + n, p.tokens.len() - 1)].kind }
+
+priv fn Parse.wrong(p: Parse, at: u64, reason: str) -> BadQuery {
+    let k = p.tokens[at].kind
+    let start = p.tokens[at].start
+    BadQuery { message: "$reason: Parse error at column $start, token \"${py_str(p.tokens[at].value)}\" (${std.text.upper(k.name())}), for expression:\n\"${p.text}\"\n${blanks(start + 1)}^" }
+}
+
+priv fn Parse.unfinished(p: Parse) -> BadQuery { BadQuery { message: "Invalid jmespath expression: Incomplete expression:\n\"${p.text}\"\n${blanks(char_count(p.text) + 1)}^" } }
+
+priv fn Parse.take(mut p: Parse, want: Tk) fails { BadQuery } {
+    if p.kind() == want { p.at += 1; return }
+    if p.kind() == .Eof { fail p.unfinished() }
+    fail p.wrong(p.at, "Expecting: ${want.name()}, got: ${p.kind().name()}")
+}
+
+priv fn Parse.add(mut p: Parse, move s: Step) -> u64 { p.steps.push(move s); p.steps.len() - 1 }
+
+priv fn Parse.same(mut p: Parse) -> u64 { p.add(Step { kind: .Identity }) }
+
+priv fn Parse.expression(mut p: Parse, power: u64) -> u64 fails { BadQuery } {
+    let left = p.first()?
+    while power < p.kind().power() { left = p.more(left)? }
+    left
+}
+
+priv fn Parse.first(mut p: Parse) -> u64 fails { BadQuery } {
+    let at = p.at
+    let k = p.kind()
+    if k == .Eof { fail p.unfinished() }
+    p.at += 1
+    match k {
+        .Literal => { let v = p.tokens[at].value.clone(); p.add(Step { kind: .Literal, value: v }) }
+        .Word => { let n = py_str(p.tokens[at].value); p.add(Step { kind: .Field, name: n }) }
+        .Quoted => {
+            if p.kind() == .LParen {
+                let start: u64 = 0
+                fail BadQuery { message: "Quoted identifier not allowed for function names.: Parse error at column $start, token \"(\" (LPAREN), for expression:\n\"${p.text}\"\n ^" }
+            }
+            let n = py_str(p.tokens[at].value)
+            p.add(Step { kind: .Field, name: n })
+        }
+        .Star => {
+            let left = p.same()
+            let right = if p.kind() == .RBracket { p.same() } else { p.rest(20)? }
+            p.add(Step { kind: .ValueProject, kids: [left, right] })
+        }
+        .Filter => { let left = p.same(); p.filter(left)? }
+        .LBrace => p.object()?
+        .LParen => { let e = p.expression(0)?; p.take(.RParen)?; e }
+        .Flatten => {
+            let left = p.same()
+            let flat = p.add(Step { kind: .Flatten, kids: [left] })
+            let right = p.rest(9)?
+            p.add(Step { kind: .Project, kids: [flat, right] })
+        }
+        .Not => { let e = p.expression(45)?; p.add(Step { kind: .Not, kids: [e] }) }
+        .LBracket => {
+            if p.kind() == .Number || p.kind() == .Colon { let left = p.same(); return p.index(left)? }
+            if p.kind() == .Star && p.ahead(1) == .RBracket {
+                p.at += 2
+                let left = p.same()
+                let right = p.rest(20)?
+                return p.add(Step { kind: .Project, kids: [left, right] })
+            }
+            p.many()?
+        }
+        .Current => p.same()
+        .ExpRef => { let e = p.expression(0)?; p.add(Step { kind: .Ref, kids: [e] }) }
+        _ => fail p.wrong(at, "invalid token")
+    }
+}
+
+/// `[0]`, or a slice and what is done to each of it.
+priv fn Parse.index(mut p: Parse, left: u64) -> u64 fails { BadQuery } {
+    if p.kind() != .Colon && p.ahead(1) != .Colon {
+        let v = p.tokens[p.at].value.clone()
+        p.at += 1
+        p.take(.RBracket)?
+        let i = p.add(Step { kind: .Index, value: v })
+        return p.add(Step { kind: .Sub, kids: [left, i] })
+    }
+    let s = Step { kind: .Slice }
+    let n: u64 = 0
+    while p.kind() != .RBracket && n < 3 {
+        match p.kind() {
+            .Colon => { n += 1; if n == 3 { fail p.wrong(p.at, "syntax error") }; p.at += 1 }
+            .Number => { s.part[n] = .Some(std.num.parse_i64(py_str(p.tokens[p.at].value)) ?? 0); p.at += 1 }
+            _ => fail p.wrong(p.at, "syntax error")
+        }
+    }
+    p.take(.RBracket)?
+    let cut = p.add(move s)
+    let of = p.add(Step { kind: .Sub, kids: [left, cut] })
+    let right = p.rest(20)?
+    p.add(Step { kind: .Project, kids: [of, right] })
+}
+
+priv fn Parse.more(mut p: Parse, left: u64) -> u64 fails { BadQuery } {
+    let at = p.at
+    let k = p.kind()
+    p.at += 1
+    match k {
+        .Dot => {
+            if p.kind() == .Star {
+                p.at += 1
+                let right = p.rest(40)?
+                return p.add(Step { kind: .ValueProject, kids: [left, right] })
+            }
+            let right = p.after_dot(40)?
+            p.add(Step { kind: .Sub, kids: [left, right] })
+        }
+        .Pipe => { let right = p.expression(1)?; p.add(Step { kind: .Sub, kids: [left, right] }) }
+        .Or => { let right = p.expression(2)?; p.add(Step { kind: .Or, kids: [left, right] }) }
+        .And => { let right = p.expression(3)?; p.add(Step { kind: .And, kids: [left, right] }) }
+        .LParen => {
+            if p.steps[left].kind != .Field {
+                let before = if at >= 1 { at - 1 } else { 0 }
+                fail p.wrong(before, "Invalid function name '${py_str(p.tokens[before].value)}'")
+            }
+            let name = p.steps[left].name.clone()
+            let args: Vec<u64> = []
+            while p.kind() != .RParen {
+                args.push(p.expression(0)?)
+                if p.kind() == .Comma { p.at += 1 }
+            }
+            p.take(.RParen)?
+            p.add(Step { kind: .Call, name, kids: args })
+        }
+        .Filter => p.filter(left)?
+        .Equal | .Ne | .Gt | .Gte | .Lt | .Lte => { let right = p.expression(5)?; p.add(Step { kind: .Compare, name: k.name(), kids: [left, right] }) }
+        .Flatten => {
+            let flat = p.add(Step { kind: .Flatten, kids: [left] })
+            let right = p.rest(9)?
+            p.add(Step { kind: .Project, kids: [flat, right] })
+        }
+        .LBracket => {
+            if p.kind() == .Number || p.kind() == .Colon { return p.index(left)? }
+            p.take(.Star)?
+            p.take(.RBracket)?
+            let right = p.rest(20)?
+            p.add(Step { kind: .Project, kids: [left, right] })
+        }
+        _ => fail p.wrong(at, "invalid token")
+    }
+}
+
+priv fn Parse.filter(mut p: Parse, left: u64) -> u64 fails { BadQuery } {
+    let when = p.expression(0)?
+    p.take(.RBracket)?
+    let right = if p.kind() == .Flatten { p.same() } else { p.rest(21)? }
+    p.add(Step { kind: .FilterProject, kids: [left, right, when] })
+}
+
+priv fn Parse.many(mut p: Parse) -> u64 fails { BadQuery } {
+    let all: Vec<u64> = []
+    loop {
+        all.push(p.expression(0)?)
+        if p.kind() == .RBracket { break }
+        p.take(.Comma)?
+    }
+    p.take(.RBracket)?
+    p.add(Step { kind: .Many, kids: all })
+}
+
+priv fn Parse.object(mut p: Parse) -> u64 fails { BadQuery } {
+    let all: Vec<u64> = []
+    let names: Vec<V> = []
+    loop {
+        let k = p.kind()
+        if k != .Quoted && k != .Word {
+            if k == .Eof { fail p.unfinished() }
+            fail p.wrong(p.at, "Expecting: ['quoted_identifier', 'unquoted_identifier'], got: ${k.name()}")
+        }
+        names.push(p.tokens[p.at].value.clone())
+        p.at += 1
+        p.take(.Colon)?
+        all.push(p.expression(0)?)
+        if p.kind() == .Comma { p.at += 1 } else if p.kind() == .RBrace { p.at += 1; break }
+    }
+    p.add(Step { kind: .Object, value: .List(names), kids: all })
+}
+
+/// What is done to each part of a projection.
+priv fn Parse.rest(mut p: Parse, power: u64) -> u64 fails { BadQuery } {
+    if p.kind().power() < 10 { return p.same() }
+    match p.kind() {
+        .LBracket | .Filter => p.expression(power)?
+        .Dot => { p.at += 1; p.after_dot(power)? }
+        _ => fail p.wrong(p.at, "syntax error")
+    }
+}
+
+priv fn Parse.after_dot(mut p: Parse, power: u64) -> u64 fails { BadQuery } {
+    match p.kind() {
+        .Quoted | .Word | .Star => p.expression(power)?
+        .LBracket => { p.at += 1; p.many()? }
+        .LBrace => { p.at += 1; p.object()? }
+        k => fail p.wrong(p.at, "Expecting: ['quoted_identifier', 'unquoted_identifier', 'lbracket', 'lbrace'], got: ${k.name()}")
+    }
+}
+
+// Running.
+priv fn is_false(v: V) -> bool {
+    match v { .Null => true, .Bool(b) => !b, .Str(s) => s == "", .List(l) => l.len() == 0, .Map(d) => d.len() == 0, _ => false }
+}
+
+priv fn to_float(v: V) -> f64 { match v { .Num(n) => py_parse_float(n) ?? 0.0, .Float(f) => f, .Bool(b) => if b { 1.0 } else { 0.0 }, _ => 0.0 } }
+
+/// `x == y` in Python, but that a truth is never a number.
+pub fn same_value(a: V, b: V) -> bool {
+    match a {
+        .Null => b.is_null()
+        .Bool(x) => b is .Bool(y) && x == y
+        .Num(x) => match b { .Num(y) => x == y, .Float(y) => to_float(a) == y, _ => false }
+        .Float(x) => match b { .Num(_) => x == to_float(b), .Float(y) => x == y, _ => false }
+        .Str(x) => b is .Str(y) && x == y
+        .Bytes(x) => match b { .Bytes(y) => x.view_of() == y.view_of(), _ => false }
+        .File(x) => b is .File(y) && x == y
+        .List(x) => {
+            let .List(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !same_value(x[i], y[i]) { return false } }
+            true
+        }
+        .Map(x) => {
+            let .Map(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { match y.get(x.keys[i]) { .Some(v) => if !same_value(x.values[i], v) { return false }, .None => return false } }
+            true
+        }
+    }
+}
+
+/// The order of two numbers or two strings.
+priv fn order(a: V, b: V) -> Ordering fails { BadQuery } {
+    if a is .Str(x) { if b is .Str(y) { return x.cmp(y) } }
+    if a is .Str(_) | .Bytes(_) || b is .Str(_) | .Bytes(_) { fail BadQuery { message: "'<' not supported between instances of '${plain_type(a)}' and '${plain_type(b)}'" } }
+    if a is .Num(x) { if b is .Num(y) { return if x == y { .Equal } else if num_less(x, y) { .Less } else { .Greater } } }
+    let x = to_float(a)
+    let y = to_float(b)
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+priv fn plain_type(v: V) -> str {
+    match v { .Null => "NoneType", .Bool(_) => "bool", .Num(_) => "int", .Float(_) => "float", .Str(_) => "str", .Bytes(_) => "bytes", .List(_) => "list", .Map(d) => if d.ordered { "OrderedDict" } else { "dict" }, .File(_) => "BufferedReader" }
+}
+
+priv fn type_word(v: V) -> str {
+    match v { .Null => "null", .Bool(_) => "boolean", .Num(_) | .Float(_) => "number", .Str(_) => "string", .List(_) => "array", .Map(_) => "object", _ => "unknown" }
+}
+
+priv fn is_number(v: V) -> bool { v is .Num(_) | .Float(_) }
+
+pub fn Query.search(q: Query, v: V) -> V fails { BadQuery } { q.run(q.root, v)? }
+
+/// The expression itself.
+pub fn Query.shown(q: Query) -> str { q.text.clone() }
+
+priv fn Query.run(q: Query, at: u64, v: V) -> V fails { BadQuery } {
+    let kids = q.steps[at].kids.clone()
+    match q.steps[at].kind {
+        .Identity => v.clone()
+        .Field => v.copy_of(q.steps[at].name)
+        .Sub => { let first = q.run(kids[0], v)?; q.run(kids[1], first)? }
+        .Index => {
+            let .List(l) = v else { return .Null }
+            let i = std.num.parse_i64(py_str(q.steps[at].value)) ?? 0
+            let n = l.len().to_i64()
+            let j = if i < 0 { i + n } else { i }
+            if j < 0 || j >= n { .Null } else { l[j.to_u64()].clone() }
+        }
+        .Slice => {
+            let .List(l) = v else { return .Null }
+            .List(slice_of(l, q.steps[at].part)?)
+        }
+        .Project => {
+            let .List(l) = q.run(kids[0], v)? else { return .Null }
+            let out: Vec<V> = []
+            for x in l { let y = q.run(kids[1], x)?; if !y.is_null() { out.push(move y) } }
+            .List(out)
+        }
+        .ValueProject => {
+            let .Map(d) = q.run(kids[0], v)? else { return .Null }
+            let out: Vec<V> = []
+            for x in d.values { let y = q.run(kids[1], x)?; if !y.is_null() { out.push(move y) } }
+            .List(out)
+        }
+        .FilterProject => {
+            let .List(l) = q.run(kids[0], v)? else { return .Null }
+            let out: Vec<V> = []
+            for x in l { if !is_false(q.run(kids[2], x)?) { let y = q.run(kids[1], x)?; if !y.is_null() { out.push(move y) } } }
+            .List(out)
+        }
+        .Flatten => {
+            let .List(l) = q.run(kids[0], v)? else { return .Null }
+            let out: Vec<V> = []
+            for x in l { match x { .List(more) => { for y in more { out.push(y.clone()) } }, _ => out.push(x.clone()) } }
+            .List(out)
+        }
+        .Compare => {
+            let a = q.run(kids[0], v)?
+            let b = q.run(kids[1], v)?
+            let op = q.steps[at].name.clone()
+            if op == "eq" { return .Bool(same_value(a, b)) }
+            if op == "ne" { return .Bool(!same_value(a, b)) }
+            if !(is_number(a) || a is .Str(_)) || !(is_number(b) || b is .Str(_)) { return .Null }
+            let sign: str = match op { "lt" => "<", "gt" => ">", "lte" => "<=", _ => ">=" }
+            if (a is .Str(_)) != (b is .Str(_)) { fail BadQuery { message: "'$sign' not supported between instances of '${plain_type(a)}' and '${plain_type(b)}'" } }
+            let o = order(a, b)?
+            .Bool(match op { "lt" => o is .Less, "gt" => o is .Greater, "lte" => !(o is .Greater), _ => !(o is .Less) })
+        }
+        .Or => { let a = q.run(kids[0], v)?; if is_false(a) { q.run(kids[1], v)? } else { a } }
+        .And => { let a = q.run(kids[0], v)?; if is_false(a) { a } else { q.run(kids[1], v)? } }
+        .Not => { let a = q.run(kids[0], v)?; .Bool(if is_number(a) { false } else { is_false(a) }) }
+        .Literal => q.steps[at].value.clone()
+        .Many => {
+            if v.is_null() { return .Null }
+            let out: Vec<V> = []
+            for k in kids { out.push(q.run(k, v)?) }
+            .List(out)
+        }
+        .Object => {
+            if v.is_null() { return .Null }
+            let out = Dict.new()
+            if q.steps[at].value is .List(names) { for i in 0..kids.len() { out.set(py_str(names[i]), q.run(kids[i], v)?) } }
+            .Map(out)
+        }
+        .Call => q.call(q.steps[at].name, kids, v)?
+        .Ref => .Null
+    }
+}
+
+priv fn slice_of(l: Vec<V>, part: [Option<i64>; 3]) -> Vec<V> fails { BadQuery } {
+    let n = l.len().to_i64()
+    let step = part[2] ?? 1
+    if step == 0 { fail BadQuery { message: "slice step cannot be zero" } }
+    let low: i64 = if step > 0 { 0 } else { -1 }
+    let high: i64 = if step > 0 { n } else { n - 1 }
+    let from = bound(part[0], n, low, high, if step > 0 { low } else { high })
+    let to = bound(part[1], n, low, high, if step > 0 { high } else { low })
+    let out: Vec<V> = []
+    let i = from
+    while if step > 0 { i < to } else { i > to } { out.push(l[i.to_u64()].clone()); i += step }
+    out
+}
+
+priv fn bound(given: Option<i64>, n: i64, low: i64, high: i64, usual: i64) -> i64 {
+    match given { .None => usual, .Some(x) => { let y = if x < 0 { x + n } else { x }; if y < low { low } else if y > high { high } else { y } } }
+}
+
+priv fn listed(types: Vec<str>) -> str { let all: Vec<V> = []; for x in types { all.push(text_of(x)) }; py_show(.List(all)) }
+
+priv fn wrong_kind(name: str, v: V, actual: str, types: Vec<str>) -> BadQuery {
+    BadQuery { message: "In function $name(), invalid type for value: ${py_str(v)}, expected one of: ${listed(types)}, received: \"$actual\"" }
+}
+
+/// Checks one argument against the types a function takes.
+priv fn check_kind(name: str, v: V, types: Vec<str>) fails { BadQuery } {
+    if types.len() == 0 { return }
+    let word = type_word(v)
+    let fits = false
+    let subs: Vec<str> = []
+    for x in types {
+        let dash = x.find("-") ?? x.len()
+        if x[..dash] == word { fits = true }
+        if dash < x.len() { subs.push("${x[dash + 1..]}") }
+    }
+    if !fits { fail wrong_kind(name, v, word, types) }
+    if v is .List(l) {
+        if subs.len() == 0 || l.len() == 0 { return }
+        let want = subs[0].clone()
+        if subs.len() > 1 {
+            want = type_word(l[0])
+            if !subs.contains(want) { fail wrong_kind(name, l[0], plain_type(l[0]), types) }
+        }
+        for x in l { if type_word(x) != want { fail wrong_kind(name, x, plain_type(x), types) } }
+    }
+}
+
+/// The types each argument of a function can have, and whether more may follow.
+priv fn signature(name: str) -> Option<(Vec<Vec<str>>, bool)> {
+    match name {
+        "abs" | "ceil" | "floor" => .Some(([["number"]], false))
+        "avg" | "sum" => .Some(([["array-number"]], false))
+        "not_null" => .Some(([[]], true))
+        "to_array" | "to_string" | "to_number" | "type" => .Some(([[]], false))
+        "contains" => .Some(([["array", "string"], []], false))
+        "length" => .Some(([["string", "array", "object"]], false))
+        "ends_with" | "starts_with" => .Some(([["string"], ["string"]], false))
+        "reverse" => .Some(([["array", "string"]], false))
+        "join" => .Some(([["string"], ["array-string"]], false))
+        "map" => .Some(([["expref"], ["array"]], false))
+        "max" | "min" => .Some(([["array-number", "array-string"]], false))
+        "sort" => .Some(([["array-string", "array-number"]], false))
+        "merge" => .Some(([["object"]], true))
+        "keys" | "values" => .Some(([["object"]], false))
+        "sort_by" | "min_by" | "max_by" => .Some(([["array"], ["expref"]], false))
+        _ => .None
+    }
+}
+
+priv fn Query.call(q: Query, name: str, kids: Vec<u64>, v: V) -> V fails { BadQuery } {
+    let args: Vec<V> = []
+    for k in kids { args.push(q.run(k, v)?) }
+    let .Some(sig) = signature(name) else { fail BadQuery { message: "Unknown function: $name()" } }
+    let want = sig.0.len()
+    if if sig.1 { args.len() < want } else { args.len() != want } {
+        fail BadQuery { message: "Expected ${if sig.1 { "at least " } else { "" }}$want argument${if want == 1 { "" } else { "s" }} for function $name(), received ${args.len()}" }
+    }
+    for i in 0..want {
+        let is_ref = q.steps[kids[i]].kind == .Ref
+        if sig.0[i].len() > 0 && sig.0[i][0] == "expref" { if !is_ref { fail wrong_kind(name, args[i], type_word(args[i]), sig.0[i]) } }
+        else if is_ref && sig.0[i].len() > 0 { fail wrong_kind(name, text_of("<jmespath.visitor._Expression object>"), "expref", sig.0[i]) }
+        else { check_kind(name, args[i], sig.0[i])? }
+    }
+    match name {
+        "abs" => match args[0] { .Num(n) => .Num(if n.starts_with("-") { "${n[1..]}" } else { n.clone() }), _ => { let f = to_float(args[0]); .Float(if f < 0.0 { -f } else { f }) } }
+        "ceil" | "floor" => match args[0] {
+            .Num(n) => .Num(n.clone())
+            _ => { let f = to_float(args[0]); let low = std.f64.floor(f); .Num("${(if name == "ceil" && low < f { low + 1.0 } else { low }).to_i64()}") }
+        }
+        "avg" => {
+            let .List(l) = args[0] else { return .Null }
+            if l.len() == 0 { return .Null }
+            .Float(to_float(total(l)) / l.len().to_f64())
+        }
+        "sum" => match args[0] { .List(l) => total(l), _ => .Null }
+        "not_null" => { for a in args { if !a.is_null() { return a.clone() } }; .Null }
+        "to_array" => match args[0] { .List(_) => args[0].clone(), _ => .List([args[0].clone()]) }
+        "to_string" => match args[0] { .Str(_) => args[0].clone(), _ => .Str(json_text(args[0], Style { tight: true })) }
+        "to_number" => match args[0] {
+            .Num(_) | .Float(_) => args[0].clone()
+            .Str(s) => match py_int(s) { .Some(n) => .Num(n.clone()), .None => match py_parse_float(s) { .Some(f) => .Float(f), .None => .Null } }
+            _ => .Null
+        }
+        "contains" => match args[0] {
+            .List(l) => { for x in l { if same_value(x, args[1]) { return .Bool(true) } }; .Bool(false) }
+            .Str(s) => match args[1] { .Str(x) => .Bool(s.contains(x)), _ => fail BadQuery { message: "'in <string>' requires string as left operand, not ${plain_type(args[1])}" } }
+            _ => .Null
+        }
+        "length" => match args[0] { .Str(s) => whole(char_count(s)), .List(l) => whole(l.len()), .Map(d) => whole(d.len()), _ => .Null }
+        "ends_with" => .Bool(py_str(args[0]).ends_with(py_str(args[1])))
+        "starts_with" => .Bool(py_str(args[0]).starts_with(py_str(args[1])))
+        "reverse" => match args[0] {
+            .Str(s) => { let c = scalars(s); let out: str = ""; let i = c.len(); while i > 0 { i -= 1; std.text.push_scalar(mut out, c[i]) }; .Str(out) }
+            .List(l) => { let out = l.clone(); out.reverse(); .List(out) }
+            _ => .Null
+        }
+        "join" => { let parts: Vec<str> = []; if args[1] is .List(l) { for x in l { parts.push(py_str(x)) } }; .Str(std.text.join(parts, py_str(args[0]))) }
+        "map" => {
+            let of = q.steps[kids[0]].kids[0]
+            let out: Vec<V> = []
+            if args[1] is .List(l) { for x in l { out.push(q.run(of, x)?) } }
+            .List(out)
+        }
+        "max" | "min" => match args[0] {
+            .List(l) => {
+                if l.len() == 0 { return .Null }
+                let best: u64 = 0
+                for i in 1..l.len() { let o = order(l[i], l[best])?; if if name == "max" { o is .Greater } else { o is .Less } { best = i } }
+                l[best].clone()
+            }
+            _ => .Null
+        }
+        "sort" => match args[0] { .List(l) => { let out = l.clone(); out.sort_by { a, b => order(a, b)? }?; .List(out) }, _ => .Null }
+        "merge" => { let out = Dict.new(); for a in args { if a is .Map(d) { for i in 0..d.len() { out.set(d.keys[i], d.values[i].clone()) } } }; .Map(out) }
+        "keys" => match args[0] { .Map(d) => { let out: Vec<V> = []; for k in d.keys { out.push(text_of(k)) }; .List(out) }, _ => .Null }
+        "values" => match args[0] { .Map(d) => .List(d.values.clone()), _ => .Null }
+        "type" => text_of(type_word(args[0]))
+        _ => q.by_key(name, args[0], q.steps[kids[1]].kids[0])?
+    }
+}
+
+priv fn total(l: Vec<V>) -> V {
+    let whole_sum: i64 = 0
+    let real: f64 = 0.0
+    let any = false
+    for x in l { match x { .Num(n) => { whole_sum += std.num.parse_i64(n) ?? 0; real += to_float(x) }, _ => { any = true; real += to_float(x) } } }
+    if any { .Float(real) } else { .Num("$whole_sum") }
+}
+
+/// `sort_by`, `min_by` and `max_by`.
+priv fn Query.by_key(q: Query, name: str, v: V, of: u64) -> V fails { BadQuery } {
+    let .List(l) = v else { return .Null }
+    if l.len() == 0 { return if name == "sort_by" { v.clone() } else { .Null } }
+    let keyed: Vec<(V, u64)> = []
+    let first: str = ""
+    for i in 0..l.len() {
+        let k = q.run(of, l[i])?
+        let word = type_word(k)
+        if name == "sort_by" {
+            if i == 0 {
+                if word != "number" && word != "string" { fail wrong_kind(name, l[0], word, ["string", "number"]) }
+                first = word.clone()
+            }
+            if word != first { fail wrong_kind(name, k, word, [first.clone()]) }
+        } else if word != "number" && word != "string" { fail wrong_kind(name, k, word, ["number", "string"]) }
+        keyed.push((move k, i))
+    }
+    if name == "sort_by" {
+        keyed.sort_by { a, b => match order(a.0, b.0)? { .Equal => a.1.cmp(b.1), o => o } }?
+        let out: Vec<V> = []
+        for k in keyed { out.push(l[k.1].clone()) }
+        return .List(out)
+    }
+    let best: u64 = 0
+    for i in 1..keyed.len() { let o = order(keyed[i].0, keyed[best].0)?; if if name == "max_by" { o is .Greater } else { o is .Less } { best = i } }
+    l[best].clone()
+}

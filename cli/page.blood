@@ -1,0 +1,295 @@
+/// Paged operations: the calls of each page, and all of them as one answer.
+namespace aws
+
+priv const CUT: str = "boto_truncate_amount"
+priv const ENCODED: str = "boto_encoded_keys"
+
+pub struct Walk {
+    c: Client
+    op: Op
+    params: Dict
+    input: Vec<str>
+    output: Vec<Query>
+    more: Option<Query> = .None
+    pub results: Vec<Query>
+    aside: Vec<Query>
+    most: Option<i64> = .None
+    start: Option<str> = .None
+    next_token: Dict
+    before: Option<V> = .None
+    total: i64 = 0
+    first: bool = true
+    over: bool = false
+    /// What is of the whole answer and not of its pages.
+    pub fixed: Dict
+    /// Where to go on, when that was as many as were asked for.
+    pub resume: Option<str> = .None
+    /// A token that came twice.
+    pub stuck: Option<str> = .None
+}
+
+priv fn queries(t: Table, at: u64) -> Vec<Query> {
+    if at == 0 { return [] }
+    let names: Vec<str> = if t.node(at, 0) == 6 { t.names_in(at) } else { [t.str(t.node(at, 1))] }
+    let out: Vec<Query> = []
+    for n in names { match try parse_query(n) { .Ok(q) => out.push(q), .Err(_) => {} } }
+    out
+}
+
+/// `set_value_from_jmespath`: a dotted path in objects.
+pub fn set_at(mut d: Dict, path: str, move v: V) {
+    let cut = path.find(".") ?? path.len()
+    if cut == path.len() { d.set(path, move v); return }
+    let key = "${path[..cut]}"
+    let inner = match d.copy_of(key) { .Map(m) => m.clone(), _ => Dict.new() }
+    set_at(mut inner, "${path[cut + 1..]}", move v)
+    d.set(key, .Map(inner))
+}
+
+priv fn failed(message: str) -> Stop { general("Error during pagination: $message") }
+
+priv fn look(q: Query, v: V) -> V fails { Stop } { try { q.search(v)? } catch { BadQuery { message } => fail general(message) } }
+
+/// Starts on the pages of `op`. `paging` has `StartingToken`, `MaxItems` and `PageSize`.
+pub fn Walk.open(move c: Client, op: Op, params: Dict, paging: Dict) -> Walk fails { Stop } {
+    let input_at = c.t.field(op.pages, "input_token")
+    let input: Vec<str> = if c.t.node(input_at, 0) == 6 { c.t.names_in(input_at) } else { [c.t.str(c.t.node(input_at, 1))] }
+    let limit = c.t.field_str(op.pages, "limit_key")
+    let more = queries(c.t, c.t.field(op.pages, "more_results"))
+    let w = Walk {
+        op, params: params.clone(), input, output: queries(c.t, c.t.field(op.pages, "output_token")),
+        results: queries(c.t, c.t.field(op.pages, "result_key")), aside: queries(c.t, c.t.field(op.pages, "non_aggregate_keys")),
+        next_token: Dict.new(), fixed: Dict.new(), c,
+    }
+    if more.len() > 0 { w.more = .Some(more[0].clone()) }
+    for k in w.input { w.next_token.push(k, .Null) }
+    if !paging.copy_of("MaxItems").is_null() { w.most = .Some(std.num.parse_i64(py_str(paging.copy_of("MaxItems"))) ?? 0) }
+    if paging.copy_of("StartingToken") is .Str(s) { w.start = .Some(s.clone()) }
+    if paging.has("PageSize") {
+        let size = py_str(paging.copy_of("PageSize"))
+        let text = false
+        if w.op.input != 0 { if w.c.t.member_named(w.c.t.shape(w.c.t.at_ref(w.op.input - 1).shape), limit) is .Some(m) { text = w.c.t.shape(w.c.t.at_ref(m.to).shape).kind == STRING } }
+        w.params.set(limit, if text { .Str(size) } else { .Num(size) })
+    }
+    w
+}
+
+/// The token a user gave: the tokens it holds, and how many items of its page were had.
+priv fn Walk.given(w: Walk, text: str) -> (Dict, i64) fails { Stop } {
+    let read = match lenient_base64(text) { .Some(b) => match try std.text.from_utf8(b) { .Ok(s) => s, .Err(_) => "" }, .None => "" }
+    let v = try { parse_json(read)? } catch { _ => V.Null }
+    if v is .Map(d) {
+        let out = d.clone()
+        if out.take(ENCODED) is .Some(paths) {
+            if paths is .List(l) { for p in l { if p is .List(own) { if blobbed(.Map(out.clone()), own, 0) is .Map(now) { out = now.clone() } } } }
+        }
+        let had = std.num.parse_i64(py_str(out.copy_of(CUT))) ?? 0
+        let _ = out.take(CUT)
+        return (out, had)
+    }
+    let parts = text.split("___")
+    let had: i64 = 0
+    if parts.len() == w.input.len() + 1 {
+        let last: Option<i64> = try std.num.parse_i64(parts[parts.len() - 1])
+        match last { .Some(n) => { had = n; let _ = try parts.pop() }, .None => parts = [text.clone()] }
+    }
+    if parts.len() > w.input.len() { fail general("Bad starting token: $text") }
+    let out = Dict.new()
+    for i in 0..w.input.len() { out.push(w.input[i], if i < parts.len() && parts[i] != "None" { text_of(parts[i]) } else { .Null }) }
+    (out, had)
+}
+
+/// Puts a token into the parameters. Blobs in it are decoded there, and so in what the token is from then on.
+priv fn Walk.inject(mut w: Walk, token: Dict) -> Dict fails { Stop } {
+    for i in 0..token.len() {
+        let none = match token.values[i] { .Null => true, .Str(s) => s == "None", _ => false }
+        if none { let _ = w.params.take(token.keys[i]) } else { w.params.set(token.keys[i], token.values[i].clone()) }
+    }
+    let out = token.clone()
+    if w.c.g.raw_blobs || w.op.input == 0 { return out }
+    if decoded_blobs(w.c.t, w.op.input - 1, .Map(w.params.clone()))? is .Map(d) { w.params = d.clone() }
+    for i in 0..out.len() { if out.values[i] is .Map(_) | .List(_) { out.values[i] = w.params.copy_of(out.keys[i]) } }
+    out
+}
+
+priv fn Walk.stop_at(mut w: Walk, token: Dict) fails { Stop } {
+    let want = w.input.clone()
+    if token.has(CUT) { want.push(CUT.clone()) }
+    let have = token.keys.clone()
+    want.sort_by { a, b => a.cmp(b) }
+    have.sort_by { a, b => a.cmp(b) }
+    if want != have { fail general("Bad starting token: ${py_show(.Map(token.clone()))}") }
+    let paths: Vec<V> = []
+    let plain = match unblobbed(.Map(token.clone()), [], mut paths) { .Map(d) => d.clone(), _ => Dict.new() }
+    if paths.len() > 0 { plain.push(ENCODED, .List(paths)) }
+    w.resume = .Some(to_base64(json_text(.Map(plain), Style { indent: 0 })))
+}
+
+/// `TokenEncoder`: blobs as text, and where they are.
+priv fn unblobbed(v: V, path: Vec<V>, mut paths: Vec<V>) -> V {
+    match v {
+        .Bytes(b) => { paths.push(.List(path.clone())); .Str(to_base64(b)) }
+        .Map(d) => {
+            let out = Dict.new()
+            for i in 0..d.len() { let own = path.clone(); own.push(text_of(d.keys[i])); out.push(d.keys[i], unblobbed(d.values[i], own, mut paths)) }
+            .Map(out)
+        }
+        .List(l) => {
+            let out: Vec<V> = []
+            for i in 0..l.len() { let own = path.clone(); own.push(whole(i)); out.push(unblobbed(l[i], own, mut paths)) }
+            .List(out)
+        }
+        _ => v.clone()
+    }
+}
+
+/// Makes the text at `path` the blob it was.
+priv fn blobbed(v: V, path: Vec<V>, at: u64) -> V {
+    if at == path.len() { return match v { .Str(s) => match lenient_base64(s) { .Some(b) => .Bytes(b.clone()), .None => v.clone() }, _ => v.clone() } }
+    match v {
+        .Map(d) => { let out = d.clone(); let key = py_str(path[at]); if out.has(key) { out.set(key, blobbed(d.copy_of(key), path, at + 1)) }; .Map(out) }
+        .List(l) => { let out = l.clone(); let i = std.num.parse_u64(py_str(path[at])) ?? l.len(); if i < l.len() { out[i] = blobbed(l[i], path, at + 1) }; .List(out) }
+        _ => v.clone()
+    }
+}
+
+priv fn length(v: V) -> i64 { match v { .List(l) => l.len().to_i64(), .Str(s) => char_count(s).to_i64(), .Map(d) => d.len().to_i64(), _ => 0 } }
+
+/// `v[from..to]` as Python slices.
+priv fn slice(v: V, from: i64, to: Option<i64>) -> V {
+    match v {
+        .List(l) => {
+            let n = l.len().to_i64()
+            let end = match to { .Some(t) => if t < 0 { std.num.max(n + t, 0) } else { std.num.min(t, n) }, .None => n }
+            let out: Vec<V> = []
+            let i = std.num.min(std.num.max(from, 0), n)
+            while i < end { out.push(l[i.to_u64()].clone()); i += 1 }
+            .List(out)
+        }
+        _ => v.clone()
+    }
+}
+
+/// The next page, or `None` after the last.
+pub fn Walk.next(mut w: Walk) -> Option<V> needs { World } fails { Stop } {
+    if w.stuck is .Some(token) { fail failed("The same next token was received twice: $token") }
+    if w.over { return .None }
+    let skipped: i64 = 0
+    if w.first {
+        if w.start is .Some(text) { let (token, had) = w.given(text)?; skipped = had; w.next_token = token.clone(); let _ = w.inject(token)? }
+    }
+    let answer = w.c.must(w.op, .Map(w.params.clone()), .None)?
+    let page = match move answer { .Map(d) => d, _ => Dict.new() }
+    // As the reference has it: the blobs right in a key of DynamoDB are blobs again at once.
+    if w.c.service == "dynamodb" && page.copy_of("LastEvaluatedKey") is .Map(key) {
+        let own = key.clone()
+        for i in 0..own.len() {
+            let .Map(v) = own.values[i] else { continue }
+            if v.copy_of("B") is .Str(s) && lenient_base64(s) is .Some(b) { let now = v.clone(); now.set("B", .Bytes(b.clone())); own.values[i] = .Map(now) }
+        }
+        page.set("LastEvaluatedKey", .Map(own))
+    }
+    let main = w.results[0].clone()
+    if w.first {
+        if w.start.is_some() {
+            let all = look(main, .Map(page.clone()))?
+            set_at(mut page, main.shown(), if all is .List(_) | .Str(_) { slice(all, skipped, .None) } else { .Null })
+            for i in 1..w.results.len() {
+                let sample = look(w.results[i], .Map(page.clone()))?
+                let empty: V = match sample { .List(_) => .List([]), .Str(_) => .Str(""), .Num(_) | .Float(_) | .Bool(_) => .Num("0"), _ => .Null }
+                set_at(mut page, w.results[i].shown(), move empty)
+            }
+        }
+        w.first = false
+        for q in w.aside { let v = look(q, .Map(page.clone()))?; set_at(mut w.fixed, q.shown(), move v) }
+    } else { skipped = 0 }
+    let here = look(main, .Map(page.clone()))?
+    let n = length(here)
+    if w.most is .Some(most) {
+        let over = w.total + n - most
+        if over > 0 {
+            let keep = n - over
+            set_at(mut page, main.shown(), if here.is_null() { .List([]) } else { slice(here, 0, .Some(keep)) })
+            let token = w.next_token.clone()
+            token.set(CUT, .Num("${keep + skipped}"))
+            w.stop_at(token)?
+            w.over = true
+            return .Some(.Map(page))
+        }
+    }
+    w.total += n
+    let token = Dict.new()
+    let goes_on = match w.more { .Some(q) => look(q, .Map(page.clone()))?.truthy(), .None => true }
+    let any = false
+    if goes_on {
+        for i in 0..std.num.min(w.input.len(), w.output.len()) {
+            let v = look(w.output[i], .Map(page.clone()))?
+            if v.truthy() { any = true } else { v = .Null }
+            token.set(w.input[i], move v)
+        }
+    }
+    if !any { w.over = true; return .Some(.Map(page)) }
+    if w.most is .Some(most) && w.total == most { w.stop_at(token)?; w.over = true; return .Some(.Map(page)) }
+    if w.before is .Some(b) { if same_value(b, .Map(token.clone())) { w.stuck = .Some(py_show(.Map(token.clone()))); return .Some(.Map(page)) } }
+    let used = w.inject(token)?
+    w.before = .Some(.Map(used.clone()))
+    w.next_token = used
+    .Some(.Map(page))
+}
+
+priv fn plus(a: V, b: V) -> V {
+    match a {
+        .List(l) => { let out = l.clone(); if b is .List(m) { for x in m { out.push(x.clone()) } }; .List(out) }
+        .Str(s) => .Str("$s${py_str(b)}")
+        .Num(x) => match b { .Num(y) => .Num("${(std.num.parse_i64(x) ?? 0) + (std.num.parse_i64(y) ?? 0)}"), .Float(g) => .Float((std.num.parse_f64(x) ?? 0.0) + g), _ => a.clone() }
+        .Float(f) => match b { .Float(g) => .Float(f + g), .Num(y) => .Float(f + (std.num.parse_f64(y) ?? 0.0)), _ => a.clone() }
+        _ => a.clone()
+    }
+}
+
+priv fn merge(mut into: Dict, from: Dict) {
+    for i in 0..from.len() {
+        let key = from.keys[i].clone()
+        if from.values[i] is .Map(inner) {
+            if into.copy_of(key) is .Map(own) { let both = own.clone(); merge(mut both, inner); into.set(key, .Map(both)); continue }
+        }
+        into.set(key, from.values[i].clone())
+    }
+}
+
+/// `build_full_result`.
+pub fn Walk.whole(mut w: Walk) -> V needs { World } fails { Stop } {
+    let all = Dict.new()
+    // The lists that grow, held apart so that no page copies those before it.
+    let grown: Vec<Option<Vec<V>>> = []
+    for _ in 0..w.results.len() { grown.push(.None) }
+    while w.next()? is .Some(page) {
+        for i in 0..w.results.len() {
+            let v = look(w.results[i], page)?
+            if v.is_null() { continue }
+            let path = w.results[i].shown()
+            if grown[i].is_some() {
+                if v is .List(more) { let held = std.mem.replace(mut grown[i], .None); if move held is .Some(list) { for x in more { list.push(x.clone()) }; grown[i] = .Some(list) } }
+                continue
+            }
+            let was = look(w.results[i], .Map(all.clone()))?
+            if was.is_null() {
+                if v is .List(l) { grown[i] = .Some(l.clone()); set_at(mut all, path, .List([.Null])) } else { set_at(mut all, path, move v) }
+            } else { set_at(mut all, path, plus(was, v)) }
+        }
+    }
+    for i in 0..grown.len() {
+        let held = std.mem.replace(mut grown[i], .None)
+        if move held is .Some(list) { set_at(mut all, w.results[i].shown(), .List(list)) }
+    }
+    merge(mut all, w.fixed)
+    if w.resume is .Some(t) { all.set("NextToken", text_of(t)) }
+    .Map(all)
+}
+
+/// What text output has of a page.
+pub fn Walk.part(w: Walk, page: V, first: bool) -> V fails { Stop } {
+    let out = if first { w.fixed.clone() } else { Dict.new() }
+    for q in w.results { let v = look(q, page)?; set_at(mut out, q.shown(), move v) }
+    .Map(out)
+}

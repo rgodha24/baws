@@ -1,0 +1,663 @@
+/// Asks a person at a terminal: lines with suggestions, and lists to pick from. Both look and edit
+/// as in `prompt_toolkit`, which the reference asks with. Every key draws all of it anew.
+namespace aws
+
+/// What an answer has to be.
+@derive(Eq, Copy)
+pub enum Check { Nothing, Needed, Url, Scopes }
+
+pub struct Question {
+    pub prompt: str
+    /// The answers it suggests, and what there is to say of each.
+    pub words: Vec<(str, str)> = []
+    pub check: Check = .Nothing
+    /// Whether there is an answer already, which stays when nothing is typed.
+    pub usual: bool = false
+    /// What is shown at the bottom while the answer is the name of one of these.
+    pub known: Option<Dict> = .None
+}
+
+/// What was typed and not used yet, which may be for the next question.
+pub struct Typist { held: Vec<u8> = [], warned: bool = false }
+
+priv struct Key { name: str, text: str = "" }
+
+priv const USUAL_LOOK: str = "\u{1b}[0m"
+priv const GRAY: str = "\u{1b}[0;38;5;102m"
+priv const WRONG: str = "\u{1b}[0;38;5;231;48;5;52m"
+priv const ITEM: str = "\u{1b}[0;38;5;16;48;5;250m"
+priv const ITEM_NOW: str = "\u{1b}[0;38;5;102;48;5;231;7m"
+priv const NOTE: str = "\u{1b}[0;38;5;16;48;5;246m"
+priv const NOTE_NOW: str = "\u{1b}[0;38;5;16;48;5;248m"
+priv const GROOVE: str = "\u{1b}[0;48;5;248m"
+priv const HANDLE: str = "\u{1b}[0;48;5;238m"
+
+pub fn interrupted() -> Stop needs { std.sys.Stdio } { print("\n"); Stop { code: 130, text: "" } }
+
+// The keys.
+
+priv fn raw_terminal() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let mode = (try std.sys.Tty.raw_mode(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    mode
+}
+
+priv fn put_back(mode: Option<std.sys.TtyMode>) needs { std.sys.Tty } {
+    let .Some(m) = mode else { return }
+    let fd = std.os.from_raw(0)
+    let _ = try std.sys.Tty.restore(fd, m)
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn screen_size() -> (u64, u64) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    match size { .Some(s) => if s.rows == 0 || s.cols == 0 { (24, 80) } else { (s.rows.to_u64(), s.cols.to_u64()) }, .None => (24, 80) }
+}
+
+/// Whether more is typed within the time.
+priv fn typing(millis: u64) -> bool needs { std.sys.Poll } {
+    let fd = std.os.from_raw(0)
+    let yes = readable(fd, millis * 1_000_000)
+    let _ = std.os.into_raw(move fd)
+    yes
+}
+
+/// Waits for more to be typed. False when nothing ever will be.
+priv fn Typist.hear(mut t: Typist) -> bool needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in_max(mut got, 4096) ?? 0
+    for b in got.view_of() { t.held.push(b) }
+    n > 0
+}
+
+priv fn Typist.drop(mut t: Typist, from: u64, to: u64) {
+    let rest: Vec<u8> = []
+    for i in 0..t.held.len() { if i < from || i >= to { rest.push(t.held[i]) } }
+    t.held = move rest
+}
+
+/// Takes the terminal's answer to where the cursor is out of what was typed.
+priv fn Typist.report(mut t: Typist) -> Option<u64> {
+    let i: u64 = 0
+    while i + 2 < t.held.len() {
+        if t.held[i] == 0x1b && t.held[i + 1] == '[' {
+            let k = i + 2
+            while k < t.held.len() && (is_digit(t.held[k]) || t.held[k] == ';') { k += 1 }
+            if k < t.held.len() && t.held[k] == 'R' {
+                let row = std.num.parse_u64(std.text.from_utf8_lossy(t.held.view_range(i + 2, k)).split(";")[0]) ?? 1
+                t.drop(i, k + 1)
+                return .Some(row)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn starts_paste(b: [u8]) -> bool { b.len >= 6 && std.text.from_utf8_lossy(b[..6]) == "\u{1b}[200~" }
+
+/// The key at the start of `b` and its length, or `None` when it takes more to tell.
+priv fn key_in(b: [u8]) -> Option<(Key, u64)> {
+    if b.len == 0 { return .None }
+    let c = b[0]
+    if c == 0x1b {
+        if b.len == 1 { return .None }
+        if b[1] == '\t' { return .Some((Key { name: "s-tab" }, 2)) }
+        if b[1] == 'O' {
+            if b.len == 2 { return .None }
+            let name = arrow(b[2])
+            return .Some(if name == "" { (Key { name: "escape" }, 1) } else { (Key { name }, 3) })
+        }
+        if b[1] != '[' { return .Some((Key { name: "escape" }, 1)) }
+        let i: u64 = 2
+        while i < b.len && b[i] >= 0x20 && b[i] < 0x40 { i += 1 }
+        if i == b.len { return .None }
+        if starts_paste(b) {
+            for k in 6..b.len { if b[k] == 0x1b && k + 6 <= b.len && std.text.from_utf8_lossy(b[k..k + 6]) == "\u{1b}[201~" { return .Some((Key { name: "paste", text: std.text.from_utf8_lossy(b[6..k]).replace("\r\n", "\n").replace("\r", "\n") }, k + 6)) } }
+            return .None
+        }
+        return .Some((Key { name: control(std.text.from_utf8_lossy(b[2..i]).split(";"), b[i]) }, i + 1))
+    }
+    if c == 0x7f { return .Some((Key { name: "c-h" }, 1)) }
+    if c < 0x20 { return .Some((Key { name: if c == 0 { "c-@" } else { "c-${std.text.from_utf8_lossy([c + 96])}" }, text: std.text.from_utf8_lossy([c]) }, 1)) }
+    let size: u64 = if c < 0x80 { 1 } else if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+    if size > b.len { return .None }
+    .Some((Key { name: "", text: std.text.from_utf8_lossy(b[..size]) }, size))
+}
+
+priv fn arrow(b: u8) -> str { match b { 'A' => "up", 'B' => "down", 'C' => "right", 'D' => "left", 'H' => "home", 'F' => "end", _ => "" } }
+
+/// The key of a control sequence; one that does nothing is `ignore`.
+priv fn control(given: Vec<str>, last: u8) -> str {
+    let base = arrow(last)
+    let how = given[given.len() - 1].clone()
+    if last == 'Z' { return "s-tab" }
+    if last == '~' {
+        if given.len() == 3 && given[0] == "27" && given[2] == "13" { return "c-m" }
+        base = match given[0] { "1" | "7" => "home", "4" | "8" => "end", "3" => "delete", "" => "s-tab", _ => "" }
+        if given.len() == 1 { how = "" }
+    }
+    if base == "" { return "ignore" }
+    match how { "" | "1" => base, "2" => if base == "up" || base == "down" { "ignore" } else { base }, "3" => "m-$base", "5" => "c-$base", _ => "ignore" }
+}
+
+/// The next key. `eof` when there will be none, `row` when the terminal said where the cursor is.
+priv fn Typist.next(mut t: Typist, mut row: Option<u64>) -> Key needs { std.sys.Stdio, std.sys.Poll } {
+    loop {
+        if t.report() is .Some(r) { row = .Some(r); return Key { name: "row" } }
+        if key_in(t.held.view_of()) is .Some(found) { t.drop(0, found.1); return found.0.clone() }
+        // An escape that nothing follows soon is the key of that name.
+        if t.held.len() > 0 && t.held[0] == 0x1b && !starts_paste(t.held.view_of()) && !typing(500) { t.drop(0, 1); return Key { name: "escape" } }
+        if !t.hear() { return Key { name: "eof" } }
+    }
+}
+
+// The line.
+
+priv struct Offer { word: str, note: str }
+
+/// What is suggested: for which text, where in it, and which one is chosen.
+priv struct Menu { chars: Vec<str>, at: u64, cut: u64, offers: Vec<Offer>, chosen: Option<u64> = .None, scroll: u64 = 0 }
+
+priv struct Desk {
+    chars: Vec<str> = []
+    at: u64 = 0
+    menu: Option<Menu> = .None
+    wrong: str = ""
+    cut: Vec<str> = []
+    past: Vec<(Vec<str>, u64)> = []
+    last: str = ""
+}
+
+
+priv fn run_of(chars: Vec<str>, from: u64, to: u64) -> str { let out: str = ""; for i in from..to { out.push(chars[i]) }; out }
+
+priv fn Desk.text(d: Desk) -> str { run_of(d.chars, 0, d.chars.len()) }
+
+priv fn is_gap(c: str) -> bool { std.text.trim(c) == "" }
+
+/// 0 for a blank, 1 for what words are made of, 2 for other signs.
+priv fn kind_of(c: str) -> u8 { if is_gap(c) { return 0 }; let b = c.byte(0); if is_digit(b) || b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { 1 } else { 2 } }
+
+/// Where the word before the cursor starts; `wide` ones end at blanks only.
+priv fn Desk.word_start(d: Desk, wide: bool) -> Option<u64> {
+    let i = d.at
+    while i > 0 && is_gap(d.chars[i - 1]) { i -= 1 }
+    if i == 0 { return .None }
+    let kind = kind_of(d.chars[i - 1])
+    while i > 0 && !is_gap(d.chars[i - 1]) && (wide || kind_of(d.chars[i - 1]) == kind) { i -= 1 }
+    .Some(i)
+}
+
+/// Where the next word ends.
+priv fn Desk.word_end(d: Desk) -> Option<u64> {
+    let i = d.at + 1
+    while i < d.chars.len() && is_gap(d.chars[i]) { i += 1 }
+    if i >= d.chars.len() { return .None }
+    let kind = kind_of(d.chars[i])
+    while i < d.chars.len() && kind_of(d.chars[i]) == kind { i += 1 }
+    .Some(i)
+}
+
+/// Where the next word starts, which is not the one the cursor is at the start of.
+priv fn Desk.word_next(d: Desk) -> u64 {
+    let i = d.at
+    if i < d.chars.len() && !is_gap(d.chars[i]) { let kind = kind_of(d.chars[i]); while i < d.chars.len() && kind_of(d.chars[i]) == kind { i += 1 } }
+    while i < d.chars.len() && is_gap(d.chars[i]) { i += 1 }
+    i
+}
+
+priv fn Desk.move_to(mut d: Desk, at: u64) { if at != d.at { d.at = at; d.menu = .None } }
+
+/// Puts `chars` in place of those from `from` to `to`, with the cursor after them.
+priv fn Desk.swap(mut d: Desk, from: u64, to: u64, chars: Vec<str>) {
+    if from == to && chars.len() == 0 { return }
+    let out: Vec<str> = []
+    for i in 0..from { out.push(d.chars[i].clone()) }
+    for c in chars { out.push(c.clone()) }
+    for i in to..d.chars.len() { out.push(d.chars[i].clone()) }
+    d.chars = move out
+    d.at = from + chars.len()
+    d.menu = .None
+    d.wrong = ""
+}
+
+/// Takes characters out, and says which.
+priv fn Desk.take(mut d: Desk, from: u64, to: u64) -> Vec<str> {
+    let gone: Vec<str> = []
+    for i in from..to { gone.push(d.chars[i].clone()) }
+    d.swap(from, to, [])
+    gone
+}
+
+/// What may be meant by the word before the cursor.
+priv fn Desk.offers(d: Desk, q: Question) -> (u64, Vec<Offer>) {
+    // Blanks after a word are part of it, so nothing goes on after them.
+    let from = d.word_start(true) ?? d.at
+    let typed = run_of(d.chars, from, d.at)
+    let out: Vec<Offer> = []
+    for w in q.words { if w.0.starts_with(typed) { out.push(Offer { word: w.0.clone(), note: w.1.clone() }) } }
+    (d.at - from, out)
+}
+
+priv fn Desk.suggest(mut d: Desk, q: Question) {
+    let (cut, offers) = d.offers(q)
+    let idle = offers.len() == 0 || offers.len() == 1 && letters(offers[0].word).len() == cut
+    d.menu = if idle { .None } else { .Some(Menu { chars: d.chars.clone(), at: d.at, cut, offers: move offers }) }
+}
+
+priv fn Desk.insert(mut d: Desk, text: str, q: Question) { d.swap(d.at, d.at, letters(text)); d.suggest(q) }
+
+/// Goes to an offer, or back to what was typed.
+priv fn Desk.choose(mut d: Desk, which: Option<u64>) {
+    let .Some(m) = d.menu.clone() else { return }
+    d.chars = m.chars.clone()
+    d.at = m.at
+    if which is .Some(i) { d.swap(m.at - m.cut, m.at, letters(m.offers[i].word)) }
+    m.chosen = which.clone()
+    d.menu = .Some(m)
+    d.wrong = ""
+}
+
+priv fn Desk.step(mut d: Desk, forward: bool) {
+    let .Some(m) = d.menu.clone() else { return }
+    let last = m.offers.len() - 1
+    d.choose(match m.chosen {
+        .None => .Some(if forward { 0 } else { last })
+        .Some(i) => if forward { if i == last { .None } else { .Some(i + 1) } } else { if i == 0 { .None } else { .Some(i - 1) } }
+    })
+}
+
+/// Tab: what all offers have in common, then one after the other.
+priv fn Desk.complete(mut d: Desk, q: Question) {
+    if d.menu.is_some() { d.step(true); return }
+    d.suggest(q)
+    let .Some(m) = d.menu.clone() else { return }
+    let first = letters(m.offers[0].word)
+    let same = first.len()
+    for o in m.offers { let own = letters(o.word); let n: u64 = 0; while n < same && n < own.len() && own[n] == first[n] { n += 1 }; same = n }
+    if same <= m.cut { return }
+    let more: Vec<str> = []
+    for i in m.cut..same { more.push(first[i].clone()) }
+    d.swap(d.at, d.at, more)
+    if m.offers.len() > 1 { d.menu = .Some(Menu { chars: d.chars.clone(), at: d.at, cut: same, offers: m.offers.clone() }) }
+}
+
+priv fn Desk.undo(mut d: Desk) {
+    while d.past.len() > 0 {
+        let was = d.past.pop() ?? return
+        if run_of(was.0, 0, was.0.len()) != d.text() { d.chars = was.0.clone(); d.at = was.1; d.menu = .None; d.wrong = ""; return }
+    }
+}
+
+priv fn valid_url(u: str) -> bool {
+    let p = split_url(u)
+    let host = "${p.authority[(match try p.authority.find("@") { .Ok(i) => i + 1, .Err(_) => 0 })..]}"
+    host != "" && is_host(host)
+}
+
+/// What is wrong with an answer, or nothing.
+priv fn Question.fault(q: Question, text: str) -> str {
+    match q.check {
+        .Nothing => ""
+        .Needed => if text != "" || q.usual { "" } else { "A value is required" }
+        .Url => if text == "" && q.usual || valid_url(text) { "" } else { "Not a valid Start URL" }
+        .Scopes => {
+            for part in text.split(",") { for c in letters(std.text.trim(part)) { if is_gap(c) { return "Scope values must be separated by commas" } } }
+            ""
+        }
+    }
+}
+
+/// Does what a key says. True when the line is done.
+priv fn Desk.press(mut d: Desk, key: Key, meta: bool, q: Question) -> bool needs { std.sys.Stdio } {
+    let name = if key.name == "" && !meta { "insert" } else if meta && !key.name.contains("m-") { "m-${key.name}${if key.name == "" { key.text.clone() } else { "" }}" } else { key.name.clone() }
+    let again = d.last == name
+    d.last = name.clone()
+    if name != "c-_" && name != "c-\u{7f}" && !(again && (name == "insert" || name == "c-h" || name == "delete")) {
+        let n = d.past.len()
+        if n > 0 && run_of(d.past[n - 1].0, 0, d.past[n - 1].0.len()) == d.text() { d.past[n - 1].1 = d.at } else { d.past.push((d.chars.clone(), d.at)) }
+    }
+    let end = d.chars.len()
+    match name {
+        "insert" => d.insert(key.text, q)
+        "paste" => d.insert(key.text, q)
+        "c-z" => d.insert(key.text, q)
+        "c-m" | "c-j" | "c-o" | "m-c-m" | "m-c-j" => {
+            d.wrong = q.fault(d.text())
+            if d.wrong == "" { return true }
+            d.move_to(end)
+        }
+        "c-a" | "home" | "c-home" => d.move_to(0)
+        "c-e" | "end" | "c-end" | "m-<" | "m->" => d.move_to(end)
+        "c-b" | "left" => if d.at > 0 { d.move_to(d.at - 1) }
+        "c-f" | "right" => if d.at < end { d.move_to(d.at + 1) }
+        "c-left" | "m-left" | "m-b" => if d.word_start(false) is .Some(i) { d.move_to(i) }
+        "c-right" | "m-f" => if d.word_end() is .Some(i) { d.move_to(i) }
+        "m-right" => d.move_to(d.word_next())
+        "c-h" => if d.at > 0 { let _ = d.take(d.at - 1, d.at) } else { print("\u{7}") }
+        "delete" | "m-delete" | "c-d" => if d.at < end { let _ = d.take(d.at, d.at + 1) } else { print("\u{7}") }
+        "c-k" => d.cut = d.take(d.at, end)
+        "c-u" => d.cut = d.take(0, d.at)
+        "c-w" | "m-c-h" => {
+            if d.at == 0 { print("\u{7}"); return false }
+            let gone = d.take(d.word_start(name == "c-w") ?? 0, d.at)
+            if again { for c in d.cut { gone.push(c.clone()) } }
+            d.cut = move gone
+        }
+        "m-d" | "c-delete" => if d.word_end() is .Some(i) {
+            let gone = d.take(d.at, i)
+            if again { let all = d.cut.clone(); for c in gone { all.push(c.clone()) }; gone = move all }
+            d.cut = move gone
+        }
+        "c-y" => d.swap(d.at, d.at, d.cut)
+        "m-\\" => {
+            let from = d.at
+            let to = d.at
+            while from > 0 && is_gap(d.chars[from - 1]) { from -= 1 }
+            while to < end && is_gap(d.chars[to]) { to += 1 }
+            let _ = d.take(from, to)
+        }
+        "m-u" | "m-l" | "m-c" => {
+            let to = d.word_end() ?? end
+            let word = run_of(d.chars, d.at, to)
+            let new: str = ""
+            let inside = false
+            for c in letters(word) {
+                new.push(if name == "m-l" || name == "m-c" && inside { std.text.lower(c) } else { upper(c) })
+                inside = c.byte(0) >= 'a' && c.byte(0) <= 'z' || c.byte(0) >= 'A' && c.byte(0) <= 'Z'
+            }
+            d.swap(d.at, to, letters(new))
+            d.suggest(q)
+        }
+        "c-t" => if d.at > 0 {
+            if d.at < end { d.move_to(d.at + 1) }
+            if d.at >= 2 { d.swap(d.at - 2, d.at, [d.chars[d.at - 1].clone(), d.chars[d.at - 2].clone()]) }
+        }
+        "c-i" => d.complete(q)
+        "s-tab" | "up" | "c-p" => d.step(false)
+        "down" | "c-n" => d.step(true)
+        "m-/" => if d.menu.is_some() { d.step(true) } else { d.suggest(q); d.choose(.Some(0)) }
+        "m-*" => {
+            let all: Vec<str> = []
+            for o in d.offers(q).1 { all.push(o.word.clone()) }
+            d.insert(std.text.join(all, " "), q)
+        }
+        "c-g" => { d.menu = .None; d.wrong = "" }
+        "c-_" | "c-\u{7f}" => d.undo()
+        // An escape before what it means nothing to is as if it weren't there.
+        _ => if meta && key.name == "" { if !is_digit(key.text.byte(0)) && !"wtaey._#-".contains(key.text) { d.insert(key.text, q) } } else if meta && !key.name.starts_with("m-") { return d.press(key, false, q) }
+    }
+    false
+}
+
+priv fn upper(c: str) -> str { if c.byte(0) >= 'a' && c.byte(0) <= 'z' { std.text.from_utf8_lossy([c.byte(0) - 32]) } else { c.clone() } }
+
+// The picture.
+
+/// What a place on the screen holds: control characters are written out.
+priv fn drawn(c: str) -> str { let b = c.byte(0); if b == 0x7f { "^?" } else if b < 0x20 { "^${std.text.from_utf8_lossy([b + 64])}" } else { c.clone() } }
+
+priv fn width_of(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() { let d = std.text.decode_char(s, i); n += if is_double(d.c) { 2 } else { 1 }; i += d.len }
+    n
+}
+
+/// Cuts a text to a width, with dots for what is gone.
+priv fn trimmed(s: str, width: u64) -> str {
+    if width_of(s) <= width { return s.clone() }
+    let room = if width > 3 { width - 3 } else { 0 }
+    let out: str = ""
+    let n: u64 = 0
+    for c in letters(s) { let w = width_of(c); if n + w > room { break }; out.push(c); n += w }
+    out.push("..."[..std.num.min(3, width)])
+    out
+}
+
+/// The part of the screen that is drawn on: how high it is, and in which row the cursor is.
+priv struct Slate { rows: u64, cols: u64, height: u64 = 0, row: u64 = 0, out: str = "" }
+
+priv fn Slate.go(mut s: Slate, row: u64, col: u64) {
+    if row < s.row { s.out.push("\u{1b}[${s.row - row}A") }
+    if row > s.row { s.out.push("\u{1b}[${row - s.row}B") }
+    s.out.push("\r")
+    if col > 0 { s.out.push("\u{1b}[${col}C") }
+    s.row = row
+}
+
+/// Makes room, which moves up what is above when there is too little below.
+priv fn Slate.grow(mut s: Slate, height: u64) {
+    let h = std.num.min(height, s.rows)
+    if h <= s.height { return }
+    s.go(0, 0)
+    for _ in 1..h { s.out.push("\r\n") }
+    s.row = h - 1
+    s.height = h
+}
+
+priv fn Slate.clear(mut s: Slate) { s.go(0, 0); s.out.push("\u{1b}[J") }
+
+priv fn Slate.show(mut s: Slate) needs { std.sys.Stdio } { print("\u{1b}[?25l${s.out}\u{1b}[?25h"); s.out = "" }
+
+/// How far a list is scrolled for one row of it to be seen, with `edge` more on both sides.
+priv fn scrolled(now: u64, at: u64, height: u64, count: u64, edge: u64) -> u64 {
+    let over = std.num.min(edge, at)
+    let under = std.num.min(edge, count - 1 - at)
+    let to = now
+    if to + height > count { to = if count > height { count - height } else { 0 } }
+    if to + over > at { to = at - over }
+    if to + height < at + 1 + under { to = at + 1 + under - height }
+    to
+}
+
+/// The bar beside a list: whether its handle is in the row.
+priv fn on_handle(row: u64, height: u64, count: u64, scroll: u64) -> bool {
+    let long = std.num.max(1u64, height * std.num.min(height, count) / count)
+    let top = height * scroll / count
+    row >= top && row <= top + long
+}
+
+priv fn Slate.menu(mut s: Slate, mut m: Menu, row: u64, col: u64, room: u64) {
+    let count = m.offers.len()
+    let high = std.num.min(16, count)
+    let top = row + 1
+    if high + top > room { if room + 1 >= 2 * top { high = if room > top { room - top } else { 0 } } else { high = std.num.min(high, row); top = row - high } }
+    if high == 0 { return }
+    let wide: u64 = 5
+    let noted: u64 = 0
+    for o in m.offers { wide = std.num.max(wide, width_of(o.word)); noted = std.num.max(noted, width_of(o.note)) }
+    wide = std.num.min(wide + 2, s.cols - 1)
+    if noted > 0 { noted = std.num.min(noted + 2, s.cols - 1 - wide) }
+    let left = if col + wide + noted + 1 > s.cols { s.cols - wide - noted - 1 } else { col }
+    m.scroll = scrolled(m.scroll, m.chosen ?? 0, high, count, 1)
+    for i in 0..high {
+        let o = m.offers[m.scroll + i]
+        let now = m.chosen is .Some(c) && c == m.scroll + i
+        s.go(top + i, left)
+        let word = trimmed(o.word, wide - 2)
+        s.out.push("${if now { ITEM_NOW } else { ITEM }} $word${spaces((wide - 1 - width_of(word)).to_i64())}")
+        if noted > 2 { let note = trimmed(o.note, noted - 2); s.out.push("${if now { NOTE_NOW } else { NOTE }} $note${spaces((noted - 1 - width_of(note)).to_i64())}") }
+        s.out.push("${if on_handle(i, high, count, m.scroll) { HANDLE } else { GROOVE }} $USUAL_LOOK")
+    }
+}
+
+/// Writes the prompt with the line in rows. Where the cursor and where the menu are, and how many rows.
+priv fn Slate.line(mut s: Slate, q: Question, d: Desk, color: str) -> ((u64, u64), (u64, u64), u64) {
+    let cursor: (u64, u64) = (0, 0)
+    let menu: (u64, u64) = (0, 0)
+    let row: u64 = 0
+    let col: u64 = 0
+    s.out.push(color)
+    let start = letters(q.prompt)
+    let spot = match d.menu { .Some(m) => std.num.min(d.at, m.at), .None => d.at }
+    for i in 0..start.len() + d.chars.len() + 1 {
+        // The cursor has a place after the last character too.
+        let c: str = if i < start.len() { start[i].clone() } else if i < start.len() + d.chars.len() { d.chars[i - start.len()].clone() } else { " " }
+        let cell = if c == "\n" { " " } else { drawn(c) }
+        let w = width_of(cell)
+        if col + w > s.cols { s.out.push("\r\n"); row += 1; col = 0 }
+        if i == start.len() + d.at { cursor = (row, col) }
+        if i == start.len() + spot { menu = (row, col) }
+        if c == "\n" { s.out.push("\r\n"); row += 1; col = 0; continue }
+        if i < start.len() + d.chars.len() { s.out.push(cell) }
+        col += w
+    }
+    if color != "" { s.out.push(USUAL_LOOK) }
+    s.row += row
+    (cursor, menu, row + 1)
+}
+
+/// What is known of the session that is named, which goes to the bottom.
+priv fn Question.footer(q: Question, d: Desk, cols: u64) -> Vec<str> {
+    let .Some(known) = q.known.clone() else { return [] }
+    let name = d.text()
+    if !known.has(name) { return [""] }
+    let rule: str = ""
+    for _ in 0..cols { rule.push("─") }
+    let out: Vec<str> = [rule, "\u{1b}[0;1m${trimmed_to("Configuration for SSO session: $name", cols)}$USUAL_LOOK", ""]
+    for l in json_text(known.copy_of(name), Style { indent: 2 }).split("\n") { out.push(trimmed_to(l, cols)) }
+    out
+}
+
+priv fn trimmed_to(s: str, width: u64) -> str { let out: str = ""; let n: u64 = 0; for c in letters(s) { n += width_of(c); if n > width { break }; out.push(c) }; out }
+
+priv fn Slate.draw(mut s: Slate, q: Question, mut d: Desk, below: Option<u64>) {
+    let (rows, cols) = (s.rows, s.cols)
+    let footer: Vec<str> = if below.is_some() { q.footer(d, cols) } else { [] }
+    let wrong: u64 = if d.wrong == "" { 0 } else { 1 }
+    s.clear()
+    let (cursor, menu, used) = s.line(q, d, "")
+    let need = std.num.max(8u64, used) + wrong + footer.len()
+    let want = std.num.max(need, below ?? 0)
+    if std.num.min(want, rows) > s.height { s.grow(want); s.clear(); let _ = s.line(q, d, "") }
+    // Where all can't fit, the footer is cut short.
+    let least = std.num.min(std.num.max(8u64, used), s.height - std.num.min(s.height, wrong + 1))
+    let room = std.num.max(least, s.height - std.num.min(s.height, wrong + footer.len()))
+    if d.menu.clone() is .Some(m) { s.menu(mut m, menu.0, menu.1, room); d.menu = .Some(m) }
+    if wrong > 0 { s.go(room, 0); s.out.push("$WRONG${d.wrong}$USUAL_LOOK") }
+    for i in 0..footer.len() { if footer[i] != "" && room + wrong + i < s.height { s.go(room + wrong + i, 0); s.out.push(footer[i]) } }
+    s.go(cursor.0, cursor.1)
+}
+
+/// Whether the screen can be drawn on at all.
+priv fn is_plain() -> bool needs { Vars, std.sys.Stdio } { is_dumb() || !std.sys.Stdio.is_tty(1) }
+
+priv fn is_dumb() -> bool needs { Vars } { let term = std.text.lower(Vars.var("TERM") ?? ""); term == "dumb" || term == "unknown" }
+
+/// Warns when nobody can type. What can't be waited for, such as a file, is not read at all, as in the reference.
+priv fn Typist.check(mut t: Typist, mode: Option<std.sys.TtyMode>, prompt: str) needs { Vars, std.sys.Stdio, std.sys.Poll } fails { Stop } {
+    if mode.is_some() { return }
+    if !t.warned { warn("Warning: Input is not a terminal (fd=0).\n"); t.warned = true }
+    let poll = std.sys.Poll.open() ?? return
+    let fd = std.os.from_raw(0)
+    let waits = (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
+    let _ = std.os.into_raw(move fd)
+    std.sys.Poll.close(mut poll) ?? ()
+    if !waits { if is_dumb() { print("$prompt\r\n") }; fail general(if std.os.target() is .MacOs { "[Errno 22] Invalid argument" } else { "" }) }
+}
+
+/// Waits for the answer to where the cursor is, so that nobody else gets it.
+priv fn Typist.settle(mut t: Typist) needs { std.sys.Stdio, std.sys.Poll } { while t.report().is_none() { if !typing(1000) || !t.hear() { return } } }
+
+/// The answer to a question, without the blanks around it.
+pub fn Typist.ask(mut t: Typist, q: Question) -> str needs { World } fails { Stop } {
+    let mode = raw_terminal()
+    t.check(mode, q.prompt)?
+    let plain = is_plain()
+    let (rows, cols) = screen_size()
+    let s = Slate { rows, cols }
+    let d = Desk {}
+    let below: Option<u64> = .None
+    let waits = !plain && mode.is_some()
+    if plain { print(q.prompt) } else {
+        if waits { s.out.push("\u{1b}[?2004h\u{1b}[6n") }
+        s.draw(q, mut d, below)
+        s.show()
+    }
+    let how = ""
+    let row: Option<u64> = .None
+    let meta = false
+    loop {
+        let key = t.next(mut row)
+        let was = d.text()
+        match key.name {
+            "eof" => how = "end"
+            "row" => { below = .Some(rows + 1 - std.num.min(row ?? 1, rows)); waits = false }
+            "c-c" => how = "stop"
+            "c-d" => if d.chars.len() == 0 { how = "end" } else { let _ = d.press(key, false, q) }
+            "escape" => { meta = t.held.len() > 0 || typing(1000); continue }
+            "c-l" => if !plain { s.out.push("\u{1b}[2J\u{1b}[H"); s.row = 0; below = .Some(rows) }
+            _ => if d.press(key, meta, q) { how = "done" }
+        }
+        meta = false
+        if plain { let now = d.text(); if now != was && d.at > 0 { print(d.chars[d.at - 1]) } }
+        else if how == "" {
+            // What came at once is drawn at once.
+            if t.held.len() == 0 || key.name == "row" { s.draw(q, mut d, below); s.show() }
+        }
+        if how != "" { break }
+    }
+    if waits { t.settle() }
+    if plain { print("\r\n") } else {
+        d.menu = .None
+        s.clear()
+        let _ = s.line(q, d, if how == "done" { "" } else { GRAY })
+        s.out.push("\r\n${if mode.is_some() { "\u{1b}[?2004l" } else { "" }}")
+        s.show()
+    }
+    put_back(mode)
+    if how == "stop" { fail interrupted() }
+    if how == "end" { fail general("") }
+    std.text.trim(d.text())
+}
+
+/// Lets a person pick one of `items`, and says which.
+pub fn Typist.pick(mut t: Typist, items: Vec<str>) -> u64 needs { World } fails { Stop } {
+    let mode = raw_terminal()
+    t.check(mode, "")?
+    let plain = is_plain()
+    let (rows, cols) = screen_size()
+    let s = Slate { rows, cols }
+    let count = items.len()
+    let high = std.num.min(std.num.min(10, count), rows)
+    let wide: u64 = 3
+    for i in items { wide = std.num.max(wide, width_of(i)) }
+    wide = std.num.min(wide + 4, cols - 1)
+    let at: u64 = 0
+    let scroll: u64 = 0
+    if plain { for i in items { print("  $i\n") } } else { s.grow(high) }
+    let how = ""
+    let row: Option<u64> = .None
+    loop {
+        if !plain && t.held.len() == 0 {
+            scroll = scrolled(scroll, at, high, count, 0)
+            for i in 0..high {
+                let k = scroll + i
+                let text = trimmed(items[k], wide - 4)
+                s.go(i, 0)
+                s.out.push("${if k == at { ITEM_NOW } else { ITEM }}${if k == at { ">" } else { " " }} $text${spaces((wide - 2 - width_of(text)).to_i64())}${if on_handle(i, high, count, scroll) { HANDLE } else { GROOVE }} $USUAL_LOOK")
+            }
+            s.go(at - scroll, 0)
+            s.show()
+        }
+        match t.next(mut row).name {
+            "eof" => how = "end"
+            "c-c" => how = "stop"
+            "c-m" => how = "done"
+            "up" => at = if at == 0 { count - 1 } else { at - 1 }
+            "down" => at = if at + 1 == count { 0 } else { at + 1 }
+            _ => {}
+        }
+        if how != "" { break }
+    }
+    if !plain { s.clear(); s.show() }
+    put_back(mode)
+    if how == "stop" { fail interrupted() }
+    if how == "end" { fail general("") }
+    at
+}

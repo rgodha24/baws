@@ -1,0 +1,200 @@
+/// Paths, as `posixpath` has them, and what `s3://` paths name.
+namespace aws
+
+/// The directory the command runs in.
+pub fn here() -> str needs { Vars } { Vars.here() }
+
+/// `normpath`.
+pub fn norm_path(path: str) -> str {
+    if path == "" { return "." }
+    let rooted = path.starts_with("/")
+    let head: str = if path.starts_with("//") && !path.starts_with("///") { "//" } else if rooted { "/" } else { "" }
+    let out: Vec<str> = []
+    for p in path.split("/") {
+        if p == "" || p == "." { continue }
+        if p != ".." || !rooted && out.len() == 0 || out.len() > 0 && out[out.len() - 1] == ".." { out.push(p.clone()) }
+        else if out.len() > 0 { let _ = out.pop() ?? "" }
+    }
+    let all = "$head${std.text.join(out, "/")}"
+    if all == "" { "." } else { all }
+}
+
+pub fn join_path(a: str, b: str) -> str { if b.starts_with("/") { b.clone() } else if a == "" || a.ends_with("/") { "$a$b" } else { "$a/$b" } }
+
+pub fn abs_path(path: str) -> str needs { Vars } { norm_path(if path.starts_with("/") { path.clone() } else { join_path(here(), path) }) }
+
+/// The directory of a path, and what is in it: `split`.
+pub fn split_path(path: str) -> (str, str) {
+    let cut = path.rfind("/") ?? path.len()
+    if cut == path.len() { return ("", path.clone()) }
+    let end = cut + 1
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    (if end == 0 { "${path[..cut + 1]}" } else { "${path[..end]}" }, "${path[cut + 1..]}")
+}
+
+/// A file as seen from here: `relative_path`.
+pub fn relative_path(path: str) -> str needs { Vars } {
+    let (dir, name) = split_path(path)
+    if dir == "" { return "/$name" }
+    let to: Vec<str> = []
+    for p in abs_path(dir).split("/") { if p != "" { to.push(p.clone()) } }
+    let from: Vec<str> = []
+    for p in here().split("/") { if p != "" { from.push(p.clone()) } }
+    let same: u64 = 0
+    while same < to.len() && same < from.len() && to[same] == from[same] { same += 1 }
+    let out: Vec<str> = []
+    for _ in same..from.len() { out.push("..") }
+    for i in same..to.len() { out.push(to[i].clone()) }
+    join_path(if out.len() == 0 { "." } else { std.text.join(out, "/") }, name)
+}
+
+// What an `arn:` of a path names.
+priv struct Named { kind: str, bucket: str, key: str }
+
+priv fn is_label(s: str) -> bool {
+    if s == "" || s.len() > 63 { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '-') { return false } }
+    true
+}
+
+/// Where the next `:` or `/` is.
+priv fn next_mark(s: str, from: u64) -> u64 { let i = from; while i < s.len() && s.byte(i) != ':' && s.byte(i) != '/' { i += 1 }; i }
+
+priv fn arn_in(path: str) -> Option<Named> {
+    if !path.starts_with("arn:aws") { return .None }
+    let p = path.splitn(":", 6)
+    if p.len() < 6 || p[4].len() != 12 || py_int(p[4]).is_none() { return .None }
+    for i in 0..p[3].len() { let b = p[3].byte(i); if !(b >= 'a' && b <= 'z' || is_digit(b) || b == '-') { return .None } }
+    let head = path.len() - p[5].len()
+    let rest = p[5].clone()
+    let words: Vec<str> = []
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    while words.len() < 4 && at <= rest.len() { let end = next_mark(rest, at); words.push("${rest[at..end]}"); ends.push(end); at = end + 1 }
+    let kind: str = ""
+    let last: u64 = 0
+    match p[2] {
+        "s3" => if words[0] == "accesspoint" && words.len() > 1 { kind = "point"; last = rest.find_from("/", ends[0] + 1) ?? rest.len(); if last == ends[0] + 1 { return .None } }
+        "s3-outposts" => if p[3] != "" && words.len() == 4 && words[0] == "outpost" && is_label(words[1]) && is_label(words[3]) { last = ends[3]; kind = match words[2] { "accesspoint" => "outpost", "bucket" => "outpost bucket", _ => "" } }
+        "s3-object-lambda" => if p[3] != "" && words.len() > 1 && words[0] == "accesspoint" && is_label(words[1]) { kind = "lambda"; last = ends[1] }
+        _ => {}
+    }
+    if kind == "" { return .None }
+    let after = "${path[head + last..]}"
+    let cut: u64 = if after.starts_with("/") || after.starts_with(":") && kind != "point" { 1 } else { 0 }
+    .Some(Named { kind, bucket: "${path[..head + last]}", key: "${after[cut..]}" })
+}
+
+pub fn block_unsupported(path: str) fails { Stop } {
+    if arn_in(path) is .Some(a) {
+        if a.kind == "lambda" { fail bad_params("s3 commands do not support S3 Object Lambda resources. Use s3api commands instead.") }
+        if a.kind == "outpost bucket" { fail bad_params("s3 commands do not support Outpost Bucket ARNs. Use s3control commands instead.") }
+    }
+}
+
+/// The bucket and the key of `bucket/key`.
+pub fn find_bucket_key(path: str) -> (str, str) fails { Stop } {
+    block_unsupported(path)?
+    if arn_in(path) is .Some(a) { return (a.bucket.clone(), a.key.clone()) }
+    let cut = path.find("/") ?? path.len()
+    ("${path[..cut]}", if cut < path.len() { "${path[cut + 1..]}" } else { "" })
+}
+
+pub fn is_s3(path: str) -> bool { path.starts_with("s3://") }
+
+pub fn without_s3(path: str) -> str { if is_s3(path) { "${path[5..]}" } else { path.clone() } }
+
+/// The characters of a text.
+pub fn letters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() { let end = i + 1; while end < s.len() && s.byte(end) & 0xc0 == 0x80 { end += 1 }; out.push("${s[i..end]}"); i = end }
+    out
+}
+
+/// `fnmatch`, where case matters.
+pub fn wild_match(text: str, pattern: str) -> bool {
+    let t = letters(text)
+    let p = letters(pattern)
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = p.len()
+    let mark: u64 = 0
+    while i < t.len() {
+        let next = j
+        let ok = false
+        if j < p.len() {
+            if p[j] == "*" { star = j; mark = i; j += 1; continue }
+            if p[j] == "?" { ok = true; next = j + 1 }
+            else if p[j] == "[" { let (known, end, hit) = in_set(p, j, t[i]); if known { ok = hit; next = end } else { ok = t[i] == "["; next = j + 1 } }
+            else { ok = p[j] == t[i]; next = j + 1 }
+        }
+        if ok { i += 1; j = next }
+        else if star < p.len() { mark += 1; i = mark; j = star + 1 }
+        else { return false }
+    }
+    while j < p.len() && p[j] == "*" { j += 1 }
+    j == p.len()
+}
+
+/// Whether there is a `[set]` at `at`, where it ends, and whether `c` is in it.
+priv fn in_set(p: Vec<str>, at: u64, c: str) -> (bool, u64, bool) {
+    let j = at + 1
+    let not = j < p.len() && p[j] == "!"
+    if not { j += 1 }
+    let from = j
+    if j < p.len() && p[j] == "]" { j += 1 }
+    while j < p.len() && p[j] != "]" { j += 1 }
+    if j >= p.len() { return (false, at, false) }
+    let hit = false
+    let i = from
+    while i < j {
+        if i + 2 < j && p[i + 1] == "-" { if !(c < p[i]) && !(p[i + 2] < c) { hit = true }; i += 3 }
+        else { if p[i] == c { hit = true }; i += 1 }
+    }
+    (true, j + 1, hit != not)
+}
+
+/// A path without its ending, and that: `splitext`.
+priv fn split_end(path: str) -> (str, str) {
+    let from = path.rfind("/") ?? path.len()
+    let first: u64 = if from == path.len() { 0 } else { from + 1 }
+    while first < path.len() && path.byte(first) == '.' { first += 1 }
+    let dot = path.rfind(".") ?? path.len()
+    if dot == path.len() || dot < first { (path.clone(), "") } else { ("${path[..dot]}", "${path[dot..]}") }
+}
+
+/// The type of a file by its name, as `mimetypes.guess_type` says it. `known` is what `gen/gen.py` wrote.
+pub fn mime_of(name: str, known: str) -> Option<str> needs { std.sys.Fs } {
+    let (base, ext) = split_end(name)
+    let again = true
+    while again {
+        again = false
+        for line in known.split("\n") {
+            if !line.starts_with("S ") { break }
+            let w = line.split(" ")
+            if w[1] == ext { let (b, e) = split_end("$base${w[2]}"); base = b; ext = e; again = true; break }
+        }
+    }
+    for line in known.split("\n") { if line.starts_with("E ") && line[2..] == ext { let (b, e) = split_end(base); base = b; ext = e; break } }
+    if ext == "" { return .None }
+    let low = std.text.lower(ext)
+    let exact: Option<str> = .None
+    let other: Option<str> = .None
+    for line in known.split("\n") {
+        let cut = line.find(" ") ?? line.len()
+        if cut <= 1 { continue }
+        if !line.contains(low) && !line.contains(ext) { continue }
+        let ends = "${line[cut + 1..]}"
+        for e in ends.split(" ") { if e == ext { exact = .Some("${line[..cut]}") } else if e == low { other = .Some("${line[..cut]}") } }
+    }
+    for path in ["/etc/mime.types", "/etc/httpd/mime.types", "/etc/httpd/conf/mime.types", "/etc/apache/mime.types", "/etc/apache2/mime.types", "/usr/local/etc/httpd/conf/mime.types", "/usr/local/lib/netscape/mime.types", "/usr/local/etc/mime.types"] {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
+        for line in text.split("\n") {
+            let words: Vec<str> = []
+            for w in line.replace("\t", " ").split(" ") { if w.starts_with("#") { break }; if w != "" { words.push(w.clone()) } }
+            for i in 1..std.num.max(words.len(), 1u64) { if ".${words[i]}" == ext { exact = .Some(words[0].clone()) } else if ".${words[i]}" == low { other = .Some(words[0].clone()) } }
+        }
+    }
+    if exact.is_some() { exact } else { other }
+}

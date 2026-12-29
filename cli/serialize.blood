@@ -1,0 +1,538 @@
+/// A call's parameters as an HTTP request, in each of the protocols botocore speaks.
+namespace aws
+
+pub enum Payload {
+    Data(std.bytes.Bytes)
+    /// The body is a file, by its path.
+    File(str)
+}
+
+pub struct Request {
+    pub method: str
+    pub path: str = "/"
+    /// The path a signature has, where it is another.
+    pub auth_path: Option<str> = .None
+    pub query: Option<str> = .None
+    pub headers: Vec<(str, str)> = []
+    pub body: Payload
+    pub host_prefix: str = ""
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    for h in r.headers { if std.text.lower(h.0) == std.text.lower(name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+pub fn Request.set_header(mut r: Request, name: str, value: str) {
+    for h in mut r.headers { if std.text.lower(h.0) == std.text.lower(name) { h.1 = value.clone(); return } }
+    r.headers.push((name.clone(), value.clone()))
+}
+
+/// The bytes of a body.
+pub fn Request.bytes(r: Request) -> Vec<u8> needs { std.sys.Fs } fails { Stop } {
+    match r.body {
+        .Data(b) => b.view_of().to_vec()
+        .File(path) => try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: ${py_repr(path)}") }
+    }
+}
+
+priv fn data(text: str) -> Payload { let b = std.bytes.Bytes.new(); b.push_str(text); .Data(b) }
+
+/// `quote(text, safe='-._~' + more)`.
+pub fn quote(text: str, more: str = "") -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '-' || b == '.' || b == '_' || b == '~' { std.text.push_byte(mut out, b); continue }
+        let kept = false
+        for j in 0..more.len() { if more.byte(j) == b { kept = true } }
+        if kept { std.text.push_byte(mut out, b); continue }
+        out.push("%")
+        std.text.push_byte(mut out, std.enc.hex_digit_upper((b >> 4).to_u64()))
+        std.text.push_byte(mut out, std.enc.hex_digit_upper((b & 15).to_u64()))
+    }
+    out
+}
+
+/// `urlencode(pairs)`.
+pub fn form(pairs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for p in pairs {
+        if out != "" { out.push("&") }
+        out.push(quote(p.0, " ").replace(" ", "+"))
+        out.push("=")
+        out.push(quote(p.1, " ").replace(" ", "+"))
+    }
+    out
+}
+
+pub fn to_base64(b: [u8]) -> str { std.enc.base64_str(b, .Standard) }
+
+pub fn base64_of(v: V) -> str needs { std.sys.Fs } {
+    match v {
+        .Bytes(b) => to_base64(b)
+        .Str(s) => to_base64(s)
+        .File(path) => to_base64(std.sys.Fs.read(path) ?? [])
+        _ => to_base64(py_str(v))
+    }
+}
+
+/// A time as text. `format` is a ref's, or 0 for `usual`: 1 ISO 8601, 2 seconds, 3 RFC 822.
+pub fn time_text(v: V, format: u64, usual: u64) -> str needs { std.sys.Clock } {
+    let w = when_of(v) ?? When { wall: 0 }
+    match if format == 0 { usual } else { format } {
+        1 => w.zulu()
+        2 => "${w.epoch()}"
+        _ => w.rfc822()
+    }
+}
+
+/// What goes into a request: the protocol, the service's facts and the operation.
+pub struct Call {
+    pub protocol: str
+    pub version: str
+    pub json_version: str
+    pub target: str
+    pub op: Op
+    /// What is left out at the start of the path, for the endpoint has it.
+    pub cut: str = ""
+}
+
+pub fn serialize(t: Table, c: Call, params: V) -> Request needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let r = match c.protocol {
+        "query" | "ec2" => query_request(t, c, params)
+        "json" => json_request(t, c, params)
+        "smithy-rpc-v2-cbor" => cbor_request(t, c, params)
+        _ => rest_request(t, c, params)?
+    }
+    if c.op.host_prefix != 0 { r.host_prefix = host_prefix(t, c.op, params) }
+    r
+}
+
+priv fn host_prefix(t: Table, op: Op, params: V) -> str {
+    let out = t.str(op.host_prefix)
+    if op.input == 0 { return out }
+    let s = t.shape(t.at_ref(op.input - 1).shape)
+    for i in s.start..s.start + s.count {
+        let m = t.member(i)
+        if t.at_ref(m.to).flags & HOST_LABEL != 0 { let name = t.str(m.name); out = out.replace("{$name}", params.str_of(name)) }
+    }
+    out
+}
+
+// Query, and EC2's kind of it.
+priv struct Form { pairs: Vec<(str, str)>, ec2: bool }
+
+priv fn Form.set(mut f: Form, key: str, value: str) {
+    // Only an empty list leaves a key to be set twice, and then only with the same name.
+    f.pairs.push((key.clone(), value.clone()))
+}
+
+priv fn query_request(t: Table, c: Call, params: V) -> Request needs { std.sys.Fs, std.sys.Clock } {
+    let f = Form { pairs: [("Action", t.str(c.op.name)), ("Version", c.version.clone())], ec2: c.protocol == "ec2" }
+    if c.op.input != 0 { query_value(t, mut f, c.op.input - 1, params, "") }
+    Request { method: t.str(c.op.method), headers: [("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")], body: data(form(f.pairs)) }
+}
+
+priv fn query_name(t: Table, f: Form, r: Ref, usual: str) -> str {
+    if f.ec2 {
+        if r.flags & HAS_QUERY_NAME != 0 { return t.str(r.query_name) }
+        if r.flags & HAS_NAME != 0 { let n = t.str(r.name); return "${std.text.upper(n[..1])}${n[1..]}" }
+        return usual.clone()
+    }
+    if r.flags & HAS_NAME != 0 { t.str(r.name) } else { usual.clone() }
+}
+
+priv fn query_value(t: Table, mut f: Form, at: u64, v: V, prefix: str) needs { std.sys.Fs, std.sys.Clock } {
+    let r = t.at_ref(at)
+    let s = t.shape(r.shape)
+    match s.kind {
+        STRUCTURE => {
+            let .Map(d) = v else { return }
+            for i in 0..d.len() {
+                let .Some(m) = t.member_named(s, d.keys[i]) else { continue }
+                let name = query_name(t, f, t.at_ref(m.to), d.keys[i])
+                query_value(t, mut f, m.to, d.values[i], if prefix == "" { name } else { "$prefix.$name" })
+            }
+        }
+        LIST => {
+            let .List(items) = v else { return }
+            let into = prefix.clone()
+            if !f.ec2 {
+                if items.len() == 0 { f.set(prefix, ""); return }
+                let m = t.at_ref(s.a)
+                if r.flags & FLATTENED != 0 {
+                    if m.flags & HAS_NAME != 0 && m.name != 0 { let cut = prefix.rfind(".") ?? 0; into = if cut == 0 { t.str(m.name) } else { "${prefix[..cut]}.${t.str(m.name)}" } }
+                } else { into = "$prefix.${if m.flags & HAS_NAME != 0 { t.str(m.name) } else { "member" }}" }
+            }
+            for i in 0..items.len() { query_value(t, mut f, s.a, items[i], "$into.${i + 1}") }
+        }
+        MAP => {
+            let .Map(d) = v else { return }
+            let full = if r.flags & FLATTENED != 0 { prefix.clone() } else { "$prefix.entry" }
+            let key = query_name(t, f, t.at_ref(s.a), "key")
+            let value = query_name(t, f, t.at_ref(s.b), "value")
+            for i in 0..d.len() {
+                query_value(t, mut f, s.a, text_of(d.keys[i]), "$full.${i + 1}.$key")
+                query_value(t, mut f, s.b, d.values[i], "$full.${i + 1}.$value")
+            }
+        }
+        BLOB => f.set(prefix, base64_of(v))
+        TIMESTAMP => f.set(prefix, time_text(v, r.time, 1))
+        BOOLEAN => f.set(prefix, if v.truthy() { "true" } else { "false" })
+        _ => f.set(prefix, py_str(v))
+    }
+}
+
+// JSON.
+priv fn json_request(t: Table, c: Call, params: V) -> Request needs { std.sys.Fs, std.sys.Clock } {
+    let body: V = if c.op.input != 0 { json_value(t, c.op.input - 1, params) } else { .Map(Dict.new()) }
+    Request {
+        method: t.str(c.op.method)
+        headers: [("X-Amz-Target", "${c.target}.${t.str(c.op.name)}"), ("Content-Type", "application/x-amz-json-${c.json_version}")]
+        body: data(json_text(body, Style {}))
+    }
+}
+
+priv fn json_value(t: Table, at: u64, v: V) -> V needs { std.sys.Fs, std.sys.Clock } {
+    let r = t.at_ref(at)
+    let s = t.shape(r.shape)
+    match s.kind {
+        STRUCTURE => {
+            let .Map(d) = v else { return v.clone() }
+            if s.flags & DOCUMENT != 0 { return v.clone() }
+            let out = Dict.new()
+            for i in 0..d.len() {
+                let .Some(m) = t.member_named(s, d.keys[i]) else { continue }
+                let own = t.at_ref(m.to)
+                out.set(if own.flags & HAS_NAME != 0 { t.str(own.name) } else { d.keys[i].clone() }, json_value(t, m.to, d.values[i]))
+            }
+            .Map(out)
+        }
+        LIST => {
+            let .List(items) = v else { return v.clone() }
+            let out: Vec<V> = []
+            for x in items { out.push(json_value(t, s.a, x)) }
+            .List(out)
+        }
+        MAP => {
+            let .Map(d) = v else { return v.clone() }
+            let out = Dict.new()
+            for i in 0..d.len() { out.push(d.keys[i], json_value(t, s.b, d.values[i])) }
+            .Map(out)
+        }
+        TIMESTAMP => {
+            let text = time_text(v, r.time, 2)
+            if r.time == 0 || r.time == 2 { .Num(text) } else { .Str(text) }
+        }
+        BLOB => .Str(base64_of(v))
+        _ => v.clone()
+    }
+}
+
+// CBOR.
+priv fn cbor_request(t: Table, c: Call, params: V) -> Request needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let kind: str = if c.op.flags & OP_EVENTS_OUT != 0 { "application/vnd.amazon.eventstream" } else { "application/cbor" }
+    let r = Request { method: "POST", path: "/service/${c.target}/operation/${t.str(c.op.name)}", headers: [("smithy-protocol", "rpc-v2-cbor"), ("Accept", kind.clone())], body: .Data(std.bytes.Bytes.new()) }
+    if c.op.input != 0 {
+        cbor_value(t, mut out, c.op.input - 1, params)
+        r.headers.push(("Content-Type", kind))
+        r.body = .Data(out)
+    }
+    r
+}
+
+priv fn cbor_head(mut out: std.bytes.Bytes, major: u8, n: u64) {
+    let m = major << 5
+    if n < 24 { out.push_byte(m | n.to_u8()) }
+    else if n < 256 { out.push_byte(m | 24); out.push_byte(n.to_u8()) }
+    else if n < 65536 { out.push_byte(m | 25); out.push_u16_be(n.to_u16()) }
+    else if n < 4294967296 { out.push_byte(m | 26); out.push_u32_be(n.to_u32()) }
+    else { out.push_byte(m | 27); out.push_u64_be(n) }
+}
+
+priv fn cbor_text(mut out: std.bytes.Bytes, s: str) { cbor_head(mut out, 3, s.len()); out.push_str(s) }
+
+priv fn cbor_value(t: Table, mut out: std.bytes.Bytes, at: u64, v: V) needs { std.sys.Fs, std.sys.Clock } {
+    let r = t.at_ref(at)
+    let s = t.shape(r.shape)
+    match s.kind {
+        STRUCTURE => {
+            let .Map(d) = v else { return }
+            let n: u64 = 0
+            for x in d.values { if !x.is_null() { n += 1 } }
+            cbor_head(mut out, 5, n)
+            for i in 0..d.len() {
+                if d.values[i].is_null() { continue }
+                let .Some(m) = t.member_named(s, d.keys[i]) else { continue }
+                let own = t.at_ref(m.to)
+                cbor_text(mut out, if own.flags & HAS_NAME != 0 { t.str(own.name) } else { d.keys[i].clone() })
+                cbor_value(t, mut out, m.to, d.values[i])
+            }
+        }
+        LIST => {
+            let .List(items) = v else { return }
+            cbor_head(mut out, 4, items.len())
+            for x in items { cbor_value(t, mut out, s.a, x) }
+        }
+        MAP => {
+            let .Map(d) = v else { return }
+            cbor_head(mut out, 5, d.len())
+            for i in 0..d.len() { cbor_text(mut out, d.keys[i]); cbor_value(t, mut out, s.b, d.values[i]) }
+        }
+        STRING => cbor_text(mut out, py_str(v))
+        INTEGER | LONG => cbor_integer(mut out, match v { .Num(n) => n.clone(), .Bool(b) => if b { "1" } else { "0" }, _ => "0" })
+        FLOAT | DOUBLE => {
+            let f: f64 = match v { .Float(f) => f, .Num(n) => py_parse_float(n) ?? 0.0, .Bool(b) => if b { 1.0 } else { 0.0 }, _ => 0.0 }
+            if f.is_nan() { out.push_byte(0xf9); out.push_u16_be(0x7e00) }
+            else if f == 1.0 / 0.0 { out.push_byte(0xf9); out.push_u16_be(0x7c00) }
+            else if f == -1.0 / 0.0 { out.push_byte(0xf9); out.push_u16_be(0xfc00) }
+            else if s.kind == FLOAT { out.push_byte(0xfa); out.push_u32_be(f.to_f32().to_bits()) }
+            else { out.push_byte(0xfb); out.push_u64_be(f.to_bits()) }
+        }
+        BOOLEAN => out.push_byte(if v.truthy() { 0xf5 } else { 0xf4 })
+        TIMESTAMP => { out.push_byte(0xc1); cbor_head(mut out, 0, std.num.max(0i64, (when_of(v) ?? When { wall: 0 }).epoch()).to_u64()) }
+        BLOB => {
+            let raw: Vec<u8> = match v { .Bytes(b) => b.clone(), .Str(x) => std.bytes.of_str(x), .File(p) => std.sys.Fs.read(p) ?? [], _ => [] }
+            cbor_head(mut out, 2, raw.len())
+            out.push_bytes(raw)
+        }
+        _ => {}
+    }
+}
+
+priv fn cbor_integer(mut out: std.bytes.Bytes, n: str) {
+    if n.starts_with("-") { cbor_head(mut out, 1, (std.num.parse_u64(n[1..]) ?? 1) - 1) } else { cbor_head(mut out, 0, std.num.parse_u64(n) ?? 0) }
+}
+
+// REST, with JSON or XML.
+priv fn rest_request(t: Table, c: Call, params: V) -> Request needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let uri = t.str(c.op.uri)
+    if c.cut != "" && uri.starts_with(c.cut) { uri = "${uri[c.cut.len()..]}" }
+    let out = Request { method: t.str(c.op.method), path: uri, body: .Data(std.bytes.Bytes.new()) }
+    if c.op.input == 0 { return out }
+    let at = t.at_ref(c.op.input - 1)
+    let s = t.shape(at.shape)
+    let .Map(d) = params else { return out }
+    let labels = Dict.new()
+    let query: Vec<(str, V)> = []
+    let body = Dict.new()
+    for i in 0..d.len() {
+        if d.values[i].is_null() { continue }
+        let .Some(m) = t.member_named(s, d.keys[i]) else { continue }
+        let r = t.at_ref(m.to)
+        let key = if r.flags & HAS_NAME != 0 { t.str(r.name) } else { d.keys[i].clone() }
+        let v = d.values[i].clone()
+        match r.location {
+            IN_URI => labels.set(key, v.clone())
+            IN_QUERY => match v {
+                .Map(more) => { for j in 0..more.len() { set_pair(mut query, more.keys[j], more.values[j].clone()) } }
+                .Bool(b) => set_pair(mut query, key, .Str(if b { "true" } else { "false" }))
+                _ => set_pair(mut query, key, if t.shape(r.shape).kind == TIMESTAMP { .Str(time_text(v, r.time, 1)) } else { v.clone() })
+            }
+            IN_HEADER => {
+                let empty = !v.truthy() && t.shape(r.shape).kind == LIST
+                if !empty { out.set_header(key, header_value(t, m.to, v)) }
+            }
+            IN_HEADERS => if v is .Map(more) { for j in 0..more.len() { out.set_header("$key${more.keys[j]}", py_str(more.values[j])) } }
+            _ => body.push(d.keys[i], v.clone())
+        }
+    }
+    out.path = fill(out.path, labels)
+    if query.len() > 0 { out.query = .Some(query_text(query)) }
+
+    let json = c.protocol == "rest-json"
+    let raw = false
+    if s.payload != 0 {
+        let name = t.str(s.payload)
+        let .Some(m) = t.member_named(s, name) else { return out }
+        let kind = t.shape(t.at_ref(m.to).shape).kind
+        if kind == BLOB || kind == STRING {
+            raw = true
+            if d.get(name) is .Some(v) {
+                out.body = match v { .File(p) => .File(p.clone()), .Bytes(b) => { let x = std.bytes.Bytes.new(); x.push_bytes(b); .Data(x) }, _ => data(py_str(v)) }
+            }
+        } else {
+            match d.get(name) {
+                .Some(v) => { out.body = rest_body(t, json, m.to, v) }
+                .None => if json { out.body = data("{}") }
+            }
+        }
+    } else if body.len() > 0 { out.body = rest_body(t, json, c.op.input - 1, .Map(body)) }
+    else if json && has_body_member(t, s) { out.body = data("{}") }
+    if json && !raw && out.header("Content-Type").is_none() {
+        let empty = match out.body { .Data(b) => b.len() == 0, .File(_) => false }
+        if !empty { out.headers.push(("Content-Type", "application/json")) }
+    }
+    out
+}
+
+priv fn has_body_member(t: Table, s: Shape) -> bool {
+    for i in s.start..s.start + s.count { if t.at_ref(t.member(i).to).location == 0 { return true } }
+    false
+}
+
+priv fn rest_body(t: Table, json: bool, at: u64, v: V) -> Payload needs { std.sys.Fs, std.sys.Clock } {
+    if json { return data(json_text(json_value(t, at, v), Style {})) }
+    let out = std.bytes.Bytes.new()
+    xml_value(t, mut out, at, v, t.str(t.at_ref(at).name))
+    .Data(out)
+}
+
+priv fn set_pair(mut pairs: Vec<(str, V)>, key: str, move value: V) {
+    for p in mut pairs { if p.0 == key { p.1 = move value; return } }
+    pairs.push((key.clone(), move value))
+}
+
+/// `percent_encode_sequence(pairs)`.
+priv fn query_text(pairs: Vec<(str, V)>) -> str {
+    let out: str = ""
+    for p in pairs {
+        let all: Vec<V> = match p.1 { .List(l) => l.clone(), _ => [p.1.clone()] }
+        for v in all {
+            if out != "" { out.push("&") }
+            out.push("${quote(p.0)}=${quote(py_str(v))}")
+        }
+    }
+    out
+}
+
+/// A URI template with its labels in: `{Name}`, and `{Name+}`, which keeps its slashes.
+pub fn fill(template: str, labels: Dict) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < template.len() {
+        let open = template.find_from("{", i) ?? template.len()
+        out.push(template[i..open])
+        if open >= template.len() { break }
+        let close = template.find_from("}", open) ?? template.len() - 1
+        let greedy = template.byte(close - 1) == '+'
+        let name = "${template[open + 1..(if greedy { close - 1 } else { close })]}"
+        let value = match labels.get(name) { .Some(v) => py_str(v), .None => "" }
+        out.push(if greedy { quote(value, "/~") } else { quote(value) })
+        i = close + 1
+    }
+    out
+}
+
+priv fn header_value(t: Table, at: u64, v: V) -> str needs { std.sys.Clock } {
+    let r = t.at_ref(at)
+    let s = t.shape(r.shape)
+    if is_json_header(r, s) { return to_base64(json_text(v, Style { tight: true })) }
+    match s.kind {
+        TIMESTAMP => time_text(.Num("${(when_of(v) ?? When { wall: 0 }).epoch()}"), r.time, 3)
+        LIST => match v {
+            .List(items) => {
+                let out: Vec<str> = []
+                for x in items { if !x.is_null() { out.push(header_value(t, s.a, x)) } }
+                std.text.join(out, ",")
+            }
+            _ => py_str(v)
+        }
+        _ => py_str(v)
+    }
+}
+
+// XML, as `ElementTree` writes it.
+pub fn xml_text(mut out: std.bytes.Bytes, s: str, attribute: bool) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' if attribute => out.push_str("&quot;")
+            '\r' if attribute => out.push_str("&#13;")
+            '\n' if attribute => out.push_str("&#10;")
+            '\t' if attribute => out.push_str("&#09;")
+            _ => out.push_byte(b)
+        }
+    }
+}
+
+priv fn xml_leaf(mut out: std.bytes.Bytes, name: str, text: str) {
+    out.push_byte('<')
+    out.push_str(name)
+    if text == "" { out.push_str(" />"); return }
+    out.push_byte('>')
+    xml_text(mut out, text, false)
+    out.push_str("</")
+    out.push_str(name)
+    out.push_byte('>')
+}
+
+/// Ends an element whose start tag is open: `<a />` when nothing is in it.
+priv fn xml_wrap(mut out: std.bytes.Bytes, name: str, inner: std.bytes.Bytes) {
+    if inner.len() == 0 { out.push_str(" />"); return }
+    out.push_byte('>')
+    out.push_bytes(inner.view_of())
+    out.push_str("</")
+    out.push_str(name)
+    out.push_byte('>')
+}
+
+priv fn xml_value(t: Table, mut out: std.bytes.Bytes, at: u64, v: V, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    let r = t.at_ref(at)
+    let s = t.shape(r.shape)
+    match s.kind {
+        STRUCTURE => {
+            let .Map(d) = v else { return }
+            out.push_byte('<')
+            out.push_str(name)
+            if r.ns_uri != 0 {
+                out.push_str(" xmlns")
+                if r.ns_prefix != 0 { out.push_byte(':'); out.push_str(t.str(r.ns_prefix)) }
+                out.push_str("=\"")
+                xml_text(mut out, t.str(r.ns_uri), true)
+                out.push_byte('"')
+            }
+            let inner = std.bytes.Bytes.new()
+            for i in 0..d.len() {
+                if d.values[i].is_null() { break }
+                let .Some(m) = t.member_named(s, d.keys[i]) else { continue }
+                let own = t.at_ref(m.to)
+                let to = if own.flags & HAS_NAME != 0 { t.str(own.name) } else { d.keys[i].clone() }
+                if own.flags & XML_ATTRIBUTE != 0 {
+                    out.push_byte(' ')
+                    out.push_str(to)
+                    out.push_str("=\"")
+                    xml_text(mut out, py_str(d.values[i]), true)
+                    out.push_byte('"')
+                } else { xml_value(t, mut inner, m.to, d.values[i], to) }
+            }
+            xml_wrap(mut out, name, inner)
+        }
+        LIST => {
+            let .List(items) = v else { return }
+            if r.flags & FLATTENED != 0 { for x in items { xml_value(t, mut out, s.a, x, name) }; return }
+            let m = t.at_ref(s.a)
+            let one = if m.flags & HAS_NAME != 0 { t.str(m.name) } else { "member" }
+            let inner = std.bytes.Bytes.new()
+            for x in items { xml_value(t, mut inner, s.a, x, one) }
+            out.push_byte('<')
+            out.push_str(name)
+            xml_wrap(mut out, name, inner)
+        }
+        MAP => {
+            let .Map(d) = v else { return }
+            let k = t.at_ref(s.a)
+            let w = t.at_ref(s.b)
+            let inner = std.bytes.Bytes.new()
+            for i in 0..d.len() {
+                let entry = std.bytes.Bytes.new()
+                xml_value(t, mut entry, s.a, text_of(d.keys[i]), if k.flags & HAS_NAME != 0 { t.str(k.name) } else { "key" })
+                xml_value(t, mut entry, s.b, d.values[i], if w.flags & HAS_NAME != 0 { t.str(w.name) } else { "value" })
+                inner.push_str("<entry")
+                xml_wrap(mut inner, "entry", entry)
+            }
+            out.push_byte('<')
+            out.push_str(name)
+            xml_wrap(mut out, name, inner)
+        }
+        BOOLEAN => xml_leaf(mut out, name, if v.truthy() { "true" } else { "false" })
+        BLOB => xml_leaf(mut out, name, base64_of(v))
+        TIMESTAMP => xml_leaf(mut out, name, time_text(v, r.time, 1))
+        _ => xml_leaf(mut out, name, py_str(v))
+    }
+}

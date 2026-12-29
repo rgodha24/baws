@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Runs a Python script with the interpreter of the reference AWS CLI.
+here=$(cd "$(dirname "$0")" && pwd)
+exec "$(python3 "$here/ref.py")" "$@"

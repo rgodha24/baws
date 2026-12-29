@@ -1,0 +1,48 @@
+/// Puts back a pack that `gen/columns.py` wrote by column.
+namespace aws
+
+priv const SECTIONS: u64 = 9
+/// How many words a record of each section has.
+priv const WIDTHS: [u64; 9] = [12, 10, 3, 16, 14, 1, 7, 1, 1]
+priv const HEAD: u64 = 22
+
+@inline
+priv fn word(data: [u8], at: u64) -> u32 { std.bytes.load_u32_le(data, at * 4) }
+
+/// One column of `n` words from `from` on, whose bytes are apart, to every `width`th word of `out`.
+priv fn put_column(data: [u8], from: u64, n: u64, stepped: bool, mut out: Vec<u8>, to: u64, width: u64) {
+    let a = data[from..from + n]
+    let b = data[from + n..from + 2 * n]
+    let c = data[from + 2 * n..from + 3 * n]
+    let d = data[from + 3 * n..from + 4 * n]
+    let last: u32 = 0
+    let at = to * 4
+    for i in 0..n {
+        let x = a[i].to_u32() | b[i].to_u32() << 8 | c[i].to_u32() << 16 | d[i].to_u32() << 24
+        if stepped { last = last.wrapping_add((x >> 1) ^ 0u32.wrapping_sub(x & 1)); x = last }
+        std.bytes.store_u32_le_slice(mut out, at, x)
+        at += width * 4
+    }
+}
+
+pub fn from_columns(data: [u8]) -> Vec<u8> {
+    let extra = SECTIONS * 4
+    let size = data.len - extra
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    let ends = word(data, 2).to_u64()
+    let text = word(data, 3).to_u64()
+    for i in 0..HEAD { std.bytes.store_u32_le_slice(mut out, i * 4, word(data, i)) }
+    let from = HEAD * 4 + extra
+    for s in 0..SECTIONS {
+        let start = word(data, 5 + 2 * s).to_u64()
+        let end = if s + 1 < SECTIONS { word(data, 7 + 2 * s).to_u64() } else { ends }
+        let width = WIDTHS[s]
+        let n = (end - start) / width
+        let mask = word(data, HEAD + s)
+        for c in 0..width { put_column(data, from, n, mask >> c.to_u32() & 1 == 1, mut out, start + c, width); from += n * 4 }
+    }
+    let n = text / 4 - ends
+    put_column(data, from, n, true, mut out, ends, 1)
+    for i in text..size { out[i] = data[i + extra] }
+    out
+}

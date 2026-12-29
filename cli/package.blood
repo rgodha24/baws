@@ -1,0 +1,12 @@
+Package {
+    name: "aws"
+    version: "0.1.0"
+    entry: "aws.main"
+    // `getcwd` and `uname`, which only `main` calls.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "distilled", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,953 @@
+/// The call every generated operation makes: one span, the retries, and the typed failure.
+namespace distilled
+
+/// What every operation needs besides its provider's credentials.
+pub bundle Runtime = { http.Client, Retry, Telemetry, Validation, SigningKeys, std.sys.Clock, std.sys.Random }
+
+/// The runtime a program starts from: retries as the AWS SDKs do, no telemetry, and undeclared
+/// response keys ignored. Provide it beside an `http.Client`, or name other layers instead.
+pub bundle Defaults = { Retry.Standard, Telemetry.Off, Validation.Open, SigningKeys.Kept }
+
+/// Two retries, with full jitter and a budget per host.
+pub layer Retry.Standard: Retry {
+    let budgets: std.sync.Shared<std.sync.Mutex<Budgets>> = std.sync.Shared.new_mutex(Budgets {})
+    fn backoff() -> Backoff { Backoff {} }
+    fn withdraw(url: str, throttling: bool) -> Option<u64> {
+        std.sync.Shared.with_mutex(budgets, { mut b => b.withdraw(url, throttling) })
+    }
+    fn succeeded(url: str, cost: u64) {
+        std.sync.Shared.with_mutex(budgets, { mut b => b.succeeded(url, cost) })
+    }
+}
+
+/// Never retries.
+pub layer Retry.Off: Retry {
+    fn backoff() -> Backoff { Backoff { max_retries: .Some(0) } }
+    fn withdraw(url: str, throttling: bool) -> Option<u64> { .None }
+    fn succeeded(url: str, cost: u64) {}
+}
+
+/// Ignores response keys a type does not declare.
+pub layer Validation.Open: Validation { fn mode() -> Mode { .AdditionalProperties } }
+
+/// Where a provider's requests go, and what they carry. How the provider words a failure is its
+/// [[Dialect]], which no call changes.
+pub struct Endpoint {
+    pub base_url: str
+    /// Whether the caller named that place, which then serves every operation as it is.
+    pub own_host: bool = false
+    /// Credentials and fixed headers. A call's own headers win.
+    pub headers: Vec<(str, str)> = []
+    /// The headers of `headers` that hold no credential, and that a public operation also sends.
+    pub public_headers: Vec<str> = []
+    /// Query parameters every request has, for an API that takes its key there.
+    pub query: Vec<(str, Secret)> = []
+    /// Members every JSON body also has, for an API that takes its key there.
+    pub body_fields: Vec<(str, Secret)> = []
+    /// The region the caller works in, for spans. A global service is signed for another.
+    pub cloud_region: str = ""
+    /// Hosts that serve some locations alone, `{location}` in their URL: a call whose path names one
+    /// goes there.
+    pub by_location: Vec<(str, Vec<str>)> = []
+    /// Where a server words its message, when not where the rest of the API does.
+    pub message_at: Vec<str> = []
+    /// A file to send once the call has opened a session for it.
+    pub upload: Option<Upload> = .None
+    /// How each attempt is signed.
+    pub sign: Signer = .None
+}
+
+pub enum Words {
+    Plain
+    /// The body's `errors`, each a `field` and a `message`: `Invalid (email: taken)`.
+    Problem
+    /// The error's `name` before it: `Invalid_Key: Invalid API key`.
+    Named
+    /// The error's `kind` before it: `not_found: no such cell`.
+    Kinded
+    /// It is made of several parts, such as one for each field that is not valid.
+    Listed { lists: Vec<Listed>, place: Place, between: str }
+}
+
+/// Where [[Words.Listed]] puts its parts, and what the pointers of `message_at` find.
+pub enum Place {
+    /// The parts, then the message.
+    Before
+    /// The message, or `usual` without one, then the parts.
+    After { usual: str }
+    /// `message (parts)`.
+    Within
+    /// The parts, or the message when there are none.
+    Instead
+    /// The message, or the parts without one, or else what `last` points to.
+    Otherwise { last: Vec<str> }
+}
+
+@derive(Copy, std.Eq)
+pub enum KeptAs { Either, List, Names }
+
+/// One place a body keeps parts of its message: a list, an object of them by name, or one object.
+pub struct Listed {
+    pub at: str
+    /// Whether only a list there counts, or only an object.
+    pub kept_as: KeptAs = .Either
+    /// In an item, the pointer to what it is about, whose steps are joined with `.` when it is a
+    /// list. The items of an object by name are about their keys.
+    pub name: str = ""
+    /// In an item, the pointers to what is said, the first that is there.
+    pub text: Vec<str> = [""]
+    /// Before each part.
+    pub before: str = ""
+    /// Whether an object's members count only when each is one text, and a list is one of them
+    /// whose names are places in it.
+    pub entries: bool = false
+    /// Between the two.
+    pub after: str = ": "
+    /// Whether an item that says nothing is worth its name.
+    pub bare_name: bool = false
+    /// Whether each of several texts under one key is a part. Otherwise they are one, with commas.
+    pub apart: bool = false
+    /// The key that is about nothing in particular, and is not said.
+    pub unnamed: str = ""
+}
+
+pub enum Wrap {
+    None
+    /// A tool call of the Model Context Protocol: `POST /tools/<name>` is sent to `/mcp`.
+    Mcp
+}
+
+pub enum FailsWhen {
+    Never
+    /// The body has a value at the pointer that is not null and not an empty list: GraphQL's
+    /// `/errors`.
+    Present(str)
+    /// The body has the JSON scalar `is` at the pointer: Cloudflare's `/success` `false`.
+    Is { at: str, is: str }
+    /// The body has a scalar at the pointer that is none of `ok`: TikTok's `/code`, not `0`.
+    Not { at: str, ok: Vec<str> }
+    /// The body has none of `ok` at the pointer, or nothing: Technitium's `/status`, not `ok`.
+    Unless { at: str, ok: Vec<str> }
+    /// Google's long-running operations: it is done, with an error.
+    Operation
+    /// A GraphQL answer: it has `errors`, or no `data` object. `service` names the server in
+    /// messages. A failure is read as [[read_graphql]] says.
+    GraphQL { service: str }
+    /// Any of these.
+    Any(Vec<FailsWhen>)
+}
+
+priv fn fails_by(body: std.json.Value, when: FailsWhen) -> bool {
+    match when {
+        .Never => false
+        .Operation => !(operation_status(body) is .None)
+        .GraphQL { .. } => graphql_errors(body).len() > 0 || !(value_at(body, "/data") is .Some(data) && data.is_object())
+        .Not { at, ok } => value_at(body, at) is .Some(v) && !v.is_null() && !v.is_object() && !v.is_array()
+            && !ok.contains(v.as_str() ?? std.json.Value.encode(v))
+        .Unless { at, ok } => !(value_at(body, at) is .Some(v) && ok.contains(v.as_str() ?? std.json.Value.encode(v)))
+        .Any(rules) => {
+            let hit = false
+            for rule in rules { if fails_by(body, rule) { hit = true } }
+            hit
+        }
+        .Present(at) => value_at(body, at) is .Some(v) && !v.is_null() && !(v.is_array() && v.len() == 0)
+        .Is { at, is } => value_at(body, at) is .Some(v) && std.json.Value.encode(v) == is
+    }
+}
+
+priv fn whole_at(body: std.json.Value, at: str) -> Option<i64> {
+    let .Some(v) = value_at(body, at) else { return .None }
+    if v.is_number() { (try std.num.parse_i64(std.json.Value.encode(v))).ok() } else { .None }
+}
+
+/// The status of a finished, failed operation: a `google.longrunning.Operation`, or one of
+/// Compute's.
+priv fn operation_status(body: std.json.Value) -> Option<u16> {
+    let code = whole_at(body, "/error/code")
+    if value_at(body, "/done") is .Some(.Bool { value: true }) && code is .Some(c) && c != 0 {
+        return .Some(match c {
+            1 => 499, 3 | 9 | 11 => 400, 4 => 504, 5 => 404, 6 | 10 => 409, 7 => 403, 8 => 429, 12 => 501, 14 => 503, 16 => 401, _ => 500
+        })
+    }
+    if text_at(body, "/status") == .Some("DONE") && value_at(body, "/error/errors/0") is .Some(_) {
+        let said = whole_at(body, "/httpErrorStatusCode") ?? 0
+        return .Some(if said >= 400 && said < 600 { said.to_u16() } else { 200 })
+    }
+    .None
+}
+
+/// One finished attempt.
+priv enum Sent {
+    /// The result is the bytes of the body from `from` to `to`.
+    Whole { response: http.ClientResponse, from: u64, to: u64 }
+    Failed { failure: Failure, found: Match }
+}
+
+/// A call that was answered with a success, whose body is still to be read as its type.
+pub struct Got {
+    pub response: http.ClientResponse
+    priv from: u64
+    priv to: u64
+    priv span: Vec<Span>
+}
+
+/// How sending a call ended.
+pub enum Answer {
+    Got(Got)
+    Failed { failure: Failure, found: Match }
+}
+
+/// What a call adds to its span.
+pub struct Record {
+    attributes: Vec<(str, Attr)> = []
+    errors: Vec<str> = []
+    waited_ms: u64 = 0
+}
+
+pub fn finished(r: Record) -> Vec<(str, Attr)> {
+    let out = r.attributes.clone()
+    if r.errors.len() > 0 {
+        out.push(("distilled.attempts", .Int(r.errors.len().to_i64() + 1)))
+        out.push(("distilled.retry.delay_ms", .Int(r.waited_ms.to_i64())))
+        out.push(("distilled.retry.errors", .Strs(r.errors.clone())))
+    }
+    out
+}
+
+priv fn Record.set(mut r: Record, name: str, move value: Attr) {
+    for a in mut r.attributes { if a.0 == name { a.1 = move value; return } }
+    r.attributes.push((name.clone(), move value))
+}
+
+/// The name of a transport failure, for spans.
+priv fn transport_name(e: http.ClientError) -> str {
+    match e {
+        .Request { kind: .Timeout { .. }, .. } => "Timeout"
+        .Request { .. } => "TransportError"
+        .Response { .. } => "ParseError"
+    }
+}
+
+/// A call's end: its value, or the failure and which error it is.
+pub enum Outcome<T> {
+    Done(T)
+    Failed { failure: Failure, found: Match }
+}
+
+/// The span of a call, for a layer that [[Telemetry.records]]. A call has a list of them: one, or
+/// none when nobody records, which costs nothing.
+pub struct Span {
+    op: Operation
+    trace: Trace
+    record: Record = Record {}
+    reading: Trace = Trace {}
+    /// The names its answer hides from a log.
+    hidden: Vec<str> = []
+}
+
+priv fn port_of(url: str) -> i64 { try { http.parse_url(url)?.port.to_i64() } catch { http.BadUrl { .. } => 0 } }
+
+/// Records an attribute of the call under a second name, when it has it.
+priv fn Record.also(mut r: Record, given: Vec<(str, Attr)>, names: (str, str)) {
+    let found: Option<Attr> = .None
+    for a in given { if a.0 == names.0 { found = .Some(a.1.clone()) } }
+    for a in r.attributes { if a.0 == names.0 { found = .Some(a.1.clone()) } }
+    if found is .Some(v) { r.set(names.1, v.clone()) }
+}
+
+priv fn host_of(url: str) -> str { try { http.parse_url(url)?.host.clone() } catch { http.BadUrl { .. } => "" } }
+
+/// Where the host of `url` is in it, with its port: from, to.
+priv fn authority(url: str) -> (u64, u64) {
+    let from = (url.find("://") ?? 0) + 3
+    let to = from
+    while to < url.len() && url.byte(to) != '/' && url.byte(to) != '?' && url.byte(to) != '#' { to += 1 }
+    (from, to)
+}
+
+/// `a` and then `b`, with one allocation.
+pub fn joined(a: str, b: str) -> str {
+    let out: str = std.text.with_capacity(a.len() + b.len())
+    out.push(a)
+    out.push(b)
+    out
+}
+
+priv fn request_of(spec: Spec, to: Endpoint, move call: Call, words: Dialect, trace: Option<(str, str)>) -> http.ClientRequest fails { http.ClientError } {
+    let Call { method, target, headers, body, accept, timeout, max_response_bytes } = move call
+    let url: str = if to.by_location.len() == 0 { joined(to.base_url, target) } else { joined(base_of(to, target), target) }
+    let req = http.ClientRequest { method, url: move url, body: move body, timeout, max_response_bytes }
+    for q in to.query { if !req.url.contains("?${q.0}=") && !req.url.contains("&${q.0}=") { push_query(mut req.url, q.0, "${q.1.expose()}") } }
+    if words.wrap is .Mcp { to_tool_call(mut req, to.base_url, target) }
+    try {
+        if words.wrap is .Mcp { req.headers.set("accept", "application/json, text/event-stream")? } else if accept != "" && !words.no_accept { req.headers.set("accept", accept)? }
+        for h in to.headers { req.headers.set(h.0, h.1)? }
+        if trace is .Some(h) { req.headers.set(h.0, h.1)? }
+        for h in spec.headers { req.headers.set(h.0, h.1)? }
+        for h in headers {
+            if words.header_is_user && std.text.lower(h.0) == "authorization" { req.headers.set(h.0, basic_auth(h.1, ""))? } else { req.headers.set(h.0, h.1)? }
+        }
+        if to.body_fields.len() > 0 {
+            req.body = with_fields(req.body, to.body_fields)
+            req.headers.set("content-type", "application/json")?
+        }
+    } catch { err => fail http.ClientError.Request { method, url: without_query(req.url), kind: .InvalidHeader(err) } }
+    req
+}
+
+/// Where `target` is served: the host of the location it names, when it has one of its own.
+pub fn base_of(to: Endpoint, target: str) -> str {
+    if to.by_location.len() == 0 { return to.base_url.clone() }
+    let found = target.find("/locations/") ?? target.len()
+    if found == target.len() { return to.base_url.clone() }
+    let start = found + 11
+    let end = start
+    while end < target.len() && target.byte(end) != '/' && target.byte(end) != '?' && target.byte(end) != ':' { end += 1 }
+    let location = "${target[start..end]}"
+    for h in to.by_location { if h.1.contains(location) { return trim_slashes(h.0.replace("{location}", location)) } }
+    to.base_url.clone()
+}
+
+priv fn to_tool_call(mut req: http.ClientRequest, base: str, target: str) {
+    let args: str = match req.body { .Json { data } | .Text { data } => data.clone(), _ => "{}" }
+    let name = std.text.replace(target, "/tools/", "")
+    req.url = "$base/mcp"
+    req.body = http.ClientBody.Json { data: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":$args}}" }
+}
+
+priv fn tool_failure(kind: str, why: str) -> str { "{\"errorType\":${std.json.encode(kind)},\"error\":${std.json.encode(why)}}" }
+
+/// The result of a tool call, as the response of a plain one.
+priv fn from_tool_call(mut res: http.ClientResponse) {
+    let text = std.text.from_utf8_lossy(res.bytes())
+    let data: str = ""
+    for line in text.split("\n") { if line.starts_with("data:") { data.push(line[5..].trim()) } }
+    let .Some(reply) = (try std.json.Value.parse(if data == "" { text } else { data })).ok() else { return }
+    let body: str = if value_at(reply, "/error") is .Some(e) && e.is_object() {
+        res.status = 400
+        tool_failure("JsonRpcError", text_at(e, "/message") ?? "")
+    } else if value_at(reply, "/result") is .Some(result) && result.is_object() {
+        let content = value_at(result, "/structuredContent")
+        if value_at(result, "/isError") is .Some(.Bool { value: true }) {
+            res.status = 400
+            if content is .Some(c) { std.json.Value.encode(c) } else { tool_failure("ToolError", text_at(result, "/content/0/text") ?? "") }
+        } else { if content is .Some(c) { std.json.Value.encode(c) } else { "{}" } }
+    } else { return }
+    res.body = std.bytes.of_str(body)
+}
+
+/// The value of an `Authorization` header for HTTP basic auth.
+pub fn basic_auth(user: str, password: str) -> str { "Basic ${std.enc.base64_str("$user:$password", .Standard)}" }
+
+/// `body`, a JSON object or nothing, with `fields` before its members.
+priv fn with_fields(body: http.ClientBody, fields: Vec<(str, Secret)>) -> http.ClientBody {
+    let data: str = "{"
+    for f in fields {
+        if data.len() > 1 { data.push(",") }
+        data.push("${std.json.encode(f.0)}:${std.json.encode(f.1)}")
+    }
+    let rest: str = match body { .Json { data } | .Text { data } => data.trim(), _ => "{}" }
+    data.push(if rest == "{}" || rest == "" { "}" } else { ",${rest[1..]}" })
+    http.ClientBody.Json { data }
+}
+
+/// A body of one JSON value per line as the list of them, when that is what it is.
+priv fn from_lines(body: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_lossy(body)
+    if (try std.json.Value.parse(text)).ok() is .Some(_) { return .None }
+    let parts: Vec<str> = []
+    for line in text.split("\n") {
+        let one = line.trim()
+        if one == "" { continue }
+        if (try std.json.Value.parse(one)).ok() is .None { return .None }
+        parts.push(one)
+    }
+    if parts.len() == 0 { .None } else { .Some("[${std.text.join(parts, ",")}]") }
+}
+
+/// Whether an attempt is worth another; `name` is "" for a success.
+pub struct Verdict { transient: bool = false, throttling: bool = false, name: str = "", hint: Hint = Hint {} }
+
+/// What a failure says of when to try again.
+priv fn hint_of(f: Failure, found: Match, to: Dialect, now: std.time.Timestamp) -> Hint {
+    let hint = Hint.of(f.response.headers, now)
+    if hint.at_least_ms is .Some(_) { return hint }
+    let said: Option<f64> = if to.wait_at != "" && f.json is .Some(v) && scalar_at(v, to.wait_at) is .Some(s) { (try std.num.parse_f64(s)).ok() } else { .None }
+    let reset: Option<f64> = if to.reset_header != "" && f.response.headers.get("x-ratelimit-remaining") == .Some("0") {
+        (try std.num.parse_f64(f.response.headers.get(to.reset_header) ?? "")).ok()
+    } else { .None }
+    if said is .Some(s) && s >= 0.0 { hint.at_least_ms = .Some((s * 1000.0).to_u64()) }
+    else if reset is .Some(at) {
+        let ms = at * 1000.0 - (now.ns / 1_000_000).to_f64()
+        hint.at_least_ms = .Some(if ms > 0.0 { ms.to_u64() } else { 0 })
+    } else if found.throttling { hint.at_least_ms = to.throttled_wait_ms }
+    hint
+}
+
+priv fn judged(found: Match, hint: Hint) -> Verdict { Verdict { transient: found.transient, throttling: found.throttling, name: found.name.clone(), hint } }
+
+priv fn judge(result: Result<Sent, http.ClientError>, words: Dialect) -> Verdict needs { std.sys.Clock } {
+    match result {
+        .Ok(.Failed { failure, found }) => judged(found, if found.transient { hint_of(failure, found, words, std.sys.Clock.wall()) } else { Hint {} })
+        .Ok(_) => Verdict {}
+        .Err(e) => Verdict { transient: is_transient(e), name: transport_name(e) }
+    }
+}
+
+/// The tries of one call: how many there were, and what the last retry cost.
+pub struct Tries { n: u64 = 0, spent: u64 = 0 }
+
+/// Whether a try that failed is worth another, which begins once this returns.
+@inline(never)
+pub fn Tries.again(mut t: Tries, retry: RetryOverride, url: str, mut span: Vec<Span>, verdict: Verdict) -> bool needs { Retry, Telemetry, std.sys.Clock, std.sys.Random } {
+    let Verdict { transient, throttling, name, hint } = verdict
+    if !transient { return false }
+    let policy = Retry.backoff().with(retry)
+    if policy.throttling_only && !throttling { return false }
+    let .Some(ms) = policy.delay_ms(t.n, throttling, hint, random_unit()) else { return false }
+    let paid: Option<u64> = if policy.budget { Retry.withdraw(url, throttling) } else { .Some(0) }
+    let .Some(cost) = paid else {
+        if policy.long_poll { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+        return false
+    }
+    t.spent = cost
+    if Telemetry.records() { back_off(mut span, t.n, ms, name) } else { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+    t.n += 1
+    true
+}
+
+/// Sends until a try settles: a success, an error not worth another, or no retry left.
+priv fn attempts(spec: Spec, api: Api, to: Endpoint, mut req: http.ClientRequest, mut span: Vec<Span>) -> Sent
+    needs { Runtime } fails { http.ClientError } {
+    let tries = Tries {}
+    if Telemetry.records() { describe(mut span, spec, api, to, req) }
+    loop {
+        let result = if Telemetry.records() { try traced(spec, api, to, req, mut span, tries.n) } else { try untraced(spec, api, to, mut req) }
+        if result is .Ok(.Whole { .. }) { Retry.succeeded(req.url, tries.spent) } else if tries.again(spec.retry, req.url, mut span, judge(result, api.dialect)) { continue }
+        break match move result { .Ok(sent) => sent, .Err(e) => fail e }
+    }
+}
+
+/// Signs `req` for one try that nobody records, where it is: a later try signs it again. SigV2's
+/// signature is in the body, which could not be, so then the answer is a copy.
+priv fn made_ready(to: Endpoint, mut req: http.ClientRequest) -> Option<http.ClientRequest> needs { SigningKeys, std.sys.Clock, std.sys.Random } fails { http.ClientError } {
+    if to.sign is .None { return .None }
+    if to.sign is .SigV2(_) {
+        let ready = req.clone()
+        sign_request(mut ready, to.sign, std.sys.Clock.wall(), [])?
+        return .Some(ready)
+    }
+    sign_request(mut req, to.sign, std.sys.Clock.wall(), entropy_for(to.sign))?
+    .None
+}
+
+/// One try that nobody records.
+priv fn untraced(spec: Spec, api: Api, to: Endpoint, mut req: http.ClientRequest) -> Sent needs { Runtime } fails { http.ClientError } {
+    if made_ready(to, mut req)? is .Some(ready) { return settled(spec, api, to, ready, open(ready)?)? }
+    settled(spec, api, to, req, open(req)?)?
+}
+
+/// [[untraced]], with a span for the try and one for its request.
+priv fn traced(spec: Spec, api: Api, to: Endpoint, req: http.ClientRequest, mut span: Vec<Span>, n: u64) -> Sent needs { Runtime } fails { http.ClientError } {
+    let part = begin_try(mut span, req, n)
+    let ready = signed_within(api, span[0].trace, part.0, req, to)?
+    let opened = try open_noting(ready, api, mut span)
+    let result: Result<Sent, http.ClientError> = match move opened {
+        .Ok(o) => try settled(spec, api, to, ready, move o)
+        .Err(e) => .Err(e)
+    }
+    end_try(span, req, part, if result is .Ok(.Failed { found, .. }) { .Some(found.name.clone()) } else if result is .Err(e) { .Some(transport_name(e)) } else { .None }, result is .Err(_))
+    match move result { .Ok(sent) => sent, .Err(e) => fail e }
+}
+
+/// The spans of try `n + 1`: its own, and its request's.
+priv fn begin_try(mut span: Vec<Span>, req: http.ClientRequest, n: u64) -> (Trace, Trace) needs { Telemetry } {
+    let part = Telemetry.enter(span[0].trace, "Attempt", numbered_try(n))
+    let exchange = Telemetry.enter(part, "http.client ${http.method_name(req.method)}", span[0].record.of_request())
+    (part, exchange)
+}
+
+priv fn end_try(span: Vec<Span>, req: http.ClientRequest, part: (Trace, Trace), error: Option<str>, unanswered: bool) needs { Telemetry } {
+    let step = "http.client ${http.method_name(req.method)}"
+    if unanswered { Telemetry.leave(part.1, step, [], error) } else { Telemetry.leave(part.1, step, span[0].record.of_response(), .None) }
+    Telemetry.leave(part.0, "Attempt", span[0].record.attributes, error)
+}
+
+priv fn open_noting(req: http.ClientRequest, api: Api, mut span: Vec<Span>) -> http.OpenedResponse needs { http.Client } fails { http.ClientError } {
+    let (status, headers, body) = http.OpenedResponse.into_parts(open(req)?)
+    span[0].record.note(api, status, headers)
+    http.OpenedResponse.new(status, move headers, move body)
+}
+
+/// What the span of a call says of its request.
+priv fn describe(mut span: Vec<Span>, spec: Spec, api: Api, to: Endpoint, req: http.ClientRequest) {
+    let given = span[0].op.attributes.clone()
+    let host = host_of(req.url)
+    let record = Record {}
+    record.set("http.request.method", .Str(http.method_name(req.method)))
+    record.set("server.address", .Str(host.clone()))
+    record.set("server.port", .Int(port_of(req.url)))
+    if to.cloud_region != "" { record.set("cloud.region", .Str(to.cloud_region.clone())) }
+    for rule in api.hosts {
+        if !host.ends_with(rule.suffix) { continue }
+        let told: Vec<(str, Attr)> = []
+        rule.read(host, mut told)
+        for t in told { record.set(t.0, t.1.clone()) }
+        for c in rule.copies { record.also(given, c) }
+    }
+    for c in spec.copies { record.also(given, c) }
+    span[0].record = record
+}
+
+priv fn numbered_try(n: u64) -> Vec<(str, Attr)> { [("distilled.attempt", .Int((n + 1).to_i64())), ("http.request.resend_count", .Int(n.to_i64()))] }
+
+/// Waits before try `n + 2`.
+priv fn back_off(mut span: Vec<Span>, n: u64, ms: u64, why: str) needs { Telemetry, std.sys.Clock } {
+    span[0].record.errors.push(why.clone())
+    span[0].record.waited_ms += ms
+    let waiting = Telemetry.enter(span[0].trace, "distilled.retry.backoff", [
+        ("distilled.retry.attempt", .Int((n + 1).to_i64())), ("distilled.retry.delay_ms", .Int(ms.to_i64())), ("distilled.retry.reason", .Str(why.clone())),
+    ])
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    Telemetry.leave(waiting, "distilled.retry.backoff", [], .None)
+}
+
+/// `req` as one try sends it: signed, and with the span of the try when there is one.
+priv fn signed_within(api: Api, trace: Trace, part: Trace, req: http.ClientRequest, to: Endpoint) -> http.ClientRequest
+    needs { Runtime } fails { http.ClientError } {
+    let ready = req.clone()
+    if part.id != 0 && part.header(api.propagation) is .Some(own) && trace.header(api.propagation) is .Some(usual) && req.headers.get(usual.0) == .Some(usual.1.clone()) {
+        ready.headers.set(own.0, own.1) ?? ()
+    }
+    let step = to.sign is .SigV4(_) && api.system == "aws-api"
+    let facts: Vec<(str, Attr)> = if to.sign is .SigV4(k) { [("aws.signing.name", .Str(k.signing_name.clone()))] } else { [] }
+    let signing = if step { Telemetry.enter(part, "aws.endpoint_and_sign", facts) } else { Trace {} }
+    let done = try sign_request(mut ready, to.sign, std.sys.Clock.wall(), entropy_for(to.sign))
+    if step { Telemetry.leave(signing, "aws.endpoint_and_sign", [], .None) }
+    match move done {
+        .Ok(_) => ready
+        .Err(e) => { if step { Telemetry.leave(part, "Attempt", [], .Some(transport_name(e))) }; fail e }
+    }
+}
+
+/// The host, port and method of a call's request.
+priv fn Record.of_request(r: Record) -> Vec<(str, Attr)> {
+    [a.clone() for a in r.attributes if a.0 == "http.request.method" || a.0 == "server.address" || a.0 == "server.port"]
+}
+
+priv fn Record.of_response(r: Record) -> Vec<(str, Attr)> { [a.clone() for a in r.attributes if a.0 == "http.response.status_code"] }
+
+/// Randomness for the signatures that need it.
+priv fn entropy_for(signer: Signer) -> Vec<u8> needs { std.sys.Random } {
+    if signer is .Header(_) | .Jwt(_) | .OAuth1(_) { std.sys.Random.bytes(32) ?? [] } else { [] }
+}
+
+/// A number in `[0, 1)`; one half when the system has no randomness to give.
+priv fn random_unit() -> f64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? [0, 0, 0, 128]
+    let n: u64 = bytes[0].to_u64() | (bytes[1].to_u64() << 8) | (bytes[2].to_u64() << 16) | (bytes[3].to_u64() << 24)
+    n.to_f64() / 4_294_967_296.0
+}
+
+/// What an answer comes to: a success with its result, or which error it is.
+priv fn settled(spec: Spec, api: Api, to: Endpoint, req: http.ClientRequest, move opened: http.OpenedResponse) -> Sent
+    needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+    let res = read_all(move opened, req)?
+    let ok = res.status >= 200 && res.status < 300
+    if to.upload is .Some(file) && ok {
+        res = send_file(req, res, file)?
+        ok = res.status >= 200 && res.status < 300
+    }
+    if api.dialect.cbor {
+        if cbor_to_json(res.bytes()) is .Some(json) { res.body = std.bytes.of_str(json) } else if !ok {
+            let failure = Failure.of(res, api.dialect)
+            failure.code = .None
+            return .Failed { failure, found: found_of(spec, api, failure) }
+        }
+    }
+    if ok && api.dialect.wrap is .Mcp {
+        from_tool_call(mut res)
+        ok = res.status < 300
+    }
+    if ok && api.dialect.json_lines && from_lines(res.bytes()) is .Some(list) { res.body = std.bytes.of_str(list) }
+    if !ok || quietly_failed(res.body, api.dialect.fails_when) { return failed(spec, api, to, res, ok) }
+    done(move res, if spec.result_at is .Some(own) { own } else { api.dialect.result_at })
+}
+
+/// A success, and where in it the result is.
+priv fn done(move res: http.ClientResponse, result_at: str) -> Sent {
+    if result_at == "" { let end = res.body.len(); return .Whole { response: move res, from: 0, to: end } }
+    if span_at(res.body, "/result_info") is .Some(info) { res.headers.set("x-distilled-result-info", std.text.from_utf8_lossy(res.body[info.0..info.1])) ?? () }
+    let (from, to) = span_at(res.body, result_at) ?? (0, res.body.len())
+    .Whole { response: move res, from, to }
+}
+
+/// Which error `res` is. `ok` says that its status is a success's.
+@inline(never)
+priv fn failed(spec: Spec, api: Api, to: Endpoint, res: http.ClientResponse, ok: bool) -> Sent {
+    if to.message_at.len() > 0 {
+        let own = api.dialect.clone()
+        own.message_at = to.message_at.clone()
+        return failed_in(spec, api, own, res, ok)
+    }
+    failed_in(spec, api, api.dialect, res, ok)
+}
+
+priv fn failed_in(spec: Spec, api: Api, words: Dialect, given: http.ClientResponse, ok: bool) -> Sent {
+    if words.fails_when is .GraphQL { service } {
+        let (failure, found) = read_graphql(given, words, api, spec.rules, service)
+        return .Failed { failure, found }
+    }
+    if ok && words.fails_when is .Operation && (try given.json<std.json.Value>()).ok() is .Some(body) && operation_status(body) is .Some(n) {
+        let res = given.clone()
+        res.status = n
+        let failure = Failure.of(res, words)
+        return .Failed { failure, found: found_of(spec, api, failure) }
+    }
+    let failure = Failure.of(given, words)
+    .Failed { failure, found: found_of(spec, api, failure) }
+}
+
+priv fn found_of(spec: Spec, api: Api, failure: Failure) -> Match {
+    if api.dialect.needs_code && failure.code is .None { return Match { id: 0, name: "ParseError" } }
+    let found = error_of(spec, failure)
+    if api.dialect.transient_when != "" && failure.message_matches(api.dialect.transient_when) { found.transient = true }
+    found
+}
+
+/// Which of an operation's errors, or of its API's, a failure is.
+pub fn error_of(spec: Spec, f: Failure) -> Match { matched(f, spec.rules, spec.api[0].rules) }
+
+/// The `errors` of a GraphQL answer.
+priv fn graphql_errors(body: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value_at(body, "/errors") is .Some(errors) && errors.is_array() {
+        for i in 0..errors.len() { let .Some(e) = value_at(errors, "/$i") else { continue }; out.push(e) }
+    }
+    out
+}
+
+/// The number of the error an answer without GraphQL `errors` is, `GraphQLTransportError`, and
+/// of the one that holds errors of more than one kind, `GraphQLFailure`.
+pub const GRAPHQL_TRANSPORT: u64 = 900
+pub const GRAPHQL_FAILURE: u64 = 901
+
+/// Which error a GraphQL failure is. The rules are asked about each of its `errors`, as if it were the
+/// only one. Those of one kind are the first of them, and others are a `GraphQLFailure`. One the
+/// schema does not name is never worth another try, whatever the status.
+priv fn read_graphql(res: http.ClientResponse, words: Dialect, api: Api, own: Vec<Rule>, service: str) -> (Failure, Match) {
+    let whole = Failure.of(res, words)
+    let errors: Vec<std.json.Value> = if whole.json is .Some(body) { graphql_errors(body) } else { [] }
+    if errors.len() == 0 {
+        let status = whole.response.status
+        let at_edge: Vec<str> = []
+        for at in words.message_at { if !at.starts_with("/errors/") { at_edge.push(at.clone()) } }
+        let json: Option<std.json.Value> = if whole.response.body.trim().starts_with("<") { .None } else { whole.json.clone() }
+        whole.message = match json {
+            .None => if status >= 400 { "$service HTTP $status returned a non-GraphQL response" } else { "$service GraphQL response is not JSON" }
+            .Some(body) => if status < 400 { "GraphQL response has no data object and no errors" }
+                else if first_at(body, at_edge) is .Some(said) { "$service HTTP $status: $said" }
+                else { "$service HTTP $status returned no GraphQL errors" }
+        }
+        whole.code = .None
+        let throttling = status == 429
+        return (whole, Match { id: GRAPHQL_TRANSPORT, name: "GraphQLTransportError", throttling, transient: throttling || status >= 500 && status != 501 && status != 505 })
+    }
+    let all: Match = Match { id: GRAPHQL_FAILURE, name: "GraphQLFailure", transient: true }
+    let one: Option<(Failure, Match)> = .None
+    let same = true
+    let said: Vec<str> = []
+    for e in errors {
+        let alone = res.clone()
+        let entry = if e.is_str() { "{\"message\":${std.json.Value.encode(e)}}" } else { std.json.Value.encode(e) }
+        alone.body = std.bytes.of_str("{\"errors\":[$entry]}")
+        let f = Failure.of(alone, words)
+        if f.json is .Some(v) && text_at(v, "/errors/0/message") is .None { f.message = "" }
+        f.response = whole.response.clone()
+        let found = matched(f, own, api.rules)
+        if found.id == 0 { found = Match { id: 0, name: "UnknownGraphQLError" } }
+        said.push("${found.name}${path_of(e)}: ${f.message}")
+        if !found.transient { all.transient = false }
+        if found.throttling { all.throttling = true }
+        if one is .Some(first) { if first.1.name != found.name { same = false } } else { one = .Some((f, found)) }
+    }
+    if same && one is .Some(first) { return (first.0.clone(), first.1.clone()) }
+    whole.message = std.text.join(said, "; ")
+    whole.code = .None
+    (whole, all)
+}
+
+/// ` at user.name`, for a GraphQL error that says where it happened.
+priv fn path_of(e: std.json.Value) -> str {
+    let steps: Vec<str> = []
+    if value_at(e, "/path") is .Some(path) && path.is_array() {
+        for i in 0..path.len() { if scalar_at(path, "/$i") is .Some(step) { steps.push(step) } }
+    }
+    if steps.len() == 0 { "" } else { " at ${std.text.join(steps, ".")}" }
+}
+
+/// Sends the call of one operation, with retries as the policy says. Everything about it that its
+/// types do not change is here, once.
+@inline(never)
+pub fn call(op: Vec<Spec>, to: Endpoint, move call: Call, move about: About) -> Answer
+    needs { Runtime } fails { http.ClientError } { send_call(op[0], op[0].api[0], to, move call, move about)? }
+
+priv fn send_call(spec: Spec, api: Api, to: Endpoint, move call: Call, move about: About) -> Answer
+    needs { Runtime } fails { http.ClientError } {
+    let span: Vec<Span> = if Telemetry.records() { [spanned(spec, api, call, move about)] } else { [] }
+    try {
+        let writing = if Telemetry.records() && api.system == "aws-api" { Telemetry.enter(span[0].trace, "aws.serialize", []) } else { Trace {} }
+        let made = try request_of(spec, to, move call, api.dialect, if Telemetry.records() { span[0].trace.header(api.propagation) } else { .None })
+        if Telemetry.records() && api.system == "aws-api" { Telemetry.leave(writing, "aws.serialize", [], .None) }
+        let req = match move made { .Ok(r) => r, .Err(e) => fail e }
+        match move attempts(spec, api, to, mut req, mut span)? {
+            .Whole { response, from, to } => {
+                if Telemetry.records() { answered(mut span, spec, api, response, from, to) }
+                .Got(Got { response: move response, from, to, span: move span })
+            }
+            .Failed { failure, found } => {
+                if Telemetry.records() { Telemetry.finish(span[0].trace, span[0].op, finished(span[0].record), .Some(found.name.clone())) }
+                .Failed { failure, found }
+            }
+        }
+    } catch {
+        e => {
+            if Telemetry.records() { Telemetry.finish(span[0].trace, span[0].op, finished(span[0].record), .Some(transport_name(e))) }
+            fail without_credentials(move e)
+        }
+    }
+}
+
+/// Begins the span of a call, or goes on with the one its messages carry.
+priv fn spanned(spec: Spec, api: Api, call: Call, move about: About) -> Span needs { Telemetry } {
+    let op = operation_of(spec, about)
+    let hidden: Vec<str> = []
+    if Telemetry.verbose() {
+        let (input, names) = shown_input(spec, about, call)
+        op.input = input
+        hidden = names
+    }
+    let trace = if about.begun is .Some(t) { t.clone() } else { Telemetry.start(op) }
+    Span { op, trace, hidden }
+}
+
+/// What a recorded call notes of its answer, before that is read.
+priv fn answered(mut span: Vec<Span>, spec: Spec, api: Api, res: http.ClientResponse, from: u64, to: u64) needs { Telemetry } {
+    if Telemetry.verbose() { span[0].op.output = shown_output(spec, res.headers, std.text.from_utf8_lossy(res.body[from..to]), span[0].hidden) }
+    if api.system == "aws-api" { span[0].reading = Telemetry.enter(span[0].trace, "aws.deserialize", []) }
+}
+
+/// The value a call's answer was read as. This ends its span.
+@inline
+pub fn Got.ended<T>(got: Got, move read: Result<T, http.ClientError>) -> T needs { Telemetry } fails { http.ClientError } { got.noted<T>(move read, [])? }
+
+/// [[Got.ended]], with what the value says of the call.
+@inline
+pub fn Got.noted<T>(got: Got, move read: Result<T, http.ClientError>, facts: Vec<(str, Attr)>) -> T needs { Telemetry } fails { http.ClientError } {
+    if Telemetry.records() { settle(got.span, facts, if read is .Err(e) { .Some(transport_name(e)) } else { .None }) }
+    match move read { .Ok(v) => v, .Err(e) => fail without_credentials(move e) }
+}
+
+/// The span of a call, for what its answer links to.
+pub fn Got.trace(got: Got) -> Trace { if got.span.len() > 0 { got.span[0].trace.clone() } else { Trace {} } }
+
+@inline(never)
+priv fn settle(span: Vec<Span>, facts: Vec<(str, Attr)>, error: Option<str>) needs { Telemetry } {
+    let s = span[0]
+    if s.op.system == "aws-api" { Telemetry.leave(s.reading, "aws.deserialize", [], error) }
+    let all = finished(s.record)
+    if error is .None { for f in facts { all.push(f.clone()) } }
+    Telemetry.finish(s.trace, s.op, all, error)
+}
+
+/// The answer as a `T`, from JSON.
+pub fn Got.json<T: std.Json>(got: Got) -> T needs { Validation, Telemetry } fails { http.ClientError } { got.ended<T>(try got.read<T>())? }
+
+/// The answer as a `T`, for generated code that has more to read.
+pub fn Got.read<T: std.Json>(got: Got) -> T needs { Validation } fails { http.ClientError } {
+    let mode = Validation.mode()
+    if got.to == got.from { return read_json<T>(got.response, std.bytes.of_str("{}"), mode)? }
+    read_json<T>(got.response, got.response.body[got.from..got.to], mode)?
+}
+
+/// The answer as text: a JSON string's value, or the text itself.
+pub fn Got.text(got: Got) -> str fails { http.ClientError } {
+    if got.result<str>() is .Some(text) { return text }
+    got.response.text()?
+}
+
+/// [[Got.text]], for text that can be null.
+pub fn Got.optional_text(got: Got) -> Option<str> fails { http.ClientError } {
+    if got.result<Option<str>>() is .Some(text) { return text }
+    .Some(got.response.text()?)
+}
+
+/// [[Got.text]], for a secret.
+pub fn Got.secret_text(got: Got) -> Secret fails { http.ClientError } { Secret.new(got.text()?) }
+
+priv fn Got.result<T: std.Json>(got: Got) -> Option<T> { try decode_whole<T>(got.response.body[got.from..got.to]) }
+
+/// `res` as an answer that no span is waiting for.
+pub fn Got.of(move res: http.ClientResponse) -> Got { let end = res.body.len(); Got { response: move res, from: 0, to: end, span: [] } }
+
+/// The same answer with `res` for its body, which it was turned into.
+pub fn Got.via(move got: Got, move res: http.ClientResponse) -> Got { let end = res.body.len(); Got { response: move res, from: 0, to: end, span: got.span } }
+
+/// The end of an operation that answers nothing.
+pub fn Got.nothing(got: Got) needs { Telemetry } { if Telemetry.records() { settle(got.span, [], .None) } }
+
+/// Decodes a whole JSON body, and in strict mode refuses keys `T` does not declare.
+/// An empty body reads as `{}`.
+pub fn json_body<T: std.Json>(res: http.ClientResponse, mode: Mode) -> Result<T, http.ClientError> {
+    if res.body.len() == 0 { try read_json<T>(res, std.bytes.of_str("{}"), mode) } else { try read_json<T>(res, res.body, mode) }
+}
+
+priv fn decode_whole<T: std.Json>(body: [u8]) -> T fails { std.json.Bad, std.Malformed } {
+    std.bytes.validate_utf8(body)?
+    std.json.decode_bytes<T>(body)?
+}
+
+priv fn read_json<T: std.Json>(res: http.ClientResponse, body: [u8], mode: Mode) -> T fails { http.ClientError } {
+    if mode is .Strict { return read_strictly<T>(res, body)? }
+    try { decode_whole<T>(body)? } catch { _ => read_again<T>(res, body)? }
+}
+
+/// Fails with what `http` says is wrong with a body.
+@inline(never)
+priv fn read_again<T: std.Json>(res: http.ClientResponse, body: [u8]) -> T fails { http.ClientError } {
+    let whole = res.clone()
+    whole.body = body.to_vec()
+    whole.json<T>()?
+}
+
+@inline(never)
+priv fn read_strictly<T: std.Json>(res: http.ClientResponse, body: [u8]) -> T fails { http.ClientError } {
+    let value = read_again<T>(res, body)?
+    let raw = std.json.Value.parse(std.text.from_utf8_lossy(body)) ?? std.json.Value.Null
+    let typed = std.json.Value.parse(std.json.encode(value)) ?? std.json.Value.Null
+    if undeclared(raw, typed, "") is .Some(path) { fail undecodable(res, "the response has the undeclared key $path") }
+    value
+}
+
+/// A success whose body can't be read as its type. The body is left out: it can hold a secret.
+pub fn undecodable(res: http.ClientResponse, detail: str) -> http.ClientError {
+    http.ClientError.Response {
+        method: res.method, url: without_query(res.url), status: res.status, headers: res.headers.clone(), body: [],
+        kind: .Decode { detail: detail.clone() },
+    }
+}
+
+// ---- Calls that send their own requests ----
+
+/// A call of a protocol that sends its own requests, under the retry policy and one span.
+pub struct Running {
+    priv span: Vec<Span>
+    priv tries: Tries = Tries {}
+    priv url: str
+    priv retry: RetryOverride
+    priv part: Trace = Trace {}
+    priv exchange: Trace = Trace {}
+}
+
+/// Begins a call to `url`, whose input is the JSON `input`.
+pub fn Running.begin(op: Vec<Spec>, url: str, input: str, move about: About) -> Running needs { Retry, Telemetry } {
+    let span: Vec<Span> = []
+    if Telemetry.records() {
+        span.push(spanned(op[0], op[0].api[0], Call { method: .Post, target: "", body: .Json { data: input.clone() } }, move about))
+        span[0].record.to(url, "POST")
+    }
+    Running { span: move span, url: url.clone(), retry: op[0].retry }
+}
+
+/// Begins a try. The answer is the span its request carries.
+pub fn Running.enter(mut r: Running) -> Trace needs { Telemetry } {
+    if !Telemetry.records() { return Trace {} }
+    r.part = Telemetry.enter(r.span[0].trace, "Attempt", numbered_try(r.tries.n))
+    r.exchange = Telemetry.enter(r.part, "http.client POST", r.span[0].record.of_request())
+    if r.part.id == 0 { r.span[0].trace.clone() } else { r.part.clone() }
+}
+
+/// The span a stream's one request carries.
+pub fn Running.once(r: Running) -> Trace { if r.span.len() > 0 { r.span[0].trace.clone() } else { Trace {} } }
+
+/// A stream is over: what the server answered it with, and its error's name if it failed.
+pub fn Running.over(mut r: Running, op: Vec<Spec>, answer: Option<Response>, error: Option<str>) needs { Telemetry } {
+    if !Telemetry.records() { return }
+    if answer is .Some(a) { r.span[0].record.note(op[0].api[0], a.status, a.headers) }
+    Telemetry.finish(r.span[0].trace, r.span[0].op, finished(r.span[0].record), error)
+}
+
+/// What the server answered a try with, if it did.
+pub fn Running.answered(mut r: Running, op: Vec<Spec>, answer: Option<Response>) needs { Telemetry } {
+    if !Telemetry.records() { return }
+    if answer is .Some(a) { r.span[0].record.note(op[0].api[0], a.status, a.headers) }
+    Telemetry.leave(r.exchange, "http.client POST", r.span[0].record.of_response(), .None)
+}
+
+/// The call is over, with a success. `output` is that as JSON, for a log.
+pub fn Running.done(mut r: Running, op: Vec<Spec>, output: str) needs { Retry, Telemetry } {
+    Retry.succeeded(r.url, r.tries.spent)
+    if !Telemetry.records() { return }
+    if Telemetry.verbose() { r.span[0].op.output = shown_output(op[0], http.ClientHeaders.new(), output, r.span[0].hidden) }
+    Telemetry.leave(r.part, "Attempt", r.span[0].record.attributes, .None)
+    Telemetry.finish(r.span[0].trace, r.span[0].op, finished(r.span[0].record), .None)
+}
+
+/// Whether a try that failed is worth another, which begins once this returns. When it is not, the
+/// call is over.
+pub fn Running.again(mut r: Running, failure: Failure, found: Match) -> bool needs { Retry, Telemetry, std.sys.Clock, std.sys.Random } {
+    if Telemetry.records() { Telemetry.leave(r.part, "Attempt", r.span[0].record.attributes, .Some(found.name.clone())) }
+    if r.tries.again(r.retry, r.url, mut r.span, judged(found, if found.transient { Hint.of(failure.response.headers, std.sys.Clock.wall()) } else { Hint {} })) { return true }
+    if Telemetry.records() { Telemetry.finish(r.span[0].trace, r.span[0].op, finished(r.span[0].record), .Some(found.name.clone())) }
+    false
+}
+
+/// What the span of a call to `url` starts with.
+pub fn Record.to(mut record: Record, url: str, method: str) {
+    record.set("server.address", .Str(host_of(url)))
+    record.set("http.request.method", .Str(method.clone()))
+    record.set("server.port", .Int(port_of(url)))
+}
+
+/// What the span of a call says of its answer.
+pub fn Record.note(mut record: Record, api: Api, status: u16, headers: http.ClientHeaders) {
+    record.set("http.response.status_code", .Int(status.to_i64()))
+    for h in api.response_headers {
+        if headers.get(h.0) is .Some(v) { record.set(h.1, if h.1.starts_with("http.response.header.") { Attr.Strs([v.clone()]) } else { Attr.Str(v.clone()) }) }
+    }
+}
+
+/// Sends `headers` with every call to `to`, with credentials or without.
+pub fn add_headers(mut to: Endpoint, headers: Vec<(str, str)>) {
+    for h in headers {
+        set_header(mut to, h.0, h.1)
+        to.public_headers.push(h.0.clone())
+    }
+}
+
+/// Sets a header of every request to `to`, in place of one of the same name.
+pub fn set_header(mut to: Endpoint, name: str, value: str) {
+    remove_header(mut to, name)
+    to.headers.push((name.clone(), value.clone()))
+}
+
+pub fn remove_header(mut to: Endpoint, name: str) {
+    let kept: Vec<(str, str)> = []
+    for h in to.headers { if std.text.lower(h.0) != std.text.lower(name) { kept.push(h.clone()) } }
+    to.headers = kept
+}
+
+/// Puts `prefix` before the host requests go to: `data.` for a service's data plane.
+pub fn prefix_host(mut to: Endpoint, prefix: str) {
+    let start = (to.base_url.find("://") ?? 0) + 3
+    if !to.own_host && !"${to.base_url[start..]}".starts_with(prefix) { to.base_url = "${to.base_url[..start]}$prefix${to.base_url[start..]}" }
+}
+
+/// `to` without its credentials, for an operation that takes none.
+pub fn anonymous(move to: Endpoint) -> Endpoint {
+    let kept: Vec<(str, str)> = []
+    for h in to.headers { if to.public_headers.contains(h.0) { kept.push(h.clone()) } }
+    to.headers = kept
+    to.sign = .None
+    to
+}

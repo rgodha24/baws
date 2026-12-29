@@ -1,0 +1,102 @@
+/// Sessions on machines and in containers, which `session-manager-plugin` holds.
+namespace aws
+
+priv const PLUGIN: str = "session-manager-plugin"
+
+priv fn no_plugin() -> Stop { general("SessionManagerPlugin is not found. Please refer to SessionManager Documentation here: http://docs.aws.amazon.com/console/systems-manager/session-manager-plugin-not-found") }
+
+/// Runs the plugin as `check_call` does. False when there is none; `.None` as a whole when it can't be run.
+priv fn run_plugin(args: Vec<str>, env: Option<Vec<str>>, reads: bool) -> Result<str, std.sys.IoKind> needs { World } fails { Stop } {
+    let c = std.sys.command(PLUGIN)
+    for a in args { std.sys.arg(mut c, a) }
+    if !reads { c.stdout = .Inherit }
+    c.stderr = .Inherit
+    c.env = env.clone()
+    // What is typed to stop or suspend is for the other end.
+    let deaf = (try std.sys.Signals.open([.Int, .Quit])).ok()
+    let out = try std.sys.Process.run_status(c)
+    if move deaf is .Some(w) { let _ = try w.close() }
+    match move out {
+        .Ok(o) => {
+            let words: Vec<V> = [.Str(PLUGIN)]
+            for a in args { words.push(text_of(a)) }
+            match o.status {
+                .Code { code: 0 } => .Ok(o.stdout.clone())
+                .Code { code } => fail general("Command '${py_show(.List(words))}' returned non-zero exit status $code.")
+                .Signal { number } => fail general("Command '${py_show(.List(words))}' died with signal $number.")
+                _ => fail general("Command '${py_show(.List(words))}' did not end as it should.")
+            }
+        }
+        .Err(e) => .Err(e.kind)
+    }
+}
+
+/// Whether the plugin is there, before anything is begun. False when it can't be run, which is no failure.
+pub fn plugin_there() -> bool needs { World } fails { Stop } {
+    match run_plugin([], .None, false)? { .Ok(_) => true, .Err(kind) => if kind == .NotFound { fail no_plugin() } else { false } }
+}
+
+/// Whether the version of the plugin is above 1.2.497.0, from where on it reads the environment.
+priv fn reads_env(said: str) -> bool {
+    let own: str = ""
+    for i in 0..said.len() { let b = said.byte(i); if b != ' ' && b != '\n' && b != '\r' && b != '\t' { own.push(said[i..i + 1]) } }
+    let parts = own.split(".")
+    if parts.len() > 4 { return false }
+    let have: Vec<u64> = []
+    for p in parts { have.push(std.num.parse_u64(p) ?? return false) }
+    let least: [u64; 4] = [1, 2, 497, 0]
+    for i in 0..4 { let n: u64 = if i < have.len() { have[i] } else { 0 }; if n != least[i] { return n > least[i] } }
+    false
+}
+
+pub fn ssm_session(mut c: Client, op: Op, params: Dict, top: Top) -> u8 needs { World } fails { Stop } {
+    let v = c.must(op, .Map(params.clone()), .None)?
+    let facts = Dict.new()
+    for key in ["SessionId", "TokenValue", "StreamUrl"] { if v.get(key).is_none() { fail general("'$key'") }; facts.push(key, v.copy_of(key)) }
+    let told = json_text(.Map(facts.clone()), Style {})
+    let kind: Option<std.sys.IoKind> = .None
+    match run_plugin(["--version"], .None, true)? {
+        .Ok(version) => {
+            let env: Option<Vec<str>> = .None
+            if reads_env(version) {
+                let all: Vec<str> = []
+                for e in Vars.all() { if !e.starts_with("AWS_SSM_START_SESSION_RESPONSE=") { all.push(e.clone()) } }
+                all.push("AWS_SSM_START_SESSION_RESPONSE=$told")
+                env = .Some(all)
+                told = "AWS_SSM_START_SESSION_RESPONSE"
+            }
+            let args: Vec<str> = [told, c.own.clone() ?? "", "StartSession", match top.values.copy_of("profile") { .Str(p) => p.clone(), _ => "" }, json_text(.Map(params.clone()), Style {}), c.home(op, params)?]
+            if run_plugin(args, env, false)? is .Err(k) { kind = .Some(k) }
+        }
+        .Err(k) => { kind = .Some(k) }
+    }
+    if kind == .Some(.NotFound) {
+        // Nobody will use the session that has begun.
+        let ask = Dict.new()
+        ask.push("SessionId", facts.copy_of("SessionId"))
+        let _ = c.must(c.op_named("TerminateSession"), .Map(ask), .None)?
+        fail no_plugin()
+    }
+    0
+}
+
+pub fn ecs_session(mut c: Client, op: Op, params: Dict, top: Top) -> u8 needs { World } fails { Stop } {
+    let v = c.must(op, .Map(params.clone()), .None)?
+    let cluster = split_last(v.str_of("clusterArn"))
+    let task = split_last(v.str_of("taskArn"))
+    let ask = Dict.new()
+    ask.push("cluster", text_of(cluster))
+    ask.push("tasks", .List([text_of(task)]))
+    let found = c.must(c.op_named("DescribeTasks"), .Map(ask), .None)?
+    let .List(tasks) = found.copy_of("tasks") else { fail general("'tasks'") }
+    if tasks.len() == 0 { fail general("The task provided in the request was not found.") }
+    let id: str = "None"
+    if tasks[0].copy_of("containers") is .List(l) {
+        for x in l { if x.str_of("name") == v.str_of("containerName") { id = x.str_of("runtimeId"); break } }
+    }
+    let target = Dict.new()
+    target.push("Target", .Str("ecs:${cluster}_${task}_$id"))
+    let args: Vec<str> = [json_text(v.copy_of("session"), Style {}), c.own.clone() ?? "", "StartSession", top.s.asked_profile() ?? "", json_text(.Map(target), Style {}), c.home(op, params)?]
+    if run_plugin(args, .None, false)? is .Err(kind) { if kind == .NotFound { fail no_plugin() } }
+    0
+}

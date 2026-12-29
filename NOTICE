@@ -1,0 +1,29 @@
+baws
+Copyright 2026 the baws authors
+
+Licensed under the Apache License, Version 2.0; see LICENSE.
+
+baws is not made, endorsed or supported by Amazon Web Services. "AWS" is a trademark of
+Amazon.com, Inc. or its affiliates, and is used here only to say what baws talks to.
+
+It contains material from these works. All of it was changed: into tables, into another
+language, or into another layout. Their licenses are in LICENSE and in licenses/.
+
+- The AWS CLI and botocore, https://github.com/aws/aws-cli, 2.27.2
+  Copyright Amazon.com, Inc. or its affiliates. Apache License 2.0.
+  The command tables, service models, help texts, messages and the page after `sso login`.
+- distilled, https://github.com/alchemy-run/distilled
+  Copyright 2026 Functionless Corp. (Alchemy). Apache License 2.0. The files in core/.
+- Blood, https://github.com/anomalyco/blood
+  Copyright (c) 2026 Anomaly. MIT License: licenses/blood.txt. Its standard library, `tls` and
+  `http`, with what they contain in turn: licenses/blood-third-party.md, licenses/unicode.txt.
+- musl, https://musl.libc.org, in the Linux binaries only
+  Copyright 2005-2020 Rich Felker, et al. MIT License: licenses/musl.txt.
+- prompt_toolkit, https://github.com/prompt-toolkit/python-prompt-toolkit
+  Copyright (c) 2014, Jonathan Slenders. BSD License: licenses/prompt-toolkit.txt.
+  The prompts of `configure sso` behave as its do.
+- wcwidth, https://github.com/jquast/wcwidth
+  Copyright (c) 2014 Jeff Quast. MIT License: licenses/wcwidth.txt. A table of wide characters.
+- Hyphenation patterns for American English, from hyph-utf8 and TUGboat
+  Copyright (C) 1990, 2004, 2005 Gerard D.C. Kuiken; Copyright 2008 TeX Users Group.
+  licenses/hyphenation.txt.

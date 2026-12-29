@@ -1,0 +1,123 @@
+/// What a debug log shows of a call: its input and output as JSON, without their secrets.
+namespace distilled
+
+/// In place of a secret.
+priv const REDACTED: str = "<redacted>"
+
+/// `v`, whose members of these names read `<redacted>` at any depth.
+pub fn redacted(v: std.json.Value, hidden: Vec<str>) -> std.json.Value {
+    if hidden.contains("*") { return if v.is_null() { .Null } else { .Str(REDACTED) } }
+    if hidden.len() == 0 { return v.clone() }
+    if v is .List { .. } {
+        let out: Vec<std.json.Value> = []
+        for i in 0u64..v.len() { if v.at_view(i) is .Some(one) { out.push(redacted(one, hidden)) } }
+        return list_value(out)
+    }
+    let .Object { keys, .. } = v else { return v.clone() }
+    let out = std.json.object()
+    for i in 0u64..keys.len() {
+        let key = keys[i].clone()
+        let .Some(held) = v.get_view(key) else { continue }
+        out.push(key, if held.is_null() { .Null } else if is_hidden(key, hidden) { .Str(REDACTED) } else { redacted(held, hidden) })
+    }
+    out.finish()
+}
+
+/// A form names a nested member by its path: `Filters.1.Value`.
+priv fn is_hidden(key: str, hidden: Vec<str>) -> bool {
+    if hidden.contains(key) { return true }
+    if !key.contains(".") { return false }
+    for step in key.split(".") { if hidden.contains(step) { return true } }
+    false
+}
+
+/// A body as JSON: what it says when it is JSON, a form or XML, and how long it is otherwise.
+priv fn body_value(text: str, size: u64) -> std.json.Value {
+    let body = text.trim()
+    if body == "" { return if size == 0 { .Null } else { .Str("<${size} bytes>") } }
+    if (try std.json.Value.parse(body)).ok() is .Some(v) { return v.clone() }
+    if body.starts_with("<") { if (try parse_xml(body)).ok() is .Some(v) { return xml_root(v) } }
+    .Str("<${size} bytes>")
+}
+
+priv fn form_value(text: str) -> std.json.Value {
+    let out = std.json.object()
+    for pair in text.split("&") {
+        let cut = pair.find("=") ?? pair.len()
+        if pair == "" { continue }
+        out.push(plain(pair[..cut]), .Str(if cut < pair.len() { plain(pair[cut + 1..]) } else { "" }))
+    }
+    out.finish()
+}
+
+priv fn plain(part: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, part)
+    out
+}
+
+priv fn is_form(headers: Vec<(str, str)>) -> bool {
+    for h in headers { if std.text.lower(h.0) == "content-type" && h.1.contains("x-www-form-urlencoded") { return true } }
+    false
+}
+
+/// The values beside a body with the body's own members, or the body alone when it is no object.
+priv fn beside(told: Vec<(str, std.json.Value)>, body: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let said = false
+    for t in told { if !t.1.is_null() { said = true; out.push(t.0, t.1.clone()) } }
+    if !said { return body.clone() }
+    if body is .Object { keys, .. } {
+        for i in 0u64..keys.len() { if body.get_view(keys[i]) is .Some(v) { out.push(keys[i], v.clone()) } }
+    } else if !body.is_null() { out.push("body", body.clone()) }
+    out.finish()
+}
+
+/// The input of a call as a log shows it, and the names its answer hides: the operation's own, and
+/// what a GraphQL query calls them.
+priv fn shown_input(spec: Spec, about: About, call: Call) -> (str, Vec<str>) {
+    let body: std.json.Value = match call.body {
+        .Empty => .Null
+        .Json { data } => body_value(data, data.len())
+        .Text { data } => if is_form(call.headers) { form_value(data) } else { body_value(data, data.len()) }
+        .Bytes { data } => .Str("<${data.len()} bytes>")
+    }
+    let hidden = spec.hidden_out.clone()
+    for alias in aliases_of(text_at(body, "/query") ?? "", spec.hidden_out) { hidden.push(alias.clone()) }
+    (std.json.Value.encode(redacted(beside(about.told, body), spec.hidden_in)), hidden)
+}
+
+/// What a call says outside its body, as a log shows it.
+priv fn told_input(spec: Spec, about: About) -> str { std.json.Value.encode(redacted(beside(about.told, .Null), spec.hidden_in)) }
+
+/// The answer of a call as a log shows it.
+priv fn shown_output(spec: Spec, headers: http.ClientHeaders, body: str, hidden: Vec<str>) -> str {
+    let told: Vec<(str, std.json.Value)> = []
+    for h in spec.headers_out { if headers.get(h.1) is .Some(v) { told.push((h.0.clone(), .Str(v.clone()))) } }
+    std.json.Value.encode(redacted(beside(told, body_value(body, body.len())), hidden))
+}
+
+priv fn is_word(b: u8) -> bool { b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 95 }
+
+/// The other names a GraphQL document gives to fields of these: `mine` for `mine: token`.
+priv fn aliases_of(query: str, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = query.split(":")
+    for i in 1u64..parts.len() {
+        let after = std.bytes.of_str(parts[i].trim())
+        let end = 0u64
+        while end < after.len() && is_word(after[end]) { end += 1 }
+        if end == 0 || !names.contains(parts[i].trim()[..end]) { continue }
+        let before = std.bytes.of_str(parts[i - 1].trim())
+        let start = before.len()
+        while start > 0 && is_word(before[start - 1]) { start -= 1 }
+        if start < before.len() { out.push(parts[i - 1].trim()[start..].clone()) }
+    }
+    out
+}
+
+/// A secret that generated code tells of: that it is given, and nothing else.
+pub fn told_secret(given: bool) -> std.json.Value { if given { .Str(REDACTED) } else { .Null } }
+
+/// A member that generated code tells of, when it is given.
+pub fn told<T: std.Json>(value: Option<T>) -> std.json.Value { if value is .Some(v) { to_value(v) } else { .Null } }

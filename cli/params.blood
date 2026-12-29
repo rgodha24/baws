@@ -1,0 +1,222 @@
+/// From the words of an argument to a parameter of the call.
+namespace aws
+
+priv fn is_scalar(kind: u64) -> bool { kind > MAP }
+
+/// Whether a shape is a document, or lists and maps of nothing but one.
+pub fn holds_document(t: Table, r: u64) -> bool {
+    let s = t.shape(t.at_ref(r).shape)
+    match s.kind {
+        STRUCTURE => s.flags & DOCUMENT != 0
+        LIST => holds_document(t, s.a)
+        MAP => holds_document(t, s.b)
+        _ => false
+    }
+}
+
+pub fn is_json_header(r: Ref, s: Shape) -> bool { r.flags & JSON_VALUE != 0 && r.location == IN_HEADER && s.kind == STRING }
+
+priv fn takes_shorthand(t: Table, r: u64) -> bool {
+    if holds_document(t, r) { return false }
+    let s = t.shape(t.at_ref(r).shape)
+    s.kind == STRUCTURE || s.kind == MAP || s.kind == LIST && !is_scalar(t.shape(t.at_ref(s.a).shape).kind)
+}
+
+/// The few arguments that were lists of names before they were lists of structures.
+priv fn is_old_list(command: str, operation: str, name: str) -> bool {
+    match "$command $operation $name" {
+        "firehose put-record-batch records" | "workspaces reboot-workspaces reboot-workspace-requests"
+        | "workspaces rebuild-workspaces rebuild-workspace-requests" | "workspaces terminate-workspaces terminate-workspace-requests"
+        | "elb remove-tags tags" | "elb describe-instance-health instances"
+        | "elb deregister-instances-from-load-balancer instances" | "elb register-instances-with-load-balancer instances" => true
+        _ => false
+    }
+}
+
+/// The value of a `file://` argument, or the value.
+pub fn load_param(option: str, value: V) -> V needs { Vars, std.sys.Fs } fails { Stop } {
+    let only: Option<str> = match value {
+        .Str(s) => .Some(s.clone())
+        .List(l) => if l.len() == 1 { match l[0] { .Str(s) => .Some(s.clone()), _ => .None } } else { .None }
+        _ => .None
+    }
+    let .Some(path) = only else { return value.clone() }
+    match try { param_file(path)? } catch { Unloadable { message } => fail bad_param(option, message) } {
+        .Some(v) => v.clone()
+        .None => value.clone()
+    }
+}
+
+/// Python's error for `int(s)`.
+priv fn not_int(s: str) -> Stop { general("invalid literal for int() with base 10: ${py_repr(s)}") }
+
+priv fn not_float(s: str) -> Stop { general("could not convert string to float: ${py_repr(s)}") }
+
+/// The parameter an argument of the model gives.
+pub fn unpack(t: Table, option: str, r: u64, command: str, operation: str, value: V) -> V needs { Vars, std.sys.Fs } fails { Stop } {
+    let looks: Option<str> = match value {
+        .Str(s) => .Some(s.clone())
+        .List(l) => if l.len() > 0 { match l[0] { .Str(s) => .Some(s.clone()), _ => .None } } else { .None }
+        _ => .None
+    }
+    let json = if looks is .Some(s) { let u = s.trim(); u.starts_with("[") || u.starts_with("{") } else { false }
+    if !json && takes_shorthand(t, r) { return short(t, option, r, command, operation, value)? }
+    unpacked(t, option, r, value)?
+}
+
+priv fn short(t: Table, option: str, r: u64, command: str, operation: str, value: V) -> V needs { Vars, std.sys.Fs } fails { Stop } {
+    let s = t.shape(t.at_ref(r).shape)
+    if s.kind == LIST {
+        let m = t.shape(t.at_ref(s.a).shape)
+        if m.kind == STRUCTURE && m.count == 1 && is_old_list(command, operation, "${option[2..]}") {
+            let key = t.str(t.member(m.start).name)
+            let out: Vec<V> = []
+            if value is .List(words) { for w in words { let d = Dict.new(); d.push(key, w.clone()); out.push(.Map(d)) } }
+            return .List(out)
+        }
+    }
+    if s.kind == STRUCTURE && s.count == 1 && t.is(t.member(s.start).name, "Value") && t.shape(t.at_ref(t.member(s.start).to).shape).kind == STRING {
+        if value is .Str(text) { if !text.contains("=") { let d = Dict.new(); d.push("Value", .Str(text.clone())); return .Map(d) } }
+    }
+    try {
+        match value {
+            .List(words) => {
+                let out: Vec<V> = []
+                for w in words { out.push(.Map(parse_shorthand(py_str(w))?)) }
+                if s.kind == LIST { settle(t, r, .List(out))? } else { .List(out) }
+            }
+            // One that is not in a list goes as it is where a list is wanted.
+            _ => { let d = parse_shorthand(py_str(value))?; if s.kind == LIST { V.Map(d) } else { settle(t, r, .Map(d))? } }
+        }
+    } catch {
+        BadShorthand { message } => fail bad_param(option, message)
+        Unloadable { message } => fail general(message)
+        Documents { .. } => fail general("")
+        e => fail e
+    }
+}
+
+/// A document in shorthand, which has no way to say it.
+priv struct Documents { x: u8 = 0 }
+
+/// Makes what shorthand read into what the shape has: numbers, and a list where there is one item.
+priv fn settle(t: Table, r: u64, move v: V) -> V fails { Stop, Documents, BadShorthand } {
+    let s = t.shape(t.at_ref(r).shape)
+    match s.kind {
+        STRUCTURE => {
+            if s.flags & DOCUMENT != 0 { fail Documents {} }
+            let d = match move v { .Map(d) => d, other => return other }
+            for i in s.start..s.start + s.count {
+                let m = t.member(i)
+                let name = t.str(m.name)
+                let .Some(at) = d.place(name) else { continue }
+                let old = std.mem.replace(mut d.values[at], V.Null)
+                d.values[at] = try { settle(t, m.to, move old)? } catch {
+                    Documents { .. } => fail BadShorthand { message: "Shorthand syntax does not support document types. Use JSON input for top-level argument to specify nested parameter: $name" }
+                    e => fail e
+                }
+            }
+            .Map(d)
+        }
+        LIST => match move v {
+            .List(items) => {
+                let out: Vec<V> = []
+                for x in move items { out.push(settle(t, s.a, move x)?) }
+                .List(out)
+            }
+            other => .List([other])
+        }
+        MAP => {
+            let d = match move v { .Map(d) => d, other => return other }
+            for i in 0..d.len() { let old = std.mem.replace(mut d.values[i], V.Null); d.values[i] = settle(t, s.b, move old)? }
+            .Map(d)
+        }
+        INTEGER | LONG => {
+            let .Str(text) = v else { fail general("int() argument must be a string, a bytes-like object or a real number, not '${short_type(v)}'") }
+            let .Some(n) = py_int(text) else { fail not_int(text) }
+            .Num(n)
+        }
+        FLOAT | DOUBLE => {
+            let .Str(text) = v else { fail general("float() argument must be a string or a real number, not '${short_type(v)}'") }
+            let .Some(f) = py_parse_float(text) else { fail not_float(text) }
+            .Float(f)
+        }
+        BOOLEAN => {
+            let .Str(text) = v else { fail general("'${short_type(v)}' object has no attribute 'lower'") }
+            match std.text.lower(text) { "true" => .Bool(true), "false" => .Bool(false), _ => .Str(text.clone()) }
+        }
+        _ => v
+    }
+}
+
+priv fn short_type(v: V) -> str {
+    let full = py_type(v)
+    "${full[8..full.len() - 2]}"
+}
+
+priv fn json_param(option: str, value: V) -> V fails { Stop } {
+    let text = py_str(value)
+    try { parse_json(text, true)? } catch { BadJson { message } => fail bad_param(option, "Invalid JSON: $message\nJSON received: $text") }
+}
+
+/// `_unpack_cli_arg`.
+pub fn unpacked(t: Table, option: str, r: u64, value: V) -> V needs { Vars, std.sys.Fs } fails { Stop } {
+    let at = t.at_ref(r)
+    let s = t.shape(at.shape)
+    if is_json_header(at, s) || s.kind == STRUCTURE && s.flags & DOCUMENT != 0 { return json_param(option, value)? }
+    match s.kind {
+        STRUCTURE | MAP => {
+            let text = py_str(value)
+            let u = std.text.trim_start(text)
+            if u == "" { fail general("string index out of range") }
+            if u.starts_with("{") { return json_param(option, value)? }
+            fail bad_param(option, "Invalid JSON:\n$text")
+        }
+        LIST => {
+            let items: Vec<V> = match value {
+                .Str(text) => {
+                    let u = std.text.trim_start(text)
+                    if u == "" { fail general("string index out of range") }
+                    if u.starts_with("[") { return json_param(option, value)? }
+                    // A file's text, a character at a time.
+                    let out: Vec<V> = []
+                    let i: u64 = 0
+                    while i < text.len() { let n = std.text.decode_char(text, i).len; out.push(.Str("${text[i..i + n]}")); i += n }
+                    out
+                }
+                .List(l) => {
+                    if l.len() == 1 { let one = py_str(l[0]); if one.trim().starts_with("[") { return json_param(option, l[0])? } }
+                    l.clone()
+                }
+                _ => [value.clone()]
+            }
+            let out: Vec<V> = []
+            for x in items {
+                out.push(try { unpacked(t, option, s.a, x)? } catch {
+                    Stop { code, text } => { if code == 255 { fail bad_param(option, py_str(items[0])) }; fail Stop { code, text } }
+                })
+            }
+            .List(out)
+        }
+        INTEGER | LONG => {
+            if value is .Num(_) { return value.clone() }
+            let text = py_str(value)
+            let .Some(n) = py_int(text) else { fail not_int(text) }
+            .Num(n)
+        }
+        FLOAT | DOUBLE => {
+            if value is .Float(_) { return value.clone() }
+            let text = py_str(value)
+            let .Some(f) = py_parse_float(text) else { fail not_float(text) }
+            .Float(f)
+        }
+        BLOB if at.flags & STREAMING != 0 => {
+            let path = expand_user(expand_vars(py_str(value)))
+            let there = try { std.sys.Fs.stat(path)?.kind is .File } catch { _ => false }
+            if !there { fail bad_param(option, "Blob values must be a path to a file.") }
+            .File(path)
+        }
+        BOOLEAN => match value { .Str(text) => .Bool(std.text.lower(text) != "false" && text != ""), _ => .Bool(value.truthy()) }
+        _ => value.clone()
+    }
+}

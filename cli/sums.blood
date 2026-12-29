@@ -1,0 +1,61 @@
+/// Checksums that go with a request.
+namespace aws
+
+priv const CRC64: [u64; 256] = crc64_table()
+
+@overflow(wrap)
+priv fn crc64_table() -> [u64; 256] {
+    let out: [u64; 256] = [0u64; 256]
+    let i: u64 = 0
+    while i < 256 {
+        let c = i
+        let k: u64 = 0
+        while k < 8 { c = if c & 1 == 1 { (c >> 1) ^ 0x9a6c9329ac4bc9b5 } else { c >> 1 }; k += 1 }
+        out[i] = c
+        i += 1
+    }
+    out
+}
+
+pub fn crc64_nvme(data: [u8]) -> u64 {
+    let c: u64 = 0xffffffffffffffff
+    for b in data { c = CRC64[(c ^ b.to_u64()) & 255] ^ (c >> 8) }
+    c ^ 0xffffffffffffffff
+}
+
+priv fn big_endian(v: u64, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = width
+    while i > 0 { i -= 1; out.push(((v >> (i * 8)) & 255).to_u8()) }
+    out
+}
+
+/// The checksum in base64, or `None` for a name there is none of.
+pub fn checksum(name: str, data: [u8]) -> Option<str> {
+    match name {
+        "crc64nvme" => .Some(to_base64(big_endian(crc64_nvme(data), 8)))
+        "crc32" => .Some(to_base64(big_endian(std.hash.crc32(data).to_u64(), 4)))
+        "crc32c" => .Some(to_base64(big_endian(std.hash.crc32c(data).to_u64(), 4)))
+        "sha1" => .Some(to_base64(std.crypto.sha1(data)))
+        "sha256" => .Some(to_base64(std.crypto.sha256(data)))
+        _ => .None
+    }
+}
+
+/// Glacier's hash of a tree over each mebibyte.
+pub fn tree_hash(data: [u8]) -> str {
+    let row: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < data.len { let end = std.num.min(at + 1048576, data.len); row.push(std.crypto.sha256(data[at..end]).to_vec()); at = end }
+    if row.len() == 0 { return hex_sha256([]) }
+    while row.len() > 1 {
+        let next: Vec<Vec<u8>> = []
+        let i: u64 = 0
+        while i < row.len() {
+            if i + 1 < row.len() { let both = row[i].clone(); both.push_bytes(row[i + 1]); next.push(std.crypto.sha256(both).to_vec()) } else { next.push(row[i].clone()) }
+            i += 2
+        }
+        row = next
+    }
+    std.enc.hex_str(row[0])
+}

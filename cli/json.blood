@@ -1,0 +1,298 @@
+/// JSON as Python's `json` reads and writes it, down to the words of its errors.
+namespace aws
+
+pub struct BadJson { pub message: str }
+
+priv struct Reader { text: str, at: u64, ordered: bool }
+
+/// Reads one value. `ordered` marks its objects as `OrderedDict`, which some errors show.
+pub fn parse_json(text: str, ordered: bool = false) -> V fails { BadJson } {
+    if text.starts_with("\u{feff}") { fail BadJson { message: "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)" } }
+    let r = Reader { text: text.clone(), at: 0, ordered }
+    r.blanks()
+    let v = r.value()?
+    r.blanks()
+    if r.at < r.text.len() { r.wrong("Extra data", r.at)? }
+    v
+}
+
+/// Fails with where it went wrong, in characters.
+priv fn Reader.wrong(r: Reader, what: str, at: u64) fails { BadJson } {
+    let line: u64 = 1
+    let column: u64 = 1
+    let chars: u64 = 0
+    for i in 0..std.num.min(at, r.text.len()) {
+        let b = r.text.byte(i)
+        if b & 0xc0 == 0x80 { continue }
+        chars += 1
+        if b == '\n' { line += 1; column = 1 } else { column += 1 }
+    }
+    fail BadJson { message: "$what: line $line column $column (char $chars)" }
+}
+
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+priv fn Reader.blanks(mut r: Reader) {
+    while r.at < r.text.len() { let b = r.text.byte(r.at); if b == ' ' || b == '\n' || b == '\t' || b == '\r' { r.at += 1 } else { break } }
+}
+
+priv fn Reader.value(mut r: Reader) -> V fails { BadJson } {
+    let b = r.peek()
+    if b == '"' { return .Str(r.string()?) }
+    if b == '{' { return r.object()? }
+    if b == '[' { return r.list()? }
+    if b == '-' || b >= '0' && b <= '9' {
+        if r.number() is .Some(n) { return n }
+    }
+    if r.word("null") { return .Null }
+    if r.word("true") { return .Bool(true) }
+    if r.word("false") { return .Bool(false) }
+    if r.word("NaN") { return .Float(0.0 / 0.0) }
+    if r.word("Infinity") { return .Float(1.0 / 0.0) }
+    if r.word("-Infinity") { return .Float(-1.0 / 0.0) }
+    r.wrong("Expecting value", r.at)?
+    .Null
+}
+
+priv fn Reader.word(mut r: Reader, w: str) -> bool {
+    if !std.text.matches_at(r.text, r.at, w) { return false }
+    r.at += w.len()
+    true
+}
+
+priv fn Reader.digits(r: Reader, from: u64) -> u64 {
+    let i = from
+    while i < r.text.len() && r.text.byte(i) >= '0' && r.text.byte(i) <= '9' { i += 1 }
+    i
+}
+
+priv fn Reader.number(mut r: Reader) -> Option<V> {
+    let from = r.at
+    let i = if r.peek() == '-' { from + 1 } else { from }
+    if i >= r.text.len() { return .None }
+    let end = if r.text.byte(i) == '0' { i + 1 } else { r.digits(i) }
+    if end == i { return .None }
+    let real = false
+    if end + 1 < r.text.len() && r.text.byte(end) == '.' {
+        let e = r.digits(end + 1)
+        if e > end + 1 { end = e; real = true }
+    }
+    if end < r.text.len() && (r.text.byte(end) == 'e' || r.text.byte(end) == 'E') {
+        let e = end + 1
+        if e < r.text.len() && (r.text.byte(e) == '+' || r.text.byte(e) == '-') { e += 1 }
+        let last = r.digits(e)
+        if last > e { end = last; real = true }
+    }
+    r.at = end
+    let text = "${r.text[from..end]}"
+    if real { .Some(.Float(std.num.parse_f64(text) ?? 0.0)) } else { .Some(.Num(if text == "-0" { "0" } else { text })) }
+}
+
+priv fn Reader.list(mut r: Reader) -> V fails { BadJson } {
+    r.at += 1
+    let out: Vec<V> = []
+    r.blanks()
+    if r.peek() == ']' { r.at += 1; return .List(out) }
+    loop {
+        out.push(r.value()?)
+        r.blanks()
+        if r.peek() == ']' { r.at += 1; break }
+        if r.peek() != ',' { r.wrong("Expecting ',' delimiter", r.at)? }
+        r.at += 1
+        r.blanks()
+    }
+    .List(out)
+}
+
+priv fn Reader.object(mut r: Reader) -> V fails { BadJson } {
+    r.at += 1
+    let out = Dict.new()
+    out.ordered = r.ordered
+    let seen: Map<str, u64> = Map.new()
+    r.blanks()
+    if r.peek() == '}' { r.at += 1; return .Map(out) }
+    if r.peek() != '"' { r.wrong("Expecting property name enclosed in double quotes", r.at)? }
+    loop {
+        let key = r.string()?
+        r.blanks()
+        if r.peek() != ':' { r.wrong("Expecting ':' delimiter", r.at)? }
+        r.at += 1
+        r.blanks()
+        let v = r.value()?
+        match seen.lookup(key) {
+            .Some(i) => { out.values[i] = move v }
+            .None => { seen.insert(key.clone(), out.len()); out.push(key, move v) }
+        }
+        r.blanks()
+        if r.peek() == '}' { r.at += 1; break }
+        if r.peek() != ',' { r.wrong("Expecting ',' delimiter", r.at)? }
+        r.at += 1
+        r.blanks()
+        if r.peek() != '"' { r.wrong("Expecting property name enclosed in double quotes", r.at)? }
+    }
+    .Map(out)
+}
+
+priv fn Reader.string(mut r: Reader) -> str fails { BadJson } {
+    let start = r.at
+    r.at += 1
+    let out: str = ""
+    let from = r.at
+    loop {
+        if r.at >= r.text.len() { r.wrong("Unterminated string starting at", start)? }
+        let b = r.text.byte(r.at)
+        if b == '"' {
+            if out == "" { out = "${r.text[from..r.at]}" } else { out.push(r.text[from..r.at]) }
+            r.at += 1
+            break
+        }
+        if b == '\\' {
+            out.push(r.text[from..r.at])
+            r.at += 1
+            if r.at >= r.text.len() { r.wrong("Unterminated string starting at", start)? }
+            let e = r.text.byte(r.at)
+            if e == 'u' {
+                let c = r.hex4(r.at + 1)?
+                r.at += 5
+                if c >= 0xd800 && c < 0xdc00 && std.text.matches_at(r.text, r.at, "\\u") {
+                    let low = r.hex4(r.at + 2)?
+                    if low >= 0xdc00 && low < 0xe000 { c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00); r.at += 6 }
+                }
+                std.text.push_scalar(mut out, if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c })
+            } else {
+                match e {
+                    '"' => out.push("\"")
+                    '\\' => out.push("\\")
+                    '/' => out.push("/")
+                    'b' => out.push("\x08")
+                    'f' => out.push("\x0c")
+                    'n' => out.push("\n")
+                    'r' => out.push("\r")
+                    't' => out.push("\t")
+                    _ => r.wrong("Invalid \\escape", r.at - 1)?
+                }
+                r.at += 1
+            }
+            from = r.at
+            continue
+        }
+        if b < 32 { r.wrong("Invalid control character at", r.at)? }
+        r.at += 1
+    }
+    out
+}
+
+priv fn Reader.hex4(r: Reader, at: u64) -> u32 fails { BadJson } {
+    let n: u32 = 0
+    for i in at..at + 4 {
+        let nibble: Option<u8> = if i < r.text.len() { std.enc.hex_nibble(r.text.byte(i)) } else { .None }
+        let .Some(d) = nibble else { r.wrong("Invalid \\uXXXX escape", at)?; return 0 }
+        n = n * 16 + d.to_u32()
+    }
+    n
+}
+
+/// How [[write_json]] lays a value out.
+@derive(Copy)
+pub struct Style {
+    /// Blanks for each level; 0 writes everything on one line.
+    pub indent: u64 = 0
+    pub ascii: bool = true
+    /// Whether nothing at all is between the parts, rather than a blank.
+    pub tight: bool = false
+}
+
+/// `json.dumps(v, indent=4, ensure_ascii=False)`.
+pub const PRETTY: Style = Style { indent: 4, ascii: false }
+
+pub fn json_text(v: V, style: Style) -> str {
+    let out = std.bytes.Bytes.new()
+    write_json(mut out, v, style, 0)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn new_line(mut out: std.bytes.Bytes, blanks: u64) {
+    out.push_byte('\n')
+    for _ in 0..blanks { out.push_byte(' ') }
+}
+
+pub fn write_json(mut out: std.bytes.Bytes, v: V, style: Style, depth: u64) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Num(n) => out.push_str(n)
+        .Float(f) => out.push_str(json_float(f))
+        .Str(s) => write_quoted(mut out, s, style.ascii)
+        .Bytes(b) => write_quoted(mut out, to_base64(b), style.ascii)
+        .File(path) => write_quoted(mut out, path, style.ascii)
+        .List(items) => {
+            if items.len() == 0 { out.push_str("[]"); return }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(','); if style.indent == 0 && !style.tight { out.push_byte(' ') } }
+                if style.indent > 0 { new_line(mut out, (depth + 1) * style.indent) }
+                write_json(mut out, items[i], style, depth + 1)
+            }
+            if style.indent > 0 { new_line(mut out, depth * style.indent) }
+            out.push_byte(']')
+        }
+        .Map(d) => {
+            if d.len() == 0 { out.push_str("{}"); return }
+            out.push_byte('{')
+            for i in 0..d.len() {
+                if i > 0 { out.push_byte(','); if style.indent == 0 && !style.tight { out.push_byte(' ') } }
+                if style.indent > 0 { new_line(mut out, (depth + 1) * style.indent) }
+                write_quoted(mut out, d.keys[i], style.ascii)
+                out.push_byte(':')
+                if !style.tight { out.push_byte(' ') }
+                write_json(mut out, d.values[i], style, depth + 1)
+            }
+            if style.indent > 0 { new_line(mut out, depth * style.indent) }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn json_float(f: f64) -> str {
+    if f.is_nan() { return "NaN" }
+    if f == 1.0 / 0.0 { return "Infinity" }
+    if f == -1.0 / 0.0 { return "-Infinity" }
+    py_float(f)
+}
+
+pub fn write_quoted(mut out: std.bytes.Bytes, s: str, ascii: bool) {
+    out.push_byte('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b != '"' && b != '\\' && (b < 127 || !ascii || b == 127) { i += 1; continue }
+        out.push_str(s[from..i])
+        if b >= 128 {
+            let d = std.text.decode_char(s, i)
+            if d.c >= 0x10000 {
+                let c = d.c - 0x10000
+                push_u4(mut out, 0xd800 + (c >> 10))
+                push_u4(mut out, 0xdc00 + (c & 0x3ff))
+            } else { push_u4(mut out, d.c) }
+            i += d.len
+        } else {
+            match b {
+                '"' => out.push_str("\\\"")
+                '\\' => out.push_str("\\\\")
+                '\n' => out.push_str("\\n")
+                '\r' => out.push_str("\\r")
+                '\t' => out.push_str("\\t")
+                8 => out.push_str("\\b")
+                12 => out.push_str("\\f")
+                _ => push_u4(mut out, b.to_u32())
+            }
+            i += 1
+        }
+        from = i
+    }
+    out.push_str(s[from..])
+    out.push_byte('"')
+}
+
+priv fn push_u4(mut out: std.bytes.Bytes, c: u32) { out.push_str("\\u"); out.push_hex(c.to_u64(), 4, .Lower) }

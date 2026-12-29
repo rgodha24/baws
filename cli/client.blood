@@ -1,0 +1,770 @@
+/// A client of one service: where its calls go, how they are signed, sent, and sent again.
+namespace aws
+
+/// What the options of the top level say of every call.
+pub struct Globals {
+    pub sign: bool = true
+    pub endpoint: Option<str> = .None
+    pub times: Times = Times {}
+    /// Blobs are taken as they are, not as base64.
+    pub raw_blobs: bool = false
+    pub wire_times: bool = false
+    /// The profiles that got here through a `credential_process`, for the next one to know.
+    pub chain: str = ""
+}
+
+pub struct Client {
+    pub t: Table
+    pub meta: V
+    pub service: str
+    partitions: V
+    s: Session
+    g: Globals
+    /// The region that was asked for, and what the endpoint data makes of it.
+    asked: Option<str>
+    pub own: Option<str>
+    pub signing_place: Option<str>
+    signing_name: str
+    signature: str
+    endpoint: Option<str>
+    fips: bool
+    dual: bool
+    lender: Lender
+    keys: Option<Keys> = .None
+    lent: bool = false
+    /// The regions buckets turned out to be in.
+    moved: Dict
+    /// Endpoints that were discovered, by what they are of.
+    found: Dict
+    /// Whether the bodies it is given are parts of files.
+    pub from_files: bool = false
+    /// Whether the last request was answered before its body was sent.
+    pub refused: bool = false
+}
+
+pub fn root_table() -> Table { Table.open(ROOT.to_vec()) }
+
+/// `client.meta.endpoint_url`.
+pub fn Client.home(mut c: Client, op: Op, params: Dict) -> str needs { Work } fails { Stop } { let a = c.aim(op, params)?; a.place.url.clone() }
+
+/// The tables of the service `i`.
+pub fn service_table(i: u64) -> Table {
+    let (small, size) = packed(i)
+    let data = try {
+        let shared = std.compress.zstd.Dict.parse(SHARED)?
+        std.compress.zstd.decompress_with_dict(small, shared, size)?
+    } catch { _ => { assert false; return Table.none() } }
+    Table.open(from_columns(data))
+}
+
+/// The number of the service `name`, by the name of its command or its model.
+pub fn service_number(root: Table, name: str) -> Option<u64> {
+    let names = root.names_in(root.field(root.meta_word(0), "services"))
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn is_region(s: str) -> bool {
+    if s == "" { return true }
+    if s.len() > 63 || s.starts_with("-") || s.ends_with("-") { return false }
+    let digits = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_digit(b) { digits = false }
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '-') { return false }
+    }
+    !digits
+}
+
+/// The endpoint the environment or the config files have for a service.
+priv fn configured_endpoint(s: Session, id: str) -> Option<str> needs { Vars } fails { Stop } {
+    if is_true(s.setting("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "ignore_configured_endpoint_urls")?) { return .None }
+    let own = id.replace("-", "_")
+    if Vars.var("AWS_ENDPOINT_URL_${std.text.upper(own)}") is .Some(u) { if u != "" { return .Some(u.clone()) } }
+    if Vars.var("AWS_ENDPOINT_URL") is .Some(u) { if u != "" { return .Some(u.clone()) } }
+    let scoped = s.scoped()?
+    if scoped.get("services").is_some() {
+        let name = scoped.str_of("services")
+        let held = s.services.copy_of(name)
+        if !held.truthy() { fail general("The profile is configured to use the services section but the \"$name\" services configuration does not exist.") }
+        let u = held.copy_of(own).str_of("endpoint_url")
+        if u != "" { return .Some(u) }
+    }
+    let u = scoped.str_of("endpoint_url")
+    if u != "" { .Some(u) } else { .None }
+}
+
+pub fn Client.open(root: Table, i: u64, s: Session, g: Globals, place: Option<str>, move lender: Lender) -> Client needs { Vars } fails { Stop } {
+    let _ = s.sso_session()?
+    let t = service_table(i)
+    let meta = t.value(t.meta_word(0))
+    let id = meta.str_of("id")
+    let asked = place.clone()
+    let fips = is_true(s.setting("AWS_USE_FIPS_ENDPOINT", "use_fips_endpoint")?)
+    if asked is .Some(name) {
+        if !is_region(name) { fail general("Provided region_name '$name' doesn't match a supported format.") }
+        let plain = name.replace("fips-", "").replace("-fips", "")
+        if plain != name { fips = true; asked = .Some(plain) }
+    }
+    let prefix = meta.str_of("prefix")
+    let dual = if (prefix == "s3" || prefix == "s3-control") && is_true(s.s3_setting("use_dualstack_endpoint")?) { true } else { is_true(s.setting("AWS_USE_DUALSTACK_ENDPOINT", "use_dualstack_endpoint")?) }
+    let endpoint: Option<str> = match g.endpoint { .Some(u) => .Some(u.clone()), .None => configured_endpoint(s, id)? }
+    if endpoint is .Some(u) { let parts = split_url(u); if parts.authority == "" || !is_host(parts.authority) { fail general("Invalid endpoint: $u") } }
+    let c = Client {
+        service: id, partitions: root.value(root.field(root.meta_word(0), "partitions")), s: s.clone(), g: g.clone(),
+        own: asked.clone(), signing_place: asked.clone(), asked, signing_name: meta.str_of("signingName"), signature: meta.str_of("signature"),
+        endpoint, fips, dual, lender, moved: Dict.new(), found: Dict.new(), t, meta,
+    }
+    let want = c.asked.clone() ?? ""
+    let listed = false
+    if c.meta.copy_of("regions") is .List(rows) { for row in rows { if row is .List(r) && py_str(r[0]) == want { listed = true; c.signing_name = py_str(r[3]); c.signature = py_str(r[4]); break } } }
+    if c.asked.is_none() && !listed { fail bad_config("You must specify a region. You can also configure your region by running \"aws configure\".") }
+    if c.endpoint.is_none() || prefix == "s3" && c.asked.is_none() {
+        let seen = c.asked.is_some()
+        if c.meta.copy_of("regions") is .List(rows) {
+            for row in rows {
+                if row is .List(r) {
+                    if py_str(r[0]) != want { continue }
+                    seen = true
+                    c.own = .Some(py_str(r[1]))
+                    c.signing_place = .Some(py_str(r[2]))
+                    break
+                }
+            }
+        }
+        if !seen { fail bad_config("You must specify a region. You can also configure your region by running \"aws configure\".") }
+    }
+    c
+}
+
+/// `is_valid_endpoint_url`: a host in labels, and a port.
+pub fn is_host(authority: str) -> bool {
+    if authority.starts_with("[") { return true }
+    let host = "${authority[..authority.find(":") ?? authority.len()]}"
+    if host.len() > 255 || host == "" { return false }
+    if host.ends_with(".") { host = "${host[..host.len() - 1]}" }
+    for label in host.split(".") {
+        if label.len() == 0 || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() { let b = label.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '-' || b == '_') { return false } }
+    }
+    true
+}
+
+/// The keys to sign with, asked for when they are first needed.
+pub fn Client.own_keys(mut c: Client) -> Option<Keys> needs { Work } fails { Stop } {
+    if !c.lent { c.keys = c.lender.borrow(c.s, c.g)?; c.lent = true }
+    c.keys.clone()
+}
+
+/// What a call was made into.
+priv struct Aim { place: Place, signing: Signing, express: bool = false }
+
+priv fn Client.s3_flag(c: Client, key: str, usual: bool) -> bool needs { Vars } fails { Stop } {
+    match c.s.s3_setting(key)? { .Some(v) => std.text.lower(v) == "true", .None => usual }
+}
+
+/// A parameter of the endpoint rules that the client has.
+priv fn Client.known(mut c: Client, name: str, op: Op, params: Dict) -> V needs { Work } fails { Stop } {
+    let prefix = c.meta.str_of("prefix")
+    let s3 = prefix == "s3" || prefix == "s3-control"
+    match name {
+        "" => .Null
+        "AWS::Region" => {
+            if prefix == "s3" { if c.moved.copy_of(py_str(params.copy_of("Bucket"))) is .Str(r) { return .Str(r.clone()) } }
+            let at = if prefix == "s3" || prefix == "sts" || c.asked.is_none() { c.own.clone() } else { c.asked.clone() }
+            match at { .Some(r) => .Str(r.clone()), .None => .Null }
+        }
+        "AWS::UseFIPS" => .Bool(c.endpoint.is_none() && c.fips)
+        "AWS::UseDualStack" => .Bool(c.endpoint.is_none() && c.dual)
+        "AWS::STS::UseGlobalEndpoint" | "AWS::S3::UseGlobalEndpoint" => .Bool(false)
+        "AWS::S3::Accelerate" => .Bool(s3 && c.s3_flag("use_accelerate_endpoint", false)?)
+        "AWS::S3::ForcePathStyle" => {
+            if c.t.is(op.name, "GetBucketLocation") { return .Bool(true) }
+            if params.copy_of("Bucket") is .Str(b) { if !parse_arn(b).is_null() { return .Bool(false) } }
+            if c.s3_flag("use_accelerate_endpoint", false)? { return .Bool(false) }
+            let style = c.s.s3_setting("addressing_style")? ?? ""
+            if c.endpoint is .Some(u) { if !u.contains("s3-accelerate") { return .Bool(style != "virtual") } }
+            .Bool(style == "path")
+        }
+        "AWS::S3::UseArnRegion" => .Bool(match c.s.setting("AWS_S3_USE_ARN_REGION", "s3_use_arn_region")? { .Some(v) => std.text.lower(v) == "true", .None => c.s3_flag("use_arn_region", true)? })
+        "AWS::S3Control::UseArnRegion" => .Bool(match c.s.setting("AWS_S3_USE_ARN_REGION", "s3_use_arn_region")? { .Some(v) => std.text.lower(v) == "true", .None => c.s3_flag("use_arn_region", false)? })
+        "AWS::S3::DisableMultiRegionAccessPoints" => .Bool(match c.s.setting("AWS_S3_DISABLE_MULTIREGION_ACCESS_POINTS", "")? { .Some(v) => std.text.lower(v) == "true", .None => c.s3_flag("s3_disable_multiregion_access_points", false)? })
+        "SDK::Endpoint" => match c.endpoint { .Some(u) => .Str(u.clone()), .None => .Null }
+        "AWS::Auth::AccountId" => if !c.g.sign { .Null } else { match c.own_keys()? { .Some(k) => match k.account { .Some(a) => .Str(a.clone()), .None => .Null }, .None => .Null } }
+        "AWS::Auth::AccountIdEndpointMode" => .Str(if !c.g.sign { "disabled" } else { std.text.lower(c.s.setting("AWS_ACCOUNT_ID_ENDPOINT_MODE", "account_id_endpoint_mode")? ?? "preferred") })
+        _ => .Null
+    }
+}
+
+priv fn snake(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' { if i > 0 { out.push("_") }; std.text.push_byte(mut out, b + 32) } else { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+/// What goes into the endpoint rules.
+priv fn Client.rule_params(mut c: Client, op: Op, params: Dict) -> Dict needs { Work } fails { Stop } {
+    let out = Dict.new()
+    let at = c.t.meta_word(1)
+    let paths: V = if op.paths == 0 { .Null } else { c.t.value(op.paths) }
+    for i in 0..c.t.node(at, 0) {
+        let p = 1 + i * 5
+        let name = c.t.str(c.t.node(at, p))
+        let v: V = .Null
+        if op.context != 0 && c.t.field(op.context, name) != 0 { v = c.t.value(c.t.field(op.context, name)) }
+        if v.is_null() && op.input != 0 {
+            let s = c.t.shape(c.t.at_ref(op.input - 1).shape)
+            for j in s.start..s.start + s.count {
+                let m = c.t.member(j)
+                if c.t.is(c.t.at_ref(m.to).context, name) { v = params.copy_of(c.t.str(m.name)) }
+            }
+        }
+        if v.is_null() && paths.get(name).is_some() {
+            v = try { parse_query(paths.str_of(name))?.search(.Map(params.clone()))? } catch { _ => .Null }
+        }
+        if v.is_null() && c.service == "s3" { let key = snake(name); if c.s.s3_setting(key)? is .Some(x) { if c.meta.copy_of("context") is .List(own) { for o in own { if py_str(o) == name { v = .Bool(std.text.lower(x) == "true") } } } } }
+        if v.is_null() { v = c.known(c.t.str(c.t.node(at, p + 2)), op, params)? }
+        if !v.is_null() { out.push(name, move v) }
+    }
+    out
+}
+
+/// An error of the rules in the words of the client.
+priv fn Client.no_place(c: Client, msg: str, given: Dict) -> Stop {
+    if msg.starts_with("Invalid region in ARN: ") { let p = msg.split("`"); return general("Invalid host label to be bound to the hostname of the endpoint: \"${if p.len() > 1 { p[1].clone() } else { msg.clone() }}\".") }
+    let service = c.meta.str_of("service")
+    if service == "s3" {
+        if msg == "S3 Object Lambda does not support S3 Accelerate" || msg == "Accelerate cannot be used with FIPS" { return general("Unsupported configuration when using S3: $msg") }
+        for start in ["S3 Outposts does not support", "S3 MRAP does not support", "S3 Object Lambda does not support", "Access Points do not support", "Invalid configuration:", "Client was configured for partition"] {
+            if msg.starts_with(start) { return general("Unsupported configuration when using S3 access-points: $msg") }
+        }
+        if std.text.lower(msg).starts_with("invalid arn:") { return bad_params("Parameter validation failed:\n$msg") }
+    }
+    if service == "s3control" {
+        if msg.starts_with("Invalid ARN:") { return general("S3 ARN \"${py_str(given.copy_of("Bucket"))}\" provided is invalid for this operation. $msg") }
+        if msg.starts_with("Invalid configuration:") || msg.starts_with("Client was configured for partition") { return general("Unsupported configuration when using S3 Control: $msg") }
+        if msg == "AccountId is required but not set" { return bad_params("Parameter validation failed:\n$msg") }
+    }
+    if service == "events" && (msg.starts_with("Invalid Configuration: FIPS is not supported with EventBridge multi-region endpoints.") || msg == "EndpointId must be a valid host label.") { return general("Invalid endpoint configuration: $msg") }
+    general(msg)
+}
+
+priv fn is_unsigned_call(service: str, name: str) -> bool {
+    match service {
+        "cognito-identity" => name == "GetId" || name == "GetOpenIdToken" || name == "UnlinkIdentity" || name == "GetCredentialsForIdentity"
+        "sts" => name == "AssumeRoleWithSAML" || name == "AssumeRoleWithWebIdentity"
+        _ => false
+    }
+}
+
+/// Where a service says that the call has to go, for the few that are asked.
+priv fn Client.discovered(mut c: Client, op: Op) -> Option<str> needs { Work } fails { Stop } {
+    if op.more == 0 || c.endpoint.is_some() { return .None }
+    let node = c.t.field(op.more, "discovery")
+    if node == 0 { return .None }
+    let needed = c.t.value(node).truthy()
+    let how = std.text.lower(c.s.setting("AWS_ENDPOINT_DISCOVERY_ENABLED", "endpoint_discovery_enabled")? ?? "auto")
+    if how != "auto" && how != "true" && how != "false" { fail general("Unsupported configuration value for endpoint_discovery_enabled. Expected one of (\"true\", \"false\", \"auto\") but got $how.") }
+    if how == "false" && needed { fail general("Endpoint Discovery is not enabled but this operation requires it.") }
+    if !needed && how != "true" { return .None }
+    if c.found.copy_of("place") is .Str(known) { return .Some(known.clone()) }
+    let other = c.op_named("DescribeEndpoints")
+    let r = try { c.ask(other, .Map(Dict.new()), .None)? } catch { Stop { text, code } =>
+        if text.contains("Could not connect") || text.contains("timeout") { if needed { fail general("Endpoint Discovery failed to refresh the required endpoints.") } else { return .None } } else { fail Stop { text, code } }
+    }
+    let v = match move r { .Ok(v) => v, .Err(f) => fail Stop { code: 254, text: "\n${f.line("DescribeEndpoints")}\n" } }
+    let .List(all) = v.copy_of("Endpoints") else { return .None }
+    if all.len() == 0 { return .None }
+    let at = all[0].str_of("Address")
+    if !at.starts_with("http") { at = "https://$at" }
+    c.found.set("place", text_of(at))
+    .Some(at)
+}
+
+/// Where a call goes and how it is signed.
+priv fn Client.aim(mut c: Client, op: Op, params: Dict) -> Aim needs { Work } fails { Stop } {
+    let given = c.rule_params(op, params)?
+    let empty = Table.none()
+    let (t, found) = place_of(std.mem.replace(mut c.t, move empty), c.partitions, given)
+    c.t = move t
+    let place = match move found { .Ok(p) => p, .Err(e) => fail c.no_place(e.message, given) }
+    let kind = c.t.str(op.auth)
+    let out = Signing { version: "", place: c.signing_place.clone() ?? "", name: c.signing_name.clone() }
+    if place.properties.get("authSchemes") is .Some(all) && all is .List(schemes) {
+        kind = ""
+        for s in schemes {
+            let name = s.str_of("name").replace("sig", "")
+            if name != "v4" && name != "v4a" && name != "v4-s3express" && name != "bearer" { continue }
+            kind = name
+            if s.get("signingRegion").is_some() { out.place = s.str_of("signingRegion") }
+            else if s.copy_of("signingRegionSet") is .List(set) { let names: Vec<str> = []; for r in set { names.push(py_str(r)) }; if names.len() > 0 { out.place = std.text.join(names, ",") } }
+            if s.get("signingName").is_some() { out.name = s.str_of("signingName") }
+            break
+        }
+        if kind == "" { fail general("Unknown Signature Version: ${py_str(all)}.") }
+    }
+    if !c.g.sign { kind = "none" }
+    if op.flags & OP_UNSIGNED != 0 || kind == "v4-unsigned-body" { out.body = false }
+    let s3 = match out.name { "s3" | "s3-outposts" | "s3-object-lambda" | "s3express" => true, _ => false }
+    out.version = match kind {
+        "" => c.signature.clone()
+        "none" | "bearer" | "v4-s3express" => kind.clone()
+        "v4a" => { if c.s.setting("AWS_SIGV4A_SIGNING_REGION_SET", "sigv4a_signing_region_set")? is .Some(set) { out.place = set.clone() }; if s3 { "s3v4a" } else { "v4a" } }
+        _ => if s3 { "s3v4" } else { "v4" }
+    }
+    if is_unsigned_call(c.service, c.t.str(op.name)) { out.version = "none" }
+    let express = place.properties.str_of("backend") == "S3Express" && out.version == "v4-s3express"
+    Aim { place, signing: out, express }
+}
+
+/// `_urljoin(endpoint, path, prefix)` with a query.
+priv fn joined(endpoint: str, r: Request) -> str {
+    let u = split_url(endpoint)
+    let path = if r.path == "" || r.path == "/" { if u.path == "" { "/" } else { u.path.clone() } }
+        else if u.path.ends_with("/") && r.path.starts_with("/") { "${u.path[..u.path.len() - 1]}${r.path}" }
+        else { "${u.path}${r.path}" }
+    if !path.starts_with("/") { path = "/$path" }
+    let out = "${u.scheme}://${r.host_prefix}${u.authority}$path"
+    if u.query != "" { out.push("?${u.query}") }
+    if r.query is .Some(q) && q != "" { out.push(if out.contains("?") { "&" } else { "?" }); out.push(q) }
+    out
+}
+
+priv fn form_pairs(body: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in body.split("&") {
+        if p == "" { continue }
+        let cut = p.find("=") ?? p.len()
+        let key = "${p[..cut]}"
+        let v = if cut < p.len() { "${p[cut + 1..]}" } else { "" }
+        out.push((unquoted(key.replace("+", " ")), unquoted(v.replace("+", " "))))
+    }
+    out
+}
+
+priv fn pair_of(pairs: Vec<(str, str)>, key: str) -> Option<str> { for p in pairs { if p.0 == key { return .Some(p.1.clone()) } }; .None }
+
+/// A copy across regions carries a signed URL of the same call to where the copy is from.
+priv fn Client.across(mut c: Client, mut w: Wire, name: str, how: Signing) needs { Work } fails { Stop } {
+    let ec2 = c.service == "ec2" && name == "CopySnapshot"
+    let rds = match c.service {
+        "rds" => match name { "CopyDBClusterSnapshot" | "CreateDBCluster" | "CopyDBSnapshot" | "CreateDBInstanceReadReplica" | "StartDBInstanceAutomatedBackupsReplication" => true, _ => false }
+        "neptune" | "docdb" => name == "CopyDBClusterSnapshot" || name == "CreateDBCluster"
+        _ => false
+    }
+    if !ec2 && !rds { return }
+    let pairs = form_pairs(std.text.from_utf8_lossy(w.body))
+    let key: str = if ec2 { "PresignedUrl" } else { "PreSignedUrl" }
+    if ec2 && pair_of(pairs, key).is_some() { return }
+    let .Some(from) = pair_of(pairs, "SourceRegion") else { return }
+    if rds { let kept: Vec<(str, str)> = []; for p in pairs { if p.0 != "SourceRegion" { kept.push(p.clone()) } }; pairs = kept }
+    let to = c.signing_place.clone() ?? ""
+    if pair_of(pairs, key).is_none() {
+        let .Some(keys) = c.own_keys()? else { fail no_credentials() }
+        let asked = pairs.clone()
+        asked.push(("DestinationRegion", to.clone()))
+        let there = Wire { method: "GET", url: if to == "" { w.url.clone() } else { w.url.replace(to, from) }, headers: [], body: [] }
+        pairs.push((key, presign_v4(there, asked, keys, Signing { version: how.version.clone(), place: from, name: how.name.clone() }, "3600", std.sys.Clock.wall())))
+        if ec2 { pairs.push(("DestinationRegion", to)) }
+    }
+    w.body = std.bytes.of_str(form(pairs))
+}
+
+pub fn no_credentials() -> Stop { bad_config("Unable to locate credentials. You can configure credentials by running \"aws configure\".") }
+
+priv fn is_retried(f: Fault, more: Vec<str>) -> bool {
+    match f.status { 500 | 502 | 503 | 504 => { return true }, _ => {} }
+    match f.code {
+        "RequestTimeout" | "RequestTimeoutException" | "PriorRequestNotComplete" | "Throttling" | "ThrottlingException" | "ThrottledException"
+        | "RequestThrottledException" | "TooManyRequestsException" | "ProvisionedThroughputExceededException" | "TransactionInProgressException"
+        | "RequestLimitExceeded" | "BandwidthLimitExceeded" | "LimitExceededException" | "RequestThrottled" | "SlowDown" | "EC2ThrottledException" => { return true }
+        _ => {}
+    }
+    for m in more { if m == f.code { return true } }
+    false
+}
+
+/// Calls an operation. An answer that is an error is `Err`; `into` is where a streamed body goes.
+pub fn Client.ask(mut c: Client, op: Op, params: V, into: Option<str>) -> Result<V, Fault> needs { Work } fails { Stop } {
+    let name = c.t.str(op.name)
+    let given = match params { .Map(d) => d.clone(), _ => Dict.new() }
+    let supported = std.text.lower(c.s.setting("AWS_RESPONSE_CHECKSUM_VALIDATION", "response_checksum_validation")? ?? "when_supported")
+    let notes = prepare(c.t, c.service, op, mut given, supported == "when_supported")?
+    if c.service == "s3-control" { control_arn(c.t, op, mut given)? }
+    let aim = c.aim(op, given)?
+    let call = Call {
+        protocol: c.meta.str_of("protocol"), version: c.meta.str_of("version"), json_version: c.meta.str_of("jsonVersion"), target: c.meta.str_of("target"), op,
+        cut: if c.service == "s3" { "/{Bucket}" } else { "" },
+    }
+    let all: V = .Map(given.clone())
+    if op.input != 0 { validate(c.t, op.input - 1, all)? }
+    let r = serialize(c.t, call, all)?
+    if c.service == "s3-control" && op.context != 0 && c.t.field_is(op.context, "RequiresAccountId") && c.t.is(op.host_prefix, "{AccountId}.") { r.host_prefix = "" }
+    if is_true(c.s.setting("AWS_DISABLE_HOST_PREFIX_INJECTION", "disable_host_prefix_injection")?) { r.host_prefix = "" }
+    let better = c.discovered(op)?
+    for h in aim.place.headers { r.set_header(h.0, h.1) }
+    if (r.body is .File(_) || c.from_files && op.flags & OP_STREAMS_IN != 0) && (r.method == "PUT" || r.method == "POST") { r.set_header("Expect", "100-continue") }
+    let streams = op.flags & OP_STREAMS_IN != 0
+    let w = Wire { method: r.method.clone(), url: joined(aim.place.url, r), headers: r.headers.clone(), body: r.bytes()? }
+    if better is .Some(place) { w.url = "$place/" }
+    w.headers.push(("User-Agent", AGENT))
+    let sum = c.checksum_of(op, given, w, aim, streams)?
+    c.before_call(name, mut w, aim)?
+    c.squeeze(op, mut w, streams, aim)?
+    let trailer = false
+    if sum is .Some(k) {
+        if k.trailer { trailer = true; put_trailer(mut w, k.name) }
+        else if w.header("x-amz-checksum-${k.name}").is_none() { w.put("x-amz-checksum-${k.name}", checksum(k.name, w.body) ?? "") }
+        if k.header != "" { w.put(k.header, "CRC64NVME") }
+        if aim.signing.version.starts_with("s3") || aim.express { aim.signing.body = c.signs_body(w, "x-amz-checksum-${k.name}", streams)? }
+    } else if aim.signing.version.starts_with("s3") || aim.express { aim.signing.body = c.signs_body(w, "content-md5", streams)? }
+
+    let most = std.num.parse_u64(c.s.setting("AWS_MAX_ATTEMPTS", "max_attempts")? ?? "3") ?? 3
+    let again: Vec<str> = if op.more == 0 { [] } else { c.t.names_in(c.t.field(op.more, "retry")) }
+    let tries: u64 = 1
+    let moved = false
+    loop {
+        let ready = w.clone()
+        c.sign(mut ready, aim, trailer, notes)?
+        let sent: Result<Answer, Unsent> = try { .Ok(send_wire(ready, c.g.times)?) } catch { e => .Err(e) }
+        let a = match move sent {
+            .Ok(a) => a
+            .Err(e) => {
+                if tries < most { wait_before(tries); tries += 1; continue }
+                fail general(e.message)
+            }
+        }
+        c.refused = a.refused
+        if c.service == "s3" && a.status == 200 && c.hides_error(op, a) { a.status = 500 }
+        if a.status < 300 {
+            let saves = into.is_some() && op.flags & OP_STREAMS_OUT != 0
+            // What was wrong with a body is known when all of it is in the file.
+            if saves { write_plain(into ?? "", a.body)? }
+            c.check_answer(op, given, a)?
+            if c.service == "s3" && (name == "GetObject" || name == "HeadObject") && a.header("expires") is .Some(when) && when_of(text_of(when)).is_none() {
+                let kept: Vec<(str, str)> = []
+                for h in a.headers { if std.text.lower(h.0) != "expires" { kept.push(h.clone()) } }
+                kept.push(("ExpiresString", when.clone()))
+                a.headers = kept
+            }
+            let v = if saves { c.saved(call, move a.clone())? }
+                else if op.output != 0 && op.flags & OP_STREAMS_OUT != 0 {
+                    // The body can be large: it is moved, never copied.
+                    let body = move std.mem.replace<Vec<u8>>(mut a.body, [])
+                    let out = match c.saved(call, move a.clone())? { .Map(d) => d.clone(), _ => Dict.new() }
+                    out.push(c.t.str(c.t.shape(c.t.at_ref(op.output - 1).shape).payload), .Bytes(move body))
+                    V.Map(move out)
+                } else { read_answer(c.t, call, a, Reads { wire_times: c.g.wire_times })? }
+            return .Ok(finish(c.t, c.service, op, move v, a, notes)?)
+        }
+        let f = read_fault(c.t, call, a)?
+        f.status = a.status
+        f.headers = a.headers.clone()
+        if c.service == "s3" && !moved && notes.bucket != "" {
+            if c.new_region(name, f, notes.bucket)? is .Some(place) {
+                c.moved.set(notes.bucket, .Str(place))
+                let next = c.aim(op, given)?
+                let u = split_url(w.url)
+                let to = split_url(next.place.url)
+                w.url = "${u.scheme}://${to.authority}${u.path}${if u.query == "" { "" } else { "?${u.query}" }}"
+                next.signing.body = aim.signing.body
+                aim = move next
+                moved = true
+                tries += 1
+                continue
+            }
+        }
+        if tries < most && is_retried(f, again) { wait_before(tries); tries += 1; continue }
+        if tries >= most { f.retried = .Some(tries - 1) }
+        if c.service == "s3" { helpful(mut f)? }
+        return .Err(f)
+    }
+}
+
+/// A URL that says by itself who asks.
+pub fn Client.presign(mut c: Client, w: Wire, pairs: Vec<(str, str)>, place: str, name: str, expires: str, version: str = "v4") -> str needs { Work } fails { Stop } {
+    let .Some(keys) = c.own_keys()? else { fail no_credentials() }
+    presign_v4(w, pairs, keys, Signing { version: version.clone(), place: place.clone(), name: name.clone() }, expires, std.sys.Clock.wall())
+}
+
+/// `generate_presigned_url`: the URL of a call, made with `GET`.
+pub fn Client.presign_call(mut c: Client, name: str, params: V, headers: Vec<(str, str)>, expires: str) -> str needs { Work } fails { Stop } {
+    let op = c.op_named(name)
+    let given = match params { .Map(d) => d.clone(), _ => Dict.new() }
+    let _ = prepare(c.t, c.service, op, mut given, false)?
+    let aim = c.aim(op, given)?
+    let call = Call { protocol: c.meta.str_of("protocol"), version: c.meta.str_of("version"), json_version: "", target: "", op, cut: if c.service == "s3" { "/{Bucket}" } else { "" } }
+    let all: V = .Map(given)
+    if op.input != 0 { validate(c.t, op.input - 1, all)? }
+    let r = serialize(c.t, call, all)?
+    let url = joined(aim.place.url, r)
+    let cut = url.find("?") ?? url.len()
+    let pairs = form_pairs(if cut < url.len() { "${url[cut + 1..]}" } else { "" })
+    for p in form_pairs(std.text.from_utf8_lossy(r.bytes()?)) { pairs.push(p.clone()) }
+    if aim.signing.version == "none" { return if pairs.len() == 0 { "${url[..cut]}" } else { "${url[..cut]}?${form(pairs)}" } }
+    c.presign(Wire { method: "GET", url: "${url[..cut]}", headers: headers.clone(), body: [] }, pairs, aim.signing.place, aim.signing.name, expires, aim.signing.version)?
+}
+
+/// All of a call but the call.
+pub fn Client.rehearse(mut c: Client, op: Op, params: V) needs { Work } fails { Stop } {
+    let given = match params { .Map(d) => d.clone(), _ => Dict.new() }
+    let _ = prepare(c.t, c.service, op, mut given, true)?
+    let _ = c.aim(op, given)?
+    if op.input != 0 { validate(c.t, op.input - 1, .Map(given))? }
+}
+
+/// [[Client.ask]], where an error ends the command.
+pub fn Client.must(mut c: Client, op: Op, params: V, into: Option<str>) -> V needs { Work } fails { Stop } {
+    match move c.ask(op, params, into)? { .Ok(v) => v, .Err(f) => fail refused_call(f.line(c.t.str(op.name))) }
+}
+
+/// The operation `name`.
+pub fn Client.op_named(c: Client, name: str) -> Op {
+    let i: u64 = 0
+    while !c.t.is(c.t.op(i).name, name) { i += 1; assert i < c.t.op_count() }
+    c.t.op(i)
+}
+
+pub const AGENT: str = "baws/0.1.0"
+
+/// Up to a second, then up to two, four and so on to twenty.
+priv fn wait_before(tries: u64) needs { std.sys.Clock, std.sys.Random } {
+    let part = match try std.sys.Random.bytes(2) { .Ok(b) => b[0].to_u64() * 256 + b[1].to_u64(), .Err(_) => 32768 }
+    let most = std.num.min(1000 * (1 << std.num.min(tries - 1, 5)), 20000)
+    std.sys.Clock.sleep(std.time.millis((most * part / 65536).to_i64()))
+}
+
+priv struct Sum { name: str, trailer: bool, header: str = "" }
+
+/// The checksum a request has to carry, by what the model and the parameters say.
+priv fn Client.checksum_of(c: Client, op: Op, params: Dict, w: Wire, aim: Aim, streams: bool) -> Option<Sum> needs { Vars } fails { Stop } {
+    for h in w.headers { if std.text.lower(h.0).starts_with("x-amz-checksum-") { return .None } }
+    let node = if op.more == 0 { 0 } else { c.t.field(op.more, "checksum") }
+    let member = c.t.field_str(node, "requestAlgorithmMember")
+    let when = std.text.lower(c.s.setting("AWS_REQUEST_CHECKSUM_CALCULATION", "request_checksum_calculation")? ?? "when_supported")
+    let out = Sum { name: "crc64nvme", trailer: streams && w.url.starts_with("https") }
+    if member != "" && params.has(member) {
+        out.name = std.text.lower(py_str(params.copy_of(member)))
+        if checksum(out.name, []).is_none() { fail general("Unsupported checksum algorithm: ${out.name}") }
+        return .Some(out)
+    }
+    if !(op.flags & OP_MD5 != 0 || c.t.field_is(node, "requestChecksumRequired") || member != "" && when == "when_supported") { return .None }
+    if member != "" && op.input != 0 {
+        if c.t.member_named(c.t.shape(c.t.at_ref(op.input - 1).shape), member) is .Some(m) { out.header = c.t.str(c.t.at_ref(m.to).name) }
+    }
+    .Some(out)
+}
+
+/// The body in chunks, with its checksum after it.
+priv fn put_trailer(mut w: Wire, name: str) {
+    let size = w.body.len()
+    w.put("Content-Encoding", match w.header("content-encoding") { .Some(e) => "$e,aws-chunked", .None => "aws-chunked" })
+    w.put("X-Amz-Trailer", "x-amz-checksum-$name")
+    w.put("X-Amz-Decoded-Content-Length", "$size")
+    let sum = checksum(name, w.body) ?? ""
+    let out: Vec<u8> = Vec.with_capacity(size + size / 65536 + 128)
+    let at: u64 = 0
+    while at < size {
+        let end = std.num.min(at + 1048576, size)
+        out.push_bytes(std.bytes.of_str("${hex_of_size(end - at)}\r\n"))
+        out.push_bytes(w.body[at..end])
+        out.push_bytes(std.bytes.of_str("\r\n"))
+        at = end
+    }
+    out.push_bytes(std.bytes.of_str("0\r\nx-amz-checksum-$name:$sum\r\n\r\n"))
+    w.body = move out
+}
+
+priv fn hex_of_size(n: u64) -> str {
+    if n == 0 { return "0" }
+    let out: str = ""
+    let left = n
+    while left > 0 { let d = std.enc.hex_digit_upper(left & 15); out = "${std.text.lower(std.text.from_utf8_lossy([d]))}$out"; left = left >> 4 }
+    out
+}
+
+/// Whether S3's signature has the hash of the body.
+priv fn Client.signs_body(c: Client, w: Wire, sum: str, streams: bool) -> bool needs { Vars } fails { Stop } {
+    if c.s.s3_setting("payload_signing_enabled")? is .Some(v) { return std.text.lower(v) == "true" }
+    if !w.url.starts_with("https") || w.header(sum).is_none() { return true }
+    !streams
+}
+
+/// The `before-call` handlers.
+priv fn Client.before_call(mut c: Client, name: str, mut w: Wire, aim: Aim) needs { Work } fails { Stop } {
+    if c.meta.copy_of("compatible").truthy() { w.put("x-amzn-query-mode", "true") }
+    match c.service {
+        "glacier" => {
+            w.put("x-amz-glacier-version", c.meta.str_of("version"))
+            if name == "UploadArchive" || name == "UploadMultipartPart" {
+                if w.header("x-amz-content-sha256").is_none() { w.put("x-amz-content-sha256", hex_sha256(w.body)) }
+                if w.header("x-amz-sha256-tree-hash").is_none() { w.put("x-amz-sha256-tree-hash", tree_hash(w.body)) }
+            }
+        }
+        "api-gateway" => if w.header("accept").is_none() { w.put("Accept", "application/json") }
+        "s3" => if name == "DeleteObjects" || name == "PutBucketLifecycleConfiguration" {
+            w.body = std.bytes.of_str(std.text.from_utf8_lossy(w.body).replace("\r", "&#xD;").replace("\n", "&#xA;"))
+        }
+        "machine-learning" => if name == "Predict" {
+            let to = try { parse_json(std.text.from_utf8_lossy(w.body))?.str_of("PredictEndpoint") } catch { _ => "" }
+            if to != "" && !to.contains("//") { fail general("'NoneType' object has no attribute 'split'") }
+            if to != "" { let n = split_url(to); let u = split_url(w.url); w.url = "${n.scheme}://${n.authority}${u.path}${if u.query == "" { "" } else { "?${u.query}" }}" }
+        }
+        "cloudsearch-domain" => if name == "Search" && w.method == "GET" {
+            let cut = w.url.find("?") ?? w.url.len()
+            if cut < w.url.len() {
+                w.put("Content-Type", "application/x-www-form-urlencoded")
+                w.method = "POST"
+                w.body = std.bytes.of_str(w.url[cut + 1..])
+                w.url = "${w.url[..cut]}"
+            }
+        }
+        _ => {}
+    }
+    if (c.service == "dynamodb" || c.service == "timestream-query" || c.service == "timestream-write") && name == "DescribeEndpoints" { w.put("x-amz-api-version", c.meta.str_of("version")) }
+    c.across(mut w, name, aim.signing)?
+}
+
+/// Compresses a body that is large, where the model lets it.
+priv fn Client.squeeze(c: Client, op: Op, mut w: Wire, streams: bool, aim: Aim) needs { Vars } fails { Stop } {
+    if op.more == 0 || c.t.field(op.more, "compression") == 0 || aim.signing.version == "v2" { return }
+    if is_true(c.s.setting("AWS_DISABLE_REQUEST_COMPRESSION", "disable_request_compression")?) { return }
+    let least = std.num.parse_u64(c.s.setting("AWS_REQUEST_MIN_COMPRESSION_SIZE_BYTES", "request_min_compression_size_bytes")? ?? "10240") ?? 10240
+    if !streams && w.body.len() < least { return }
+    w.body = std.compress.gzip.compress(w.body)
+    w.put("Content-Encoding", match w.header("content-encoding") { .Some(e) => "$e,gzip", .None => "gzip" })
+}
+
+priv fn Client.sign(mut c: Client, mut w: Wire, aim: Aim, trailer: bool, notes: Notes) needs { Work } fails { Stop } {
+    let how = aim.signing
+    let at = std.sys.Clock.wall()
+    if how.version == "none" { if trailer { w.put("X-Amz-Content-SHA256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER") }; return }
+    if how.version == "bearer" {
+        let .Some(token) = c.s.bearer_token(c.g)? else { fail general("Unable to locate authorization token") }
+        w.put("Authorization", "Bearer $token")
+        return
+    }
+    if how.place == "" && c.signing_place.is_none() { fail bad_config("You must specify a region. You can also configure your region by running \"aws configure\".") }
+    let .Some(keys) = c.own_keys()? else { fail no_credentials() }
+    if aim.express { if notes.bucket != "" && !w.url.contains("?session") { keys = c.session_keys(notes.bucket)? } }
+    let given: Option<str> = if trailer { .Some("STREAMING-UNSIGNED-PAYLOAD-TRAILER") } else { .None }
+    if how.version == "v2" { sign_v2(mut w, keys, at); return }
+    if how.version.ends_with("v4a") { sign_v4a(mut w, keys, how, given, at)?; return }
+    sign_v4(mut w, keys, how, given, at)
+}
+
+/// The keys of a session with a directory bucket.
+priv fn Client.session_keys(mut c: Client, bucket: str) -> Keys needs { Work } fails { Stop } {
+    if c.found.copy_of("session $bucket") is .Map(k) { let k = V.Map(k.clone()); return Keys { id: k.str_of("AccessKeyId"), secret: k.str_of("SecretAccessKey"), token: .Some(k.str_of("SessionToken")) } }
+    let d = Dict.new()
+    d.push("Bucket", text_of(bucket))
+    let v = c.must(c.op_named("CreateSession"), .Map(d), .None)?.copy_of("Credentials")
+    c.found.set("session $bucket", v.clone())
+    Keys { id: v.str_of("AccessKeyId"), secret: v.str_of("SecretAccessKey"), token: .Some(v.str_of("SessionToken")) }
+}
+
+priv fn sign_v4a(mut w: Wire, keys: Keys, how: Signing, given: Option<str>, at: std.time.Timestamp) needs { std.sys.Random } fails { Stop } {
+    let entropy = std.sys.Random.bytes(32) ?? []
+    if entropy.len() != 32 { fail general("No random bytes from the system") }
+    let s3 = how.version.starts_with("s3")
+    let payload = match given { .Some(g) => g.clone(), .None => if how.body { hex_sha256(w.body) } else { "UNSIGNED-PAYLOAD" } }
+    if s3 || !how.body || given.is_some() { w.put("X-Amz-Content-SHA256", payload) }
+    let req = http.ClientRequest { method: .Post, url: w.url.clone(), body: if w.body.len() == 0 { .Empty } else { .Bytes { data: w.body.clone() } } }
+    req.method = match w.method { "GET" => http.Method.Get, "HEAD" => .Head, "PUT" => .Put, "DELETE" => .Delete, "PATCH" => .Patch, _ => .Post }
+    for h in w.headers { match std.text.lower(h.0) { "user-agent" | "expect" | "transfer-encoding" => {}, _ => { req.headers.append(h.0, h.1) ?? () } } }
+    let key = distilled.SigV4 {
+        key_id: distilled.Secret.new(keys.id.clone()), secret: distilled.Secret.new(keys.secret.clone()), session_token: match keys.token { .Some(k) => .Some(distilled.Secret.new(k.clone())), .None => .None },
+        aws_region: how.place.clone(), signing_name: how.name.clone(), region_set: how.place.split(","), hash_payload: s3, all_headers: true,
+    }
+    try { provide { distilled.SigningKeys.Derived } { distilled.sign_request(mut req, .SigV4(key), at, entropy)? } } catch { _ => fail general("The request can't be signed with SigV4A") }
+    let own = w.headers.clone()
+    w.headers = []
+    let signed: Vec<str> = ["host", "x-amz-date", "x-amz-region-set", "authorization", "x-amz-security-token"]
+    for h in own { if !signed.contains(std.text.lower(h.0)) { w.headers.push(h.clone()) } }
+    w.headers.push(("host", host_of(w.url)))
+    for name in ["X-Amz-Security-Token", "X-Amz-Date", "X-Amz-Region-Set", "Authorization"] {
+        for h in req.headers.entries() { if std.text.lower(h.name) == std.text.lower(name) { w.headers.push((name.clone(), std.text.from_utf8_lossy(h.value))) } }
+    }
+}
+
+/// Whether S3 says 200 of what went wrong.
+priv fn Client.hides_error(c: Client, op: Op, a: Answer) -> bool {
+    if op.output == 0 || op.flags & (OP_EVENTS_OUT | OP_STREAMS_OUT) != 0 || a.body.len() == 0 { return false }
+    let s = c.t.shape(c.t.at_ref(op.output - 1).shape)
+    if s.payload != 0 {
+        if c.t.member_named(s, c.t.str(s.payload)) is .Some(m) { let kind = c.t.shape(c.t.at_ref(m.to).shape).kind; if kind == BLOB || kind == STRING { return false } }
+    }
+    try { parse_dom(a.body)?.all[0].tag == "Error" } catch { _ => true }
+}
+
+/// The region of a bucket that is not where it was looked for.
+priv fn Client.new_region(mut c: Client, name: str, f: Fault, bucket: str) -> Option<str> needs { Work } fails { Stop } {
+    if !parse_arn(bucket).is_null() { return .None }
+    let said: Option<str> = .None
+    for h in f.headers { if std.text.lower(h.0) == "x-amz-bucket-region" { said = .Some(h.1.clone()) } }
+    let head = f.code == "301" || f.code == "400"
+    let wrong = head && name == "HeadObject" || head && name == "HeadBucket" && said.is_some()
+        || f.code == "AuthorizationHeaderMalformed" && f.more.get("Region").is_some()
+        || f.code == "PermanentRedirect" || f.status == 301 || f.status == 302 || f.status == 307
+        || f.code == "IllegalLocationConstraintException" && name != "CreateBucket"
+    if !wrong { return .None }
+    if said.is_some() { return said }
+    if f.more.get("Region").is_some() { return .Some(f.more.str_of("Region")) }
+    if name == "HeadBucket" { return .None }
+    let d = Dict.new()
+    d.push("Bucket", text_of(bucket))
+    let g = match move c.ask(c.op_named("HeadBucket"), .Map(d), .None)? { .Ok(v) => { let r = v.str_of("BucketRegion"); return if r == "" { .None } else { .Some(r) } }, .Err(f) => f }
+    for h in g.headers { if std.text.lower(h.0) == "x-amz-bucket-region" { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// Checks an answer against the checksum it came with, where one was asked for.
+priv fn Client.check_answer(c: Client, op: Op, params: Dict, a: Answer) fails { Stop } {
+    if op.more == 0 { return }
+    let node = c.t.field(op.more, "checksum")
+    let mode = c.t.field_str(node, "requestValidationModeMember")
+    if mode == "" || !params.has(mode) { return }
+    let own = c.t.names_in(c.t.field(node, "responseAlgorithms"))
+    for name in ["crc64nvme", "crc32c", "crc32", "sha1", "sha256"] {
+        let listed = false
+        for o in own { if std.text.lower(o) == name { listed = true } }
+        if !listed { continue }
+        let .Some(want) = a.header("x-amz-checksum-$name") else { continue }
+        if want.contains("-") { continue }
+        let got = checksum(name, a.body) ?? ""
+        if got != want { fail general("Expected checksum $want did not match calculated checksum: $got") }
+        return
+    }
+}
+
+/// Reads the rest of an answer whose body went to a file.
+priv fn Client.saved(c: Client, call: Call, move a: Answer) -> V needs { Work } fails { Stop } {
+    a.body = []
+    let v = read_answer(c.t, call, a, Reads { wire_times: c.g.wire_times })?
+    let s = c.t.shape(c.t.at_ref(call.op.output - 1).shape)
+    let out = match v { .Map(d) => d.clone(), _ => Dict.new() }
+    let _ = out.take(c.t.str(s.payload))
+    .Map(out)
+}
+
+/// An outpost's ARN says the account too.
+priv fn control_arn(t: Table, op: Op, mut d: Dict) fails { Stop } {
+    let name = t.str(op.name)
+    if name == "CreateBucket" || name == "ListRegionalBuckets" { return }
+    for key in ["Name", "Bucket"] {
+        if key == "Name" && name == "CreateAccessPoint" { continue }
+        let .Str(arn) = d.copy_of(key) else { continue }
+        let parts = arn.splitn(":", 6)
+        if parts.len() < 6 || parts[0] != "arn" { continue }
+        let no = "S3 ARN \"$arn\" provided is invalid for this operation. "
+        if parts[3].starts_with("fips-") || parts[3].ends_with("fips-") { fail general("${no}Invalid ARN, FIPS region not allowed in ARN.") }
+        let r = parts[5].replace(":", "/").split("/")
+        let want: str = if key == "Name" { "accesspoint" } else { "bucket" }
+        if parts[2] != "s3-outposts" || r.len() != 4 || r[0] != "outpost" || r[2] != want { fail general("${no}The $key parameter does not support the provided ARN") }
+        if d.has("AccountId") && py_str(d.copy_of("AccountId")) != parts[4] { fail general("${no}Account ID in arn does not match the AccountId parameter provided: \"${py_str(d.copy_of("AccountId"))}\"") }
+        d.set("AccountId", text_of(parts[4]))
+    }
+}

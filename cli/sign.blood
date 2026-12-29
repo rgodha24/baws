@@ -1,0 +1,154 @@
+/// Request signatures, over the headers and the paths that botocore signs.
+namespace aws
+
+pub struct Keys {
+    pub id: str
+    pub secret: str
+    pub token: Option<str> = .None
+    pub account: Option<str> = .None
+    /// When they end, as whoever gave them said it.
+    pub expires: Option<str> = .None
+}
+
+/// A request that is ready but for its signature.
+pub struct Wire {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn Wire.header(w: Wire, name: str) -> Option<str> {
+    for h in w.headers { if std.text.lower(h.0) == std.text.lower(name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+/// Sets a header at the end, as deleting and adding it does.
+pub fn Wire.put(mut w: Wire, name: str, value: str) {
+    w.drop_header(name)
+    w.headers.push((name.clone(), value.clone()))
+}
+
+pub fn Wire.drop_header(mut w: Wire, name: str) {
+    let kept: Vec<(str, str)> = []
+    for h in w.headers { if std.text.lower(h.0) != std.text.lower(name) { kept.push(h.clone()) } }
+    w.headers = kept
+}
+
+/// How a call is signed.
+pub struct Signing {
+    /// `v4`, `s3v4`, `v4-s3express`, `v4a`, `s3v4a`, `v2`, `bearer` or `none`.
+    pub version: str
+    pub place: str
+    pub name: str
+    /// Whether the body's hash is in the signature.
+    pub body: bool = true
+}
+
+pub fn hex_sha256(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+/// The host as a `Host` header has it.
+pub fn host_of(url: str) -> str {
+    let u = split_url(url)
+    let host = std.text.lower(u.authority)
+    if u.scheme == "https" && host.ends_with(":443") { return "${host[..host.len() - 4]}" }
+    if u.scheme == "http" && host.ends_with(":80") { return "${host[..host.len() - 3]}" }
+    host
+}
+
+priv fn signed_names(headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in headers {
+        let name = std.text.lower(h.0)
+        match name { "expect" | "transfer-encoding" | "user-agent" | "x-amzn-trace-id" => { continue }, _ => {} }
+        let words: Vec<str> = []
+        for w in h.1.replace("\t", " ").replace("\n", " ").split(" ") { if w != "" { words.push(w.clone()) } }
+        out.push((name, std.text.join(words, " ")))
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn canonical_query(query: str) -> str {
+    if query == "" { return "" }
+    let pairs: Vec<(str, str)> = []
+    for p in query.split("&") {
+        let cut = p.find("=") ?? p.len()
+        pairs.push(("${p[..cut]}", if cut < p.len() { "${p[cut + 1..]}" } else { "" }))
+    }
+    pairs.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<str> = []
+    for p in pairs { out.push("${p.0}=${p.1}") }
+    std.text.join(out, "&")
+}
+
+priv fn mac(key: [u8], text: str) -> Vec<u8> { std.crypto.hmac_sha256(key, text).to_vec() }
+
+priv struct Signed { names: str, signature: str }
+
+priv fn signature_of(w: Wire, keys: Keys, how: Signing, time: str, payload: str, more: Vec<(str, str)>) -> Signed {
+    let u = split_url(w.url)
+    let raw = how.version.starts_with("s3") || how.version.contains("s3express")
+    let path = if raw { if u.path == "" { "/" } else { u.path.clone() } } else { quote(normal_path(u.path), "/") }
+    let headers = w.headers.clone()
+    for m in more { headers.push(m.clone()) }
+    if w.header("host").is_none() { headers.push(("host", host_of(w.url))) }
+    let lines: str = ""
+    let names: Vec<str> = []
+    for h in signed_names(headers) { lines.push("${h.0}:${h.1}\n"); names.push(h.0.clone()) }
+    let list = std.text.join(names, ";")
+    let canonical = "${w.method}\n$path\n${canonical_query(u.query)}\n$lines\n$list\n$payload"
+    let date: str = "${time[..8]}"
+    let scope = "$date/${how.place}/${how.name}/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$time\n$scope\n${hex_sha256(canonical)}"
+    let key = mac(mac(mac(mac(std.bytes.of_str("AWS4${keys.secret}"), date), how.place), how.name), "aws4_request")
+    Signed { names: list, signature: std.enc.hex_str(mac(key, text)) }
+}
+
+/// Signs with SigV4 in the headers. `given` is what stands for the body, when it is not its hash.
+pub fn sign_v4(mut w: Wire, keys: Keys, how: Signing, given: Option<str>, at: std.time.Timestamp) {
+    let time = distilled.basic_time(at)
+    let express = how.version.contains("s3express")
+    w.drop_header("authorization")
+    w.put("X-Amz-Date", time)
+    if keys.token is .Some(t) { w.put(if express { "x-amz-s3session-token" } else { "X-Amz-Security-Token" }, t) }
+    let s3 = express || how.version.starts_with("s3")
+    let plain = !how.body && (s3 || w.url.starts_with("https"))
+    let payload = match given { .Some(g) => g.clone(), .None => if plain { "UNSIGNED-PAYLOAD" } else { w.header("x-amz-content-sha256") ?? hex_sha256(w.body) } }
+    if s3 || !how.body { w.put("X-Amz-Content-SHA256", if s3 || plain { payload } else { "UNSIGNED-PAYLOAD" }) }
+    if !s3 && !how.body { payload = "UNSIGNED-PAYLOAD" }
+    let s = signature_of(w, keys, how, time, payload, [])
+    w.put("Authorization", "AWS4-HMAC-SHA256 Credential=${keys.id}/${time[..8]}/${how.place}/${how.name}/aws4_request, SignedHeaders=${s.names}, Signature=${s.signature}")
+}
+
+/// A URL that carries its signature in the query, after `pairs`.
+pub fn presign_v4(w: Wire, pairs: Vec<(str, str)>, keys: Keys, how: Signing, expires: str, at: std.time.Timestamp) -> str {
+    let time = distilled.basic_time(at)
+    let headers = w.headers.clone()
+    if w.header("host").is_none() { headers.push(("host", host_of(w.url))) }
+    let names: Vec<str> = []
+    for h in signed_names(headers) { names.push(h.0.clone()) }
+    let query: Vec<str> = []
+    for p in pairs { query.push("${quote(p.0)}=${quote(p.1)}") }
+    let own: Vec<(str, str)> = [("X-Amz-Algorithm", "AWS4-HMAC-SHA256"), ("X-Amz-Credential", "${keys.id}/${time[..8]}/${how.place}/${how.name}/aws4_request"), ("X-Amz-Date", time.clone()), ("X-Amz-Expires", expires.clone()), ("X-Amz-SignedHeaders", std.text.join(names, ";"))]
+    if keys.token is .Some(t) { own.push((if how.version.contains("s3express") { "X-Amz-S3session-Token" } else { "X-Amz-Security-Token" }, t.clone())) }
+    for p in own { query.push("${quote(p.0)}=${quote(p.1)}") }
+    let base = "${w.url[..w.url.find("?") ?? w.url.len()]}"
+    let whole = Wire { method: w.method.clone(), url: "$base?${std.text.join(query, "&")}", headers: w.headers.clone(), body: [] }
+    let s = signature_of(whole, keys, how, time, if how.version.starts_with("s3") || how.version.contains("s3express") { "UNSIGNED-PAYLOAD" } else { hex_sha256([]) }, [])
+    "${whole.url}&X-Amz-Signature=${s.signature}"
+}
+
+/// Signature Version 2: fields of the form, which is signed with them in it.
+pub fn sign_v2(mut w: Wire, keys: Keys, at: std.time.Timestamp) {
+    let t = distilled.basic_time(at)
+    let time = "${t[..4]}-${t[4..6]}-${t[6..8]}T${t[9..11]}:${t[11..13]}:${t[13..15]}Z"
+    let body = std.text.from_utf8_lossy(w.body)
+    let own: Vec<(str, str)> = [("AWSAccessKeyId", keys.id.clone()), ("SignatureVersion", "2"), ("SignatureMethod", "HmacSHA256"), ("Timestamp", time)]
+    if keys.token is .Some(k) { own.push(("SecurityToken", k.clone())) }
+    for p in own { body.push("&${quote(p.0)}=${quote(p.1)}") }
+    let u = split_url(w.url)
+    let text = "${w.method}\n${host_of(w.url)}\n${if u.path == "" { "/" } else { u.path }}\n${canonical_query(body.replace("+", "%20"))}"
+    body.push("&Signature=${quote(to_base64(mac(std.bytes.of_str(keys.secret), text)))}")
+    w.body = std.bytes.of_str(body)
+}

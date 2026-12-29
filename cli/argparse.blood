@@ -1,0 +1,328 @@
+/// Python 3.12's `argparse`, as far as the reference uses it: options that may be shortened,
+/// positionals between them, and what is left over.
+namespace aws
+
+/// How many words an argument takes; the numbers are those of `gen/gen.py`.
+pub const ONE: u64 = 0
+pub const MAYBE: u64 = 1
+pub const ANY: u64 = 2
+pub const SOME: u64 = 3
+pub const NONE: u64 = 4
+pub const REST: u64 = 5
+pub const PARSER: u64 = 6
+pub const EXACTLY: u64 = 16
+
+pub const STORE: u64 = 0
+pub const STORE_TRUE: u64 = 1
+pub const STORE_FALSE: u64 = 2
+pub const APPEND: u64 = 3
+pub const STORE_CONST: u64 = 4
+pub const VERSION: u64 = 5
+pub const COMMAND: u64 = 6
+
+pub struct Action {
+    /// `--name`, or "" for a positional.
+    pub option: str
+    pub dest: str
+    pub nargs: u64 = 0
+    pub action: u64 = 0
+    /// What a word is made into: 0 text, 1 `int`, 2 `float`, 3 `bool`.
+    pub cast: u64 = 0
+    pub required: bool = false
+    pub fallback: V = .Null
+    pub choices: Vec<str> = []
+    pub constant: V = .Null
+}
+
+pub fn Action.name(a: Action) -> str { if a.option != "" { a.option.clone() } else { a.dest.clone() } }
+
+/// The end of a command that did not parse.
+pub struct UsageError { pub message: str }
+
+/// What was asked for in passing: `--version`.
+pub struct Asked { pub version: bool = false }
+
+pub struct Parsed {
+    pub values: Dict
+    pub rest: Vec<str>
+    pub version: bool = false
+}
+
+priv struct Found { action: u64, option: str, explicit: Option<str>, single: bool = false }
+
+priv struct Run {
+    words: Vec<str>
+    /// `A` for a word, `O` for an option and `-` for `--`.
+    kinds: Vec<u8>
+    found: Vec<Vec<Found>>
+    seen: Vec<bool>
+    out: Dict
+    rest: Vec<str>
+    /// The positionals not yet read.
+    waiting: Vec<u64>
+    version: bool = false
+}
+
+priv fn wrong(a: Action, what: str) fails { UsageError } { fail UsageError { message: "argument ${a.name()}: $what" } }
+
+/// The number no action has: an option nobody knows.
+priv const UNKNOWN: u64 = 0xffffffff
+
+priv fn negative_number(s: str) -> bool {
+    if !s.starts_with("-") || s.len() < 2 { return false }
+    let i: u64 = 1
+    while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+    if i == s.len() { return true }
+    if s.byte(i) != '.' || i + 1 == s.len() { return false }
+    i += 1
+    while i < s.len() { if !is_digit(s.byte(i)) { return false }; i += 1 }
+    true
+}
+
+/// The options a word can mean. Empty when it is a plain word.
+priv fn options_of(actions: Vec<Action>, word: str) -> Vec<Found> {
+    if word == "" || word.byte(0) != '-' { return [] }
+    for i in 0..actions.len() { if actions[i].option != "" && actions[i].option == word { return [Found { action: i, option: word.clone(), explicit: .None }] } }
+    if word.len() == 1 { return [] }
+    let mark = word.find("=") ?? word.len()
+    let head = "${word[..mark]}"
+    let explicit: Option<str> = if mark < word.len() { .Some("${word[mark + 1..]}") } else { .None }
+    if mark < word.len() {
+        for i in 0..actions.len() { if actions[i].option != "" && actions[i].option == head { return [Found { action: i, option: head, explicit: explicit.clone() }] } }
+    }
+    let out: Vec<Found> = []
+    let short = word.byte(1) != '-'
+    for i in 0..actions.len() {
+        let o = actions[i].option.clone()
+        if o == "" { continue }
+        if short && o == word[..2] { out.push(Found { action: i, option: o.clone(), explicit: .Some("${word[2..]}"), single: true }) }
+        else if o.starts_with(head) { out.push(Found { action: i, option: o.clone(), explicit: explicit.clone() }) }
+    }
+    if out.len() > 0 { return out }
+    if negative_number(word) || word.contains(" ") { return [] }
+    [Found { action: UNKNOWN, option: word.clone(), explicit: .None }]
+}
+
+/// How many words an option takes from `at`, or a failure.
+priv fn take_option(a: Action, kinds: [u8], at: u64) -> u64 fails { UsageError } {
+    let n: u64 = 0
+    while at + n < kinds.len && kinds[at + n] == 'A' { n += 1 }
+    match a.nargs {
+        ONE => { if n == 0 { wrong(a, "expected one argument")? }; 1 }
+        MAYBE => std.num.min(n, 1u64)
+        ANY => n
+        SOME => { if n == 0 { wrong(a, "expected at least one argument")? }; n }
+        NONE => 0
+        REST => { let m = at; while m < kinds.len && kinds[m] != '-' { m += 1 }; m - at }
+        _ => {
+            let want = a.nargs - EXACTLY
+            let m = at
+            while m < kinds.len && m - at < want && kinds[m] != '-' { m += 1 }
+            if m - at < want { wrong(a, "expected $want argument${if want == 1 { "" } else { "s" }}")? }
+            want
+        }
+    }
+}
+
+priv fn past_dashes(kinds: [u8], from: u64) -> u64 { let j = from; while j < kinds.len && kinds[j] == '-' { j += 1 }; j }
+
+priv fn spread(mut into: Vec<u64>, low: u64, high: u64) {
+    let e = high
+    loop { if !into.contains(e) { into.push(e) }; if e == low { break }; e -= 1 }
+}
+
+/// Where the words of a positional can end, the most first.
+priv fn ends_of(nargs: u64, kinds: [u8], at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = at
+    if nargs == REST { let e = kinds.len; loop { out.push(e); if e == at { break }; e -= 1 }; return out }
+    i = past_dashes(kinds, at)
+    let is_word = i < kinds.len && kinds[i] == 'A'
+    match nargs {
+        ONE => if is_word { spread(mut out, i + 1, past_dashes(kinds, i + 1)) }
+        MAYBE => { if is_word { spread(mut out, i + 1, past_dashes(kinds, i + 1)) }; spread(mut out, at, i) }
+        ANY => { let j = at; while j < kinds.len && kinds[j] != 'O' { j += 1 }; spread(mut out, at, j) }
+        SOME => if is_word { let j = i + 1; while j < kinds.len && kinds[j] != 'O' { j += 1 }; spread(mut out, i + 1, j) }
+        PARSER => if is_word { spread(mut out, i + 1, kinds.len) }
+        _ => {
+            let j = at
+            let ok = true
+            for _ in 0..nargs - EXACTLY { j = past_dashes(kinds, j); if j < kinds.len && kinds[j] == 'A' { j += 1 } else { ok = false; break } }
+            if ok { spread(mut out, j, past_dashes(kinds, j)) }
+        }
+    }
+    out
+}
+
+/// The ends of the words of as many of `waiting` as match, in turn.
+priv fn match_positionals(actions: Vec<Action>, waiting: [u64], kinds: [u8], at: u64) -> Option<Vec<u64>> {
+    if waiting.len == 0 { return .Some([]) }
+    for e in ends_of(actions[waiting[0]].nargs, kinds, at) {
+        if match_positionals(actions, waiting[1..], kinds, e) is .Some(more) {
+            let out: Vec<u64> = [e]
+            for m in more { out.push(m) }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn check_choice(a: Action, word: str) fails { UsageError } {
+    if a.choices.len() == 0 || a.choices.contains(word) { return }
+    let lines: str = "Invalid choice, valid choices are:\n"
+    let i: u64 = 0
+    while i < a.choices.len() {
+        lines.push("\n")
+        lines.push(pad(a.choices[i], 40))
+        if i + 1 < a.choices.len() { lines.push(" | "); lines.push(pad(a.choices[i + 1], 40)) }
+        i += 2
+    }
+    let near = close_matches(word, a.choices)
+    if near.len() > 0 {
+        lines.push("\n\n\nInvalid choice: ${py_repr(word)}, maybe you meant:\n")
+        for n in near { lines.push("\n  * $n") }
+    }
+    wrong(a, lines)?
+}
+
+priv fn cast(a: Action, word: str) -> V fails { UsageError } {
+    match a.cast {
+        1 => { let .Some(n) = py_int(word) else { wrong(a, "invalid int value: ${py_repr(word)}")?; return .Null }; .Num(n) }
+        2 => { let .Some(f) = py_parse_float(word) else { wrong(a, "invalid float value: ${py_repr(word)}")?; return .Null }; .Float(f) }
+        3 => .Bool(word != "")
+        _ => .Str(word.clone())
+    }
+}
+
+/// Does what an argument does with its words.
+priv fn Run.act(mut r: Run, a: Action, i: u64, words: Vec<str>) fails { UsageError } {
+    r.seen[i] = true
+    let value: V = .Null
+    if words.len() == 0 && a.nargs == MAYBE { value = if a.option != "" { a.constant.clone() } else { a.fallback.clone() } }
+    else if words.len() == 0 && a.nargs == ANY && a.option == "" { value = if a.fallback.is_null() { .List([]) } else { a.fallback.clone() } }
+    else if words.len() == 1 && (a.nargs == ONE || a.nargs == MAYBE) { value = cast(a, words[0])?; check_choice(a, words[0])? }
+    else {
+        let items: Vec<V> = []
+        for w in words { items.push(cast(a, w)?) }
+        if a.nargs != REST { for w in words { check_choice(a, w)?; if a.nargs == PARSER { break } } }
+        value = .List(items)
+    }
+    match a.action {
+        STORE_TRUE => r.out.set(a.dest, .Bool(true))
+        STORE_FALSE => r.out.set(a.dest, .Bool(false))
+        STORE_CONST => r.out.set(a.dest, a.constant.clone())
+        VERSION => { r.version = true }
+        STORE | COMMAND => r.out.set(a.dest, move value)
+        // The appending ones: `append`, and the reference's own, which keep the option's name too.
+        _ => {
+            let one: V = if a.action == APPEND { move value } else { .List([text_of(a.option), move value]) }
+            let all: Vec<V> = match r.out.get(a.dest) { .Some(old) => match old { .List(l) => l.clone(), _ => [] }, .None => [] }
+            all.push(move one)
+            r.out.set(a.dest, .List(all))
+        }
+    }
+}
+
+priv fn Run.option(mut r: Run, actions: Vec<Action>, start: u64) -> u64 fails { UsageError } {
+    let many = r.found[start].clone()
+    if many.len() > 1 {
+        let names: Vec<str> = []
+        for f in many { names.push(f.option.clone()) }
+        fail UsageError { message: "ambiguous option: ${r.words[start]} could match ${std.text.join(names, ", ")}" }
+    }
+    let f = many[0].clone()
+    if f.action == UNKNOWN { r.rest.push(r.words[start].clone()); return start + 1 }
+    let a = actions[f.action].clone()
+    if f.explicit is .Some(given) {
+        let n = take_option(a, b"A", 0)?
+        if n != 1 { wrong(a, "ignored explicit argument ${py_repr(given)}")? }
+        r.act(a, f.action, [given.clone()])?
+        return start + 1
+    }
+    let n = take_option(a, r.kinds, start + 1)?
+    let words: Vec<str> = []
+    for i in start + 1..start + 1 + n { words.push(r.words[i].clone()) }
+    r.act(a, f.action, words)?
+    start + 1 + n
+}
+
+priv fn Run.positionals(mut r: Run, actions: Vec<Action>, start: u64) -> u64 fails { UsageError } {
+    let ends: Vec<u64> = []
+    let n = r.waiting.len()
+    while n > 0 {
+        if match_positionals(actions, r.waiting.view_of()[..n], r.kinds, start) is .Some(e) {
+            ends = e.clone()
+            break
+        }
+        n -= 1
+    }
+    // What matched nothing just before an option may still match after it.
+    if ends.len() > 0 && ends[ends.len() - 1] < r.kinds.len() && r.kinds[ends[ends.len() - 1]] == 'O' {
+        while ends.len() > 0 && ends[ends.len() - 1] == (if ends.len() > 1 { ends[ends.len() - 2] } else { start }) { ends.truncate(ends.len() - 1) }
+    }
+    let at = start
+    for i in 0..ends.len() {
+        let which = r.waiting[i]
+        let a = actions[which].clone()
+        let words: Vec<str> = []
+        let dropped = a.nargs == REST || a.nargs == PARSER && r.kinds[at] != '-'
+        for j in at..ends[i] {
+            if !dropped && r.kinds[j] == '-' { dropped = true; continue }
+            words.push(r.words[j].clone())
+        }
+        at = ends[i]
+        r.act(a, which, words)?
+    }
+    let left: Vec<u64> = []
+    for i in ends.len()..r.waiting.len() { left.push(r.waiting[i]) }
+    r.waiting = left
+    at
+}
+
+/// `parser.parse_known_args(words)`.
+pub fn parse_args(actions: Vec<Action>, words: Vec<str>) -> Parsed fails { UsageError } {
+    let r = Run { words: words.clone(), kinds: [], found: [], seen: Vec.filled(actions.len(), false), out: Dict.new(), rest: [], waiting: [] }
+    for i in 0..actions.len() {
+        if actions[i].option == "" { r.waiting.push(i) }
+        if !r.out.has(actions[i].dest) { r.out.push(actions[i].dest, actions[i].fallback.clone()) }
+    }
+    let plain = false
+    let last: Option<u64> = .None
+    for i in 0..words.len() {
+        if plain { r.kinds.push('A'); r.found.push([]); continue }
+        if words[i] == "--" { plain = true; r.kinds.push('-'); r.found.push([]); continue }
+        let f = options_of(actions, words[i])
+        if f.len() > 0 { last = .Some(i); r.kinds.push('O') } else { r.kinds.push('A') }
+        r.found.push(move f)
+    }
+    let at: u64 = 0
+    if last is .Some(end) {
+        while at <= end {
+            let next = at
+            while r.kinds[next] != 'O' { next += 1 }
+            if at != next {
+                let to = r.positionals(actions, at)?
+                if to > at { at = to; continue }
+            }
+            while at < next { r.rest.push(r.words[at].clone()); at += 1 }
+            at = r.option(actions, at)?
+            if r.version { return Parsed { values: r.out, rest: [], version: true } }
+        }
+    }
+    at = r.positionals(actions, at)?
+    for i in at..words.len() { r.rest.push(words[i].clone()) }
+    let missing: Vec<str> = []
+    for i in 0..actions.len() { if !r.seen[i] && (actions[i].required || actions[i].option == "" && !(actions[i].nargs == MAYBE || actions[i].nargs == ANY || actions[i].nargs == REST)) { missing.push(actions[i].name()) } }
+    if missing.len() > 0 { fail UsageError { message: "the following arguments are required: ${std.text.join(missing, ", ")}" } }
+    Parsed { values: r.out, rest: r.rest }
+}
+
+/// The parser of a row of the tables.
+pub fn action_of(t: Table, a: Arg, required: bool) -> Action {
+    Action {
+        option: t.str(a.option), dest: t.str(a.dest), nargs: a.nargs, action: a.action, cast: a.cast, required,
+        fallback: if a.fallback == 0 { .Null } else { t.value(a.fallback) },
+        choices: t.names(a.choices),
+        constant: if a.extra != 0 && t.field(a.extra, "const") != 0 { t.value(t.field(a.extra, "const")) } else { .Null },
+    }
+}

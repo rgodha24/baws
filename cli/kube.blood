@@ -1,0 +1,131 @@
+/// `aws eks update-kubeconfig`.
+namespace aws
+
+priv struct Kube { path: str, content: Dict }
+
+priv fn new_kube() -> Dict {
+    let d = Dict.new()
+    d.push("apiVersion", .Str("v1"))
+    d.push("clusters", .List([]))
+    d.push("contexts", .List([]))
+    d.push("current-context", .Str(""))
+    d.push("kind", .Str("Config"))
+    d.push("preferences", .Map(Dict.new()))
+    d.push("users", .List([]))
+    d
+}
+
+/// Reads a file, or makes one up where there is none. What is wrong in it is `Stop`.
+priv fn load_kube(path: str) -> Kube needs { std.sys.Fs } fails { Stop } {
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } =>
+        if kind == .NotFound { return Kube { path: path.clone(), content: new_kube() } } else { fail general("Can't open kubeconfig for reading: ${os_error(kind)}: ${py_repr(path)}") }
+    }
+    let v = try { parse_yaml(text)? } catch { BadYaml { line, what } => fail general("baws can't read the kubeconfig $path and has left it as it is: $what in line $line") }
+    if v.is_null() { return Kube { path: path.clone(), content: new_kube() } }
+    let .Map(d) = v else { fail general("Content not a <class 'dict'>.") }
+    let usual = new_kube()
+    for i in 0..usual.len() {
+        let key = usual.keys[i].clone()
+        let own = d.copy_of(key)
+        if own.is_null() { continue }
+        let want = usual.values[i].clone()
+        let named = if want is .Map(_) { "<class 'collections.OrderedDict'>" } else { py_type(want) }
+        let has = if own is .Map(_) { "<class 'collections.OrderedDict'>" } else { py_type(own) }
+        if named != has { fail general("$key is wrong type: $has (Should be $named)") }
+    }
+    for i in 0..usual.len() {
+        if d.copy_of(usual.keys[i]) is .List(l) { for x in l { if !(x is .Map(_)) { fail general("Entry in ${usual.keys[i]} not a <class 'dict'>. ") } } }
+    }
+    Kube { path: path.clone(), content: d.clone() }
+}
+
+priv fn Kube.has_cluster(k: Kube, name: str) -> bool {
+    if k.content.copy_of("clusters") is .List(l) { for x in l { if x.str_of("name") == name && x.get("name").is_some() { return true } } }
+    false
+}
+
+/// Puts an entry where one of its name is, or at the end.
+priv fn Kube.insert(mut k: Kube, key: str, entry: V) {
+    let all: Vec<V> = match k.content.copy_of(key) { .List(l) => l.clone(), _ => [] }
+    let name = entry.str_of("name")
+    let at = all.len()
+    for i in 0..all.len() { if at == all.len() && all[i].get("name").is_some() && all[i].str_of("name") == name { at = i } }
+    if at == all.len() { all.push(entry.clone()) } else { all[at] = entry.clone() }
+    k.content.set(key, .List(all))
+}
+
+priv fn one(key: str, v: V) -> V { let d = Dict.new(); d.push(key, v.clone()); .Map(d) }
+
+priv fn two_of(a: str, x: V, b: str, y: V) -> V { let d = Dict.new(); d.push(a, x.clone()); d.push(b, y.clone()); .Map(d) }
+
+pub fn update_kubeconfig(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = if a.text("assume_role_arn") is .Some(role) && role != "" {
+        let g = Globals { times: top.g.times.clone() }
+        let sts = Client.open(root, service_number(root, "sts") ?? 0, top.s, g, top.s.region_or_own()?, find_lender(top.s, g)?)?
+        let ask = Dict.new()
+        ask.push("RoleArn", text_of(role))
+        ask.push("RoleSessionName", .Str("EKSDescribeClusterSession"))
+        let v = sts.must(sts.op_named("AssumeRole"), .Map(ask), .None)?.copy_of("Credentials")
+        Client.open(root, service, top.s, top.g, top.s.region_or_own()?, Lender.of(Keys { id: v.str_of("AccessKeyId"), secret: v.str_of("SecretAccessKey"), token: .Some(v.str_of("SessionToken")) }))?
+    } else { client_for(root, service, top)? }
+    let name = a.text("cluster_name") ?? ""
+    let cluster = c.must(c.op_named("DescribeCluster"), .Map(match one("name", text_of(name)) { .Map(d) => d.clone(), _ => Dict.new() }), .None)?.copy_of("cluster")
+    if cluster.get("status").is_none() { fail general("Cluster not found") }
+    let status = cluster.str_of("status")
+    if status != "ACTIVE" && status != "UPDATING" { fail general("Cluster status is $status") }
+    let arn = cluster.str_of("arn")
+    let entry = two_of("cluster", two_of("certificate-authority-data", .Str(cluster.copy_of("certificateAuthority").str_of("data")), "server", cluster.copy_of("endpoint")), "name", text_of(arn))
+
+    let parts = arn.split(":")
+    if parts.len() < 4 { fail general("list index out of range") }
+    let words: Vec<V> = []
+    words.push(.Str("--region"))
+    words.push(text_of(parts[3]))
+    words.push(.Str("eks"))
+    words.push(.Str("get-token"))
+    if cluster.copy_of("outpostConfig").is_null() { words.push(.Str("--cluster-name")); words.push(text_of(name)) } else { words.push(.Str("--cluster-id")); words.push(cluster.copy_of("id")) }
+    words.push(.Str("--output"))
+    words.push(.Str("json"))
+    if a.text("role_arn") is .Some(role) { words.push(.Str("--role")); words.push(text_of(role)) }
+    let exec = Dict.new()
+    exec.push("apiVersion", .Str("client.authentication.k8s.io/v1beta1"))
+    exec.push("args", .List(words))
+    // The name this runs under, which is `aws` only for who calls it that.
+    let program = std.sys.Process.self_path() ?? "aws"
+    exec.push("command", .Str("${program[(match try program.rfind("/") { .Ok(i) => i + 1, .Err(_) => 0 })..]}"))
+    if top.s.asked_profile() is .Some(p) && p != "" { exec.push("env", .List([two_of("name", .Str("AWS_PROFILE"), "value", text_of(p))])) }
+    let alias = a.text("user_alias") ?? ""
+    let user_name = if alias == "" { arn } else { alias }
+    let user = two_of("name", text_of(user_name), "user", one("exec", .Map(exec)))
+
+    let paths: Vec<str> = []
+    if a.text("kubeconfig") is .Some(p) { paths.push(abs_path(expand_user(p))) } else {
+        let found = Vars.var("KUBECONFIG") ?? ""
+        if found == "" { found = "~/.kube/config" }
+        for p in found.split(":") { if std.text.trim(p) != "" { paths.push(abs_path(expand_user(p))) } }
+        if paths.len() == 0 { paths.push(expand_user("~/.kube/config")) }
+    }
+    let chosen: Option<Kube> = .None
+    for p in paths { if chosen.is_none() { if (try load_kube(p)).ok() is .Some(k) { if k.has_cluster(arn) { chosen = .Some(k.clone()) } } } }
+    let k = match chosen { .Some(k) => k.clone(), .None => load_kube(paths[0])? }
+    let known = k.has_cluster(arn)
+    let own = a.text("alias") ?? ""
+    let context_name = if own == "" { user_name } else { own }
+    let context = two_of("context", two_of("cluster", text_of(arn), "user", text_of(user_name)), "name", text_of(context_name))
+    k.insert("clusters", entry)
+    k.insert("users", user)
+    k.insert("contexts", context)
+    k.content.set("current-context", text_of(context_name))
+    let text = yaml_as_is(.Map(k.content.clone()))
+    if a.is("dry_run") { print(text); return 0 }
+    let dir = split_path(k.path).0
+    if !is_dir(dir) { try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail general("Can't create directory for writing: ${os_error(kind)}: ${py_repr(dir)}") } }
+    let made = if is_file(k.path) { (try write_plain(k.path, std.bytes.of_str(text))).is_ok() } else { (try write_private(k.path, text)).is_ok() }
+    if !made { fail general("Can't open kubeconfig for writing: ${py_repr(k.path)}") }
+    print(if known { "Updated context $context_name in ${k.path}\n" } else { "Added new context $context_name to ${k.path}\n" })
+    if a.is("verbose") {
+        print("Entries:\n\n")
+        for x in [context, user, entry] { print(yaml_as_is(x)); print("\n") }
+    }
+    0
+}

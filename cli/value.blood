@@ -1,0 +1,103 @@
+/// Values, as Python has them in the reference: what arguments, requests and answers are made of.
+namespace aws
+
+pub enum V {
+    Null
+    Bool(bool)
+    /// An integer of any size, in digits.
+    Num(str)
+    Float(f64)
+    Str(str)
+    Bytes(Vec<u8>)
+    List(Vec<V>)
+    Map(Dict)
+    /// A file that is a body, by its path.
+    File(str)
+}
+
+/// An object, in the order its keys came.
+pub struct Dict {
+    pub keys: Vec<str>
+    pub values: Vec<V>
+    /// Whether it is an `OrderedDict`, which only errors tell apart.
+    pub ordered: bool = false
+}
+
+pub fn Dict.new() -> Dict { Dict { keys: [], values: [] } }
+
+pub fn Dict.len(d: Dict) -> u64 { d.keys.len() }
+
+/// Adds a key that is not there yet.
+pub fn Dict.push(mut d: Dict, key: str, move value: V) { d.keys.push(key.clone()); d.values.push(move value) }
+
+pub fn Dict.place(d: Dict, key: str) -> Option<u64> {
+    for i in 0..d.keys.len() { if d.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// Sets a key, where it is when it is there.
+pub fn Dict.set(mut d: Dict, key: str, move value: V) {
+    match d.place(key) { .Some(i) => { d.values[i] = move value }, .None => d.push(key, move value) }
+}
+
+pub fn Dict.has(d: Dict, key: str) -> bool { d.place(key).is_some() }
+
+pub fn Dict.get(d: Dict, key: str) -> Option<view V> {
+    for i in 0..d.keys.len() { if d.keys[i] == key { return .Some(d.values[i]) } }
+    .None
+}
+
+/// Takes a key out, and its value.
+pub fn Dict.take(mut d: Dict, key: str) -> Option<V> {
+    let .Some(i) = d.place(key) else { return .None }
+    let _ = try d.keys.remove(i)
+    match move try d.values.remove(i) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+pub fn V.get(v: V, key: str) -> Option<view V> from { v } {
+    match v {
+        .Map(d) => {
+            for i in 0..d.keys.len() { if d.keys[i] == key { return .Some(d.values[i]) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn V.text(v: V) -> Option<view str> {
+    match v { .Str(s) => .Some(s), _ => .None }
+}
+
+/// A string that is there, or "".
+pub fn V.str_of(v: V, key: str) -> str {
+    match v.get(key) { .Some(x) => match x { .Str(s) => s.clone(), .Num(s) => s.clone(), _ => "" }, .None => "" }
+}
+
+pub fn V.is_null(v: V) -> bool { v is .Null }
+
+/// Whether Python takes it as true.
+pub fn V.truthy(v: V) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Num(s) => s != "0"
+        .Float(f) => f != 0.0
+        .Str(s) => s != ""
+        .Bytes(b) => b.len() > 0
+        .List(l) => l.len() > 0
+        .Map(d) => d.len() > 0
+        .File(_) => true
+    }
+}
+
+pub fn text_of(s: str) -> V { .Str(s.clone()) }
+
+pub fn whole(n: u64) -> V { .Num("$n") }
+
+/// A copy of what a key has, or null.
+pub fn Dict.copy_of(d: Dict, key: str) -> V {
+    for i in 0..d.keys.len() { if d.keys[i] == key { return d.values[i].clone() } }
+    .Null
+}
+
+pub fn V.copy_of(v: V, key: str) -> V { match v { .Map(d) => d.copy_of(key), _ => .Null } }

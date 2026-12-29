@@ -1,0 +1,293 @@
+/// The generated tables, read where they lie. `gen/pack.py` writes them and says what each word is.
+namespace aws
+
+pub struct Table {
+    data: Vec<u8>
+    shapes: u64
+    refs: u64
+    members: u64
+    ops: u64
+    args: u64
+    cmds: u64
+    meta: u64
+    pool: u64
+    ends: u64
+    text: u64
+}
+
+pub fn Table.open(move data: Vec<u8>) -> Table {
+    check_magic(data)
+    let at: [u64; 9] = [0u64; 9]
+    for i in 0..9 { at[i] = load(data, 5 + i * 2) }
+    let ends = load(data, 2)
+    let text = load(data, 3)
+    Table { data, shapes: at[0], refs: at[1], members: at[2], ops: at[3], args: at[4], cmds: at[6], meta: at[7], pool: at[8], ends, text }
+}
+
+/// A table of nothing, to stand where another was taken out.
+pub fn Table.none() -> Table { Table { data: [], shapes: 0, refs: 0, members: 0, ops: 0, args: 0, cmds: 0, meta: 0, pool: 0, ends: 0, text: 0 } }
+
+pub fn Table.op_count(t: Table) -> u64 { load(t.data, 4 + 3 * 2) }
+
+/// The strings of a list in the pool.
+pub fn Table.names_in(t: Table, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if at == 0 { return out }
+    for i in 0..t.node(at, 1) { out.push(t.str(t.node(t.node(at, 2 + i), 1))) }
+    out
+}
+
+priv fn check_magic(data: [u8]) { assert load(data, 0) == 0x53574142 }
+
+@inline
+priv fn load(data: [u8], word: u64) -> u64 { std.bytes.load_u32_le(data, word * 4).to_u64() }
+
+@inline
+pub fn Table.word(t: Table, at: u64) -> u64 { load(t.data, at) }
+
+priv fn Table.span(t: Table, sid: u64) -> (u64, u64) {
+    let from: u64 = if sid == 0 { 0 } else { t.word(t.ends + sid - 1) }
+    (t.text + from, t.text + t.word(t.ends + sid))
+}
+
+/// The string `sid`.
+pub fn Table.str(t: Table, sid: u64) -> str {
+    let (from, to) = t.span(sid)
+    std.text.from_utf8_lossy(t.data.view_range(from, to))
+}
+
+/// Whether the string `sid` is `s`.
+pub fn Table.is(t: Table, sid: u64, s: str) -> bool {
+    let (from, to) = t.span(sid)
+    let want: [u8] = s
+    to - from == want.len && t.data.view_range(from, to) == want
+}
+
+// Commands.
+pub const CMD: u64 = 7
+
+@derive(Copy)
+pub struct Cmd { pub name: u64, pub kind: u64, pub op: u64, pub args: u64, pub arg_count: u64, pub subs: u64, pub sub_count: u64 }
+
+pub fn Table.cmd(t: Table, i: u64) -> Cmd {
+    let at = t.cmds + i * CMD
+    Cmd { name: t.word(at), kind: t.word(at + 1), op: t.word(at + 2), args: t.word(at + 3), arg_count: t.word(at + 4), subs: t.word(at + 5), sub_count: t.word(at + 6) }
+}
+
+/// A row of the `meta` section.
+pub fn Table.meta_word(t: Table, i: u64) -> u64 { t.word(t.meta + i) }
+
+// Shapes.
+pub enum Kind { None, Structure, List, Map, Str, Integer, Long, Float, Double, Boolean, Timestamp, Blob }
+
+@derive(Copy)
+pub struct Shape {
+    pub name: u64
+    pub kind: u64
+    pub flags: u64
+    pub min_low: u64
+    pub min_high: u64
+    pub start: u64
+    pub count: u64
+    /// A list's or a map's key's ref, and of a structure the names it requires.
+    pub a: u64
+    /// A map's value's ref.
+    pub b: u64
+    pub payload: u64
+    pub choices: u64
+}
+
+pub const STRUCTURE: u64 = 1
+pub const LIST: u64 = 2
+pub const MAP: u64 = 3
+pub const STRING: u64 = 4
+pub const INTEGER: u64 = 5
+pub const LONG: u64 = 6
+pub const FLOAT: u64 = 7
+pub const DOUBLE: u64 = 8
+pub const BOOLEAN: u64 = 9
+pub const TIMESTAMP: u64 = 10
+pub const BLOB: u64 = 11
+
+pub const DOCUMENT: u64 = 1
+pub const UNION: u64 = 2
+pub const HAS_MIN: u64 = 8
+
+pub fn Table.shape(t: Table, i: u64) -> Shape {
+    let at = t.shapes + i * 12
+    Shape { name: t.word(at), kind: t.word(at + 1), flags: t.word(at + 2), min_low: t.word(at + 3), min_high: t.word(at + 4), start: t.word(at + 5), count: t.word(at + 6), a: t.word(at + 7), b: t.word(at + 8), payload: t.word(at + 9), choices: t.word(at + 10) }
+}
+
+/// A shape where it is used, and how it is written there.
+@derive(Copy)
+pub struct Ref {
+    pub shape: u64
+    pub name: u64
+    pub location: u64
+    pub time: u64
+    pub query_name: u64
+    pub flags: u64
+    pub ns_uri: u64
+    pub ns_prefix: u64
+    pub wrapper: u64
+    pub context: u64
+}
+
+pub const FLATTENED: u64 = 1
+pub const XML_ATTRIBUTE: u64 = 2
+pub const STREAMING: u64 = 4
+pub const JSON_VALUE: u64 = 8
+pub const HOST_LABEL: u64 = 16
+pub const IDEMPOTENCY: u64 = 32
+pub const EVENT_STREAM: u64 = 64
+pub const EVENT: u64 = 128
+pub const EVENT_PAYLOAD: u64 = 256
+pub const EVENT_HEADER: u64 = 512
+pub const HAS_NAME: u64 = 1024
+pub const HAS_QUERY_NAME: u64 = 2048
+
+pub const IN_URI: u64 = 1
+pub const IN_QUERY: u64 = 2
+pub const IN_HEADER: u64 = 3
+pub const IN_HEADERS: u64 = 4
+pub const IN_STATUS: u64 = 5
+
+pub fn Table.at_ref(t: Table, i: u64) -> Ref {
+    let at = t.refs + i * 10
+    Ref { shape: t.word(at), name: t.word(at + 1), location: t.word(at + 2), time: t.word(at + 3), query_name: t.word(at + 4), flags: t.word(at + 5), ns_uri: t.word(at + 6), ns_prefix: t.word(at + 7), wrapper: t.word(at + 8), context: t.word(at + 9) }
+}
+
+@derive(Copy)
+pub struct Member { pub name: u64, pub to: u64, pub required: bool }
+
+pub fn Table.member(t: Table, i: u64) -> Member {
+    let at = t.members + i * 3
+    Member { name: t.word(at), to: t.word(at + 1), required: t.word(at + 2) != 0 }
+}
+
+/// The member `name` of a structure.
+pub fn Table.member_named(t: Table, s: Shape, name: str) -> Option<Member> {
+    for i in s.start..s.start + s.count {
+        let m = t.member(i)
+        if t.is(m.name, name) { return .Some(m) }
+    }
+    .None
+}
+
+// Operations.
+@derive(Copy)
+pub struct Op {
+    pub cli_name: u64
+    pub name: u64
+    pub method: u64
+    pub uri: u64
+    /// Plus one.
+    pub input: u64
+    pub output: u64
+    pub flags: u64
+    pub auth: u64
+    pub host_prefix: u64
+    pub context: u64
+    pub paths: u64
+    pub more: u64
+    pub pages: u64
+    pub args: u64
+    pub arg_count: u64
+}
+
+pub const OP_DEPRECATED: u64 = 1
+pub const OP_STREAMS_IN: u64 = 2
+pub const OP_STREAMS_OUT: u64 = 4
+pub const OP_EVENTS_OUT: u64 = 8
+pub const OP_UNSIGNED: u64 = 16
+pub const OP_MD5: u64 = 32
+
+pub fn Table.op(t: Table, i: u64) -> Op {
+    let at = t.ops + i * 16
+    Op { cli_name: t.word(at), name: t.word(at + 1), method: t.word(at + 2), uri: t.word(at + 3), input: t.word(at + 4), output: t.word(at + 5), flags: t.word(at + 6), auth: t.word(at + 7), host_prefix: t.word(at + 8), context: t.word(at + 9), paths: t.word(at + 10), more: t.word(at + 11), pages: t.word(at + 12), args: t.word(at + 13), arg_count: t.word(at + 14) }
+}
+
+// Arguments.
+@derive(Copy)
+pub struct Arg {
+    pub name: u64
+    pub kind: u64
+    /// Plus one.
+    pub model: u64
+    pub serialized: u64
+    pub dest: u64
+    pub nargs: u64
+    pub action: u64
+    pub cast: u64
+    pub required: bool
+    pub fallback: u64
+    pub choices: u64
+    pub py_name: u64
+    pub extra: u64
+    pub option: u64
+}
+
+pub const PLAIN: u64 = 0
+pub const LISTED: u64 = 1
+pub const SWITCH: u64 = 2
+pub const CUSTOM: u64 = 3
+
+pub fn Table.arg(t: Table, i: u64) -> Arg {
+    let at = t.args + i * 14
+    Arg { name: t.word(at), kind: t.word(at + 1), model: t.word(at + 2), serialized: t.word(at + 3), dest: t.word(at + 4), nargs: t.word(at + 5), action: t.word(at + 6), cast: t.word(at + 7), required: t.word(at + 8) != 0, fallback: t.word(at + 9), choices: t.word(at + 10), py_name: t.word(at + 11), extra: t.word(at + 12), option: t.word(at + 13) }
+}
+
+/// The class of an argument that is made by hand in the reference.
+pub fn Table.is_class(t: Table, a: Arg, name: str) -> bool { a.kind >= 16 && t.is(a.kind - 16, name) }
+
+// The pool.
+/// The words of a node.
+pub fn Table.node(t: Table, at: u64, i: u64) -> u64 { t.word(t.pool + at + i) }
+
+/// A list of strings: how many it has.
+pub fn Table.names(t: Table, at: u64) -> Vec<str> {
+    if at == 0 { return [] }
+    let out: Vec<str> = []
+    for i in 0..t.node(at, 0) { out.push(t.str(t.node(at, 1 + i))) }
+    out
+}
+
+/// A value of the pool.
+pub fn Table.value(t: Table, at: u64) -> V {
+    match t.node(at, 0) {
+        0 => .Str(t.str(t.node(at, 1)))
+        2 => .Bool(t.node(at, 1) != 0)
+        3 => .Num("${t.node(at, 1).to_u32().to_i32()}")
+        6 => {
+            let out: Vec<V> = []
+            for i in 0..t.node(at, 1) { out.push(t.value(t.node(at, 2 + i))) }
+            .List(out)
+        }
+        7 => {
+            let out = Dict.new()
+            for i in 0..t.node(at, 1) { out.push(t.str(t.node(at, 2 + i * 2)), t.value(t.node(at, 3 + i * 2))) }
+            .Map(out)
+        }
+        // A default that says the option wasn't there.
+        9 => .File("")
+        _ => .Null
+    }
+}
+
+/// The value `key` of an object of the pool: 0 when it has none.
+pub fn Table.field(t: Table, at: u64, key: str) -> u64 {
+    if at == 0 { return 0 }
+    for i in 0..t.node(at, 1) { if t.is(t.node(at, 2 + i * 2), key) { return t.node(at, 3 + i * 2) } }
+    0
+}
+
+/// A string of an object of the pool.
+pub fn Table.field_str(t: Table, at: u64, key: str) -> str {
+    let v = t.field(at, key)
+    if v == 0 || t.node(v, 0) != 0 { "" } else { t.str(t.node(v, 1)) }
+}
+
+pub fn Table.field_is(t: Table, at: u64, key: str) -> bool {
+    let v = t.field(at, key)
+    v != 0 && t.node(v, 0) == 2 && t.node(v, 1) != 0
+}

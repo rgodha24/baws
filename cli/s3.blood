@@ -1,0 +1,153 @@
+/// `aws s3`: listing, buckets, websites and signed links. Transfers are in `transfer.blood`.
+namespace aws
+
+/// Why something was not done, as the exception of the reference says it.
+pub struct Broke {
+    pub message: str
+    /// Whether all of what was asked went out before the answer came.
+    pub sent: bool = false
+    /// How many bytes had been moved by then.
+    pub moved: u64 = 0
+}
+
+/// What a [[Stop]] says without the advice a whole command ends with.
+pub fn bare_reason(s: str) -> str {
+    let text = s.clone()
+    if text.starts_with("\n") { text = "${text[1..]}" }
+    if text.ends_with("\n") { text = "${text[..text.len() - 1]}" }
+    for known in ["Unable to locate credentials", "You must specify a region."] { if text.starts_with(known) { return known.clone() } }
+    text
+}
+
+/// Calls an operation of S3, or says why not.
+pub fn Client.call(mut c: Client, name: str, params: Dict) -> V needs { Work } fails { Broke } {
+    let op = c.op_named(name)
+    let r = try { c.ask(op, .Map(params.clone()), .None)? } catch { Stop { text, .. } => fail Broke { message: bare_reason(text) } }
+    match move r { .Ok(v) => v, .Err(f) => fail Broke { message: f.line(name), sent: !c.refused } }
+}
+
+/// [[Client.call]] for a command that ends when it fails.
+priv fn Client.need(mut c: Client, name: str, params: Dict) -> V needs { World } fails { Stop } { c.must(c.op_named(name), .Map(params.clone()), .None)? }
+
+/// `YYYY-MM-DD HH:MM:SS` of the clock here.
+priv fn local_time(v: V) -> str needs { std.sys.Clock } {
+    let .Some(w) = when_of(v) else { return "" }
+    let here = when_epoch(w.epoch().to_f64()) ?? w
+    let text = here.iso()
+    "${text[..10]} ${text[11..19]}"
+}
+
+priv struct Sums { size: u64 = 0, count: u64 = 0, empty: bool = false, first: bool = true }
+
+priv fn show_page(page: V, human: bool, whole: bool, mut sums: Sums) needs { std.sys.Clock, std.sys.Stdio } {
+    let folders: Vec<V> = match page.copy_of("CommonPrefixes") { .List(l) => l.clone(), _ => [] }
+    let objects: Vec<V> = match page.copy_of("Contents") { .List(l) => l.clone(), _ => [] }
+    if folders.len() == 0 && objects.len() == 0 { sums.empty = true; return }
+    let out: str = ""
+    for f in folders { let parts = f.str_of("Prefix").split("/"); out.push("${left_pad("PRE", 30)} ${if parts.len() > 1 { parts[parts.len() - 2].clone() } else { "" }}/\n") }
+    for o in objects {
+        let size = std.num.parse_u64(o.str_of("Size")) ?? 0
+        sums.size += size
+        sums.count += 1
+        let key = o.str_of("Key")
+        let from: u64 = if whole { 0 } else { key.len() - split_last(key).len() }
+        out.push("${local_time(o.copy_of("LastModified"))} ${left_pad(if human { human_size(size.to_f64()) } else { "$size" }, 10)} ${key[from..]}\n")
+    }
+    print(out)
+    sums.first = false
+}
+
+pub fn s3_ls(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let (bucket, key) = find_bucket_key(without_s3(a.text("paths") ?? "s3://"))?
+    let human = a.is("human_readable")
+    let params = Dict.new()
+    let paging = Dict.new()
+    if a.text("page_size") is .Some(n) { paging.push("PageSize", .Num(n.clone())) }
+    let sums = Sums {}
+    if bucket == "" {
+        if a.is("bucket_name_prefix") { params.push("Prefix", a.values.copy_of("bucket_name_prefix")) }
+        if a.is("bucket_region") { params.push("BucketRegion", a.values.copy_of("bucket_region")) }
+        let op = c.op_named("ListBuckets")
+        let w = Walk.open(move c, op, params, paging)?
+        while w.next()? is .Some(page) {
+            if page.copy_of("Buckets") is .List(l) { for b in l { print("${local_time(b.copy_of("CreationDate"))} ${b.str_of("Name")}\n") } }
+        }
+    } else {
+        params.push("Bucket", text_of(bucket))
+        params.push("Prefix", text_of(key))
+        if !a.is("dir_op") { params.push("Delimiter", .Str("/")) }
+        if a.text("request_payer") is .Some(p) { params.push("RequestPayer", text_of(p)) }
+        let op = c.op_named("ListObjectsV2")
+        let w = Walk.open(move c, op, params, paging)?
+        while w.next()? is .Some(page) { show_page(page, human, a.is("dir_op"), mut sums) }
+    }
+    if a.is("summarize") {
+        print("\nTotal Objects: ${sums.count}\n")
+        print("   Total Size: ${if human { human_size(sums.size.to_f64()) } else { "${sums.size}" }}\n")
+    }
+    if key != "" && sums.empty && sums.first { 1 } else { 0 }
+}
+
+priv fn first_path(a: Asks) -> str { match a.values.copy_of("paths") { .List(l) => if l.len() > 0 { py_str(l[0]) } else { "" }, .Null => a.text("path") ?? "", v => py_str(v) } }
+
+pub fn s3_website(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let bucket = without_s3(first_path(a))
+    if bucket.ends_with("/") { bucket = "${bucket[..bucket.len() - 1]}" }
+    block_unsupported(bucket)?
+    let conf = Dict.new()
+    if a.text("index_document") is .Some(t) { let d = Dict.new(); d.push("Suffix", text_of(t)); conf.push("IndexDocument", .Map(d)) }
+    if a.text("error_document") is .Some(t) { let d = Dict.new(); d.push("Key", text_of(t)); conf.push("ErrorDocument", .Map(d)) }
+    let params = Dict.new()
+    params.push("Bucket", .Str(bucket))
+    params.push("WebsiteConfiguration", .Map(conf))
+    let _ = c.need("PutBucketWebsite", params)?
+    0
+}
+
+pub fn s3_presign(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let (bucket, key) = find_bucket_key(without_s3(first_path(a)))?
+    let params = Dict.new()
+    params.push("Bucket", .Str(bucket))
+    params.push("Key", .Str(key))
+    print("${c.presign_call("GetObject", .Map(params), [], a.text("expires_in") ?? "3600")?}\n")
+    0
+}
+
+pub fn s3_mb(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let path = first_path(a)
+    if !is_s3(path) { fail bad_params("<S3Uri>\nError: Invalid argument type") }
+    let (bucket, _) = find_bucket_key(without_s3(path))?
+    if bucket.ends_with("--x-s3") { fail bad_params("Cannot use mb command with a directory bucket.") }
+    let params = Dict.new()
+    params.push("Bucket", text_of(bucket))
+    let place = c.own.clone() ?? "aws-global"
+    if place != "us-east-1" { let d = Dict.new(); d.push("LocationConstraint", .Str(place)); params.push("CreateBucketConfiguration", .Map(d)) }
+    match try c.call("CreateBucket", params) {
+        .Ok(_) => { print("make_bucket: $bucket\n"); 0 }
+        .Err(e) => { warn("make_bucket failed: $path ${e.message}\n"); 1 }
+    }
+}
+
+pub fn s3_rb(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let path = first_path(a)
+    if !is_s3(path) { fail bad_params("<S3Uri>\nError: Invalid argument type") }
+    let (bucket, key) = find_bucket_key(without_s3(path))?
+    if key != "" { fail bad_params("Please specify a valid bucket name only. E.g. s3://$bucket") }
+    if a.is("force") {
+        let own = Dict.new()
+        own.push("paths", .List([text_of(path)]))
+        own.push("dir_op", .Bool(true))
+        if s3_transfer(root, service, Asks { values: own, command: "s3 rm" }, top)? != 0 { fail general("remove_bucket failed: Unable to delete all objects in the bucket, bucket will not be deleted.") }
+    }
+    let params = Dict.new()
+    params.push("Bucket", text_of(bucket))
+    match try c.call("DeleteBucket", params) {
+        .Ok(_) => { print("remove_bucket: $bucket\n"); 0 }
+        .Err(e) => { warn("remove_bucket failed: $path ${e.message}\n"); 1 }
+    }
+}

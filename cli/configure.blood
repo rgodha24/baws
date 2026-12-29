@@ -1,0 +1,327 @@
+/// `aws configure`: reading and writing the config files.
+namespace aws
+
+priv const UNSET: str = "<not set>"
+
+priv fn masked(v: str) -> str {
+    let n = char_count(v)
+    let at: u64 = 0
+    // The last four characters, however many bytes they are.
+    let skip = if n > 4 { n - 4 } else { 0 }
+    while skip > 0 { at += 1; while at < v.len() && v.byte(at) & 0xc0 == 0x80 { at += 1 }; skip -= 1 }
+    "****************${v[at..]}"
+}
+
+/// `full_config['profiles']` in its order: the config file's, then what only the credentials file has.
+pub fn Session.profile_names(s: Session) -> Vec<str> { s.profiles.keys.clone() }
+
+pub fn quoted_section(kind: str, name: str) -> str { if name.contains(" ") || name.contains("\t") { "$kind '${name.replace("'", "'\"'\"'")}'" } else { "$kind $name" } }
+
+pub fn section_of(profile: str) -> str { if profile == "default" { "default" } else { quoted_section("profile", profile) } }
+
+pub fn file_error(kind: std.sys.IoKind, path: str) -> Stop { general("${os_error(kind)}: ${py_repr(path)}") }
+
+// Writing. Lines keep their ends, and what isn't changed stays as it was.
+
+/// Where an option of a line starts and ends, and whether there is one: `OPTION_REGEX`.
+priv fn option_of(line: str) -> Option<(u64, u64)> {
+    let from: u64 = 0
+    while from < line.len() && (line.byte(from) == ':' || line.byte(from) == '=') { from += 1 }
+    let to = from
+    while to < line.len() && line.byte(to) != ':' && line.byte(to) != '=' { to += 1 }
+    if from == to || to == line.len() { .None } else { .Some((from, to)) }
+}
+
+/// The `[section]` a line starts with, with the space before it: `SECTION_REGEX`.
+priv fn header_of(line: str) -> Option<str> {
+    let at: u64 = 0
+    while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t' || line.byte(at) == '\n') { at += 1 }
+    if at >= line.len() || line.byte(at) != '[' { return .None }
+    let end = line.find_from("]", at) ?? line.len()
+    if end == line.len() || end == at + 1 { .None } else { .Some("${line[..end + 1]}") }
+}
+
+priv fn new_lines(values: Dict, indent: str) -> str {
+    let out: str = ""
+    for i in 0..values.len() {
+        match values.values[i] {
+            .Map(d) => { out.push("$indent${values.keys[i]} =\n"); for j in 0..d.len() { out.push("$indent    ${d.keys[j]} = ${py_str(d.values[j])}\n") } }
+            v => out.push("$indent${values.keys[i]} = ${py_str(v)}\n")
+        }
+    }
+    out
+}
+
+priv fn insert_at(mut lines: Vec<str>, at: u64, text: str) {
+    let out: Vec<str> = []
+    let k = std.num.min(at, lines.len())
+    for i in 0..k { out.push(lines[i].clone()) }
+    out.push(text.clone())
+    for i in k..lines.len() { out.push(lines[i].clone()) }
+    lines = move out
+}
+
+priv fn indent_of(line: str, span: (u64, u64)) -> u64 { let n: u64 = 0; while span.0 + n < span.1 && (line.byte(span.0 + n) == ' ' || line.byte(span.0 + n) == '\t') { n += 1 }; n }
+
+/// The options below an option.
+priv fn update_below(mut lines: Vec<str>, start: u64, given: Dict, own_indent: u64) fails { Stop } {
+    let values = given.clone()
+    let unbound = "cannot access local variable 'current_indent' where it is not associated with a value"
+    let now: Option<u64> = .None
+    let i = start + 1
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if option_of(line) is .Some(span) {
+            let deep = indent_of(line, span)
+            now = .Some(deep)
+            let key = "${line[span.0..span.1].trim()}"
+            if values.has(key) {
+                let pad: str = ""
+                for _ in 0..deep { pad.push(" ") }
+                lines[i] = "$pad$key = ${py_str(values.copy_of(key))}\n"
+                let _ = values.take(key)
+            }
+        }
+        let .Some(deep) = now else { fail general(unbound) }
+        if deep == own_indent || header_of(line).is_some() { insert_at(mut lines, i, new_lines(values, "    ")); return }
+        i += 1
+    }
+    let .Some(deep) = now else { fail general(unbound) }
+    if deep != own_indent { insert_at(mut lines, i, new_lines(values, "    ")) }
+}
+
+/// Changes the section, or says that it isn't there.
+priv fn update_section(mut lines: Vec<str>, section: str, given: Dict) -> bool fails { Stop } {
+    let cut = section.find(" ") ?? section.len()
+    let start = lines.len()
+    for i in 0..lines.len() {
+        let bare = lines[i].trim()
+        if bare.starts_with("#") || bare.starts_with(";") { continue }
+        if header_of(lines[i]) is .Some(h) {
+            if h == "[$section]" || cut < section.len() && h == "[${section[..cut]} \"${section[cut + 1..]}\"]" { start = i; break }
+        }
+    }
+    if start == lines.len() { return false }
+    let values = given.clone()
+    let last = start
+    let j = start + 1
+    while j < lines.len() {
+        let line = lines[j].clone()
+        if header_of(line).is_some() { insert_at(mut lines, last + 1, new_lines(values, "")); return true }
+        if option_of(line) is .Some(span) {
+            last = j
+            let key = "${line[span.0..span.1].trim()}"
+            match values.copy_of(key) {
+                .Null => {}
+                .Map(d) => { update_below(mut lines, j, d, indent_of(line, span))?; return true }
+                v => { lines[j] = "$key = ${py_str(v)}\n"; let _ = values.take(key) }
+            }
+        }
+        j += 1
+    }
+    if values.len() > 0 {
+        if !lines[lines.len() - 1].ends_with("\n") { lines.push("\n") }
+        insert_at(mut lines, last + 2, new_lines(values, ""))
+    }
+    true
+}
+
+/// `ConfigFileWriter.update_config`.
+pub fn update_config(path: str, section: str, values: Dict) needs { std.sys.Fs } fails { Stop } {
+    let text: str = ""
+    if is_file(path) {
+        let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail file_error(kind, path) }
+        text = std.text.from_utf8_lossy(data).replace("\r\n", "\n").replace("\r", "\n")
+        let lines: Vec<str> = []
+        let at: u64 = 0
+        while at < text.len() { let end = text.find_from("\n", at) ?? text.len() - 1; lines.push("${text[at..end + 1]}"); at = end + 1 }
+        if update_section(mut lines, section, values)? {
+            let all = std.text.join(lines, "")
+            write_plain(path, std.bytes.of_str(all))?
+            return
+        }
+        text = std.text.from_utf8_lossy(data)
+    } else {
+        let dir = "${path[..path.rfind("/") ?? 0]}"
+        if dir != "" && !(std.sys.Fs.exists(dir) ?? false) { try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail file_error(kind, dir) } }
+        try { write_private(path, "")? } catch { std.sys.IoError { kind, .. } => fail file_error(kind, path) }
+    }
+    if text != "" && !text.ends_with("\n") { text.push("\n") }
+    write_plain(path, std.bytes.of_str("$text[$section]\n${new_lines(values, "")}"))?
+}
+
+priv fn typed(prompt: str, now: Option<str>, hidden: bool) -> Option<str> needs { std.sys.Stdio } fails { Stop } {
+    let shown = match now { .Some(v) => if hidden { masked(v) } else { v.clone() }, .None => "None" }
+    print("$prompt [$shown]: ")
+    let .Some(line) = read_line() else { fail general("EOF when reading a line") }
+    if line == "" { .None } else { .Some(line.clone()) }
+}
+
+pub fn configure(top: Top) -> u8 needs { World } fails { Stop } {
+    if top.s.broken is .Some(why) { fail general(why) }
+    if top.s.credentials_broken is .Some(why) { fail general(why) }
+    let own = top.s.profiles.copy_of(top.s.profile_name())
+    let keys = Dict.new()
+    let rest = Dict.new()
+    for q in [("aws_access_key_id", "AWS Access Key ID"), ("aws_secret_access_key", "AWS Secret Access Key"), ("region", "Default region name"), ("output", "Default output format")] {
+        let now: Option<str> = match own.copy_of(q.0) { .Null => .None, v => .Some(py_str(v)) }
+        let hidden = q.0.starts_with("aws_")
+        if typed(q.1, now, hidden)? is .Some(v) { if now is .Some(old) && old == v { continue }; if hidden { keys.push(q.0, text_of(v)) } else { rest.push(q.0, text_of(v)) } }
+    }
+    let profile = top.s.profile.clone() ?? top.s.asked_profile() ?? "default"
+    if keys.len() > 0 { update_config(expand_user(credentials_path()), profile, keys)? }
+    if keys.len() + rest.len() > 0 { update_config(expand_user(config_path()), section_of(profile), rest)? }
+    0
+}
+
+priv fn row(name: str, value: str, kind: str, place: str) needs { std.sys.Stdio } { print("${left_pad(name, 10)} ${left_pad(value, 24)} ${left_pad(kind, 16)}    $place\n") }
+
+/// `s.rjust(width)`.
+pub fn left_pad(s: str, width: u64) -> str {
+    let n = char_count(s)
+    let out: str = ""
+    while n < width { out.push(" "); n += 1 }
+    out.push(s)
+    out
+}
+
+pub fn configure_list(top: Top) -> u8 needs { World } fails { Stop } {
+    row("Name", "Value", "Type", "Location")
+    row("----", "-----", "----", "--------")
+    if top.values.copy_of("profile") is .Str(p) { row("profile", p, "manual", "--profile") }
+    else if top.s.asked_profile() is .Some(p) { row("profile", p, "env", "['AWS_PROFILE', 'AWS_DEFAULT_PROFILE']") }
+    else { row("profile", UNSET, "None", "None") }
+    let _ = top.s.scoped()?
+    let l = find_lender(top.s, top.g)?
+    match l.borrow(top.s, top.g)? {
+        .Some(k) => { row("access_key", masked(k.id), l.method(), ""); row("secret_key", masked(k.secret), l.method(), "") }
+        .None => { row("access_key", UNSET, "None", "None"); row("secret_key", UNSET, "None", "None") }
+    }
+    if Vars.var("AWS_REGION") is .Some(r) { row("region", r, "env", "['AWS_REGION', 'AWS_DEFAULT_REGION']"); return 0 }
+    if Vars.var("AWS_DEFAULT_REGION") is .Some(r) { row("region", r, "env", "['AWS_REGION', 'AWS_DEFAULT_REGION']"); return 0 }
+    if top.s.setting("", "region")? is .Some(r) { row("region", r, "config-file", config_path()); return 0 }
+    match top.s.region_or_own()? { .Some(r) => row("region", r, "imds", ""), .None => row("region", UNSET, "None", "None") }
+    0
+}
+
+pub fn configure_get(a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let name = a.text("varname") ?? ""
+    let v: V = .Null
+    if !name.contains(".") { v = top.s.scoped()?.copy_of(name) }
+    else {
+        if top.s.broken is .Some(why) { fail general(why) }
+        let parts = name.split(".")
+        if parts.len() == 2 && "plugins".contains(parts[0]) {
+            v = top.s.others.copy_of(parts[0]).copy_of(parts[1])
+            if v.is_null() { v = top.s.profiles.copy_of(parts[0]).copy_of(parts[1]) }
+        } else {
+            let at: u64 = 0
+            let profile = top.s.profile_name()
+            if parts[0] == "profile" { if parts.len() < 3 { fail general("list index out of range") }; profile = parts[1].clone(); at = 2 }
+            else if parts[0] == "default" || top.s.profiles.has(parts[0]) { profile = parts[0].clone(); at = 1 }
+            v = top.s.profiles.copy_of(profile).copy_of(parts[at])
+            if parts.len() == at + 2 { v = v.copy_of(parts[at + 1]) }
+        }
+    }
+    match v {
+        .Str(s) => { print("$s\n"); 0 }
+        .Map(_) => { warn("varname ($name) must reference a value, not a section or sub-section."); 1 }
+        _ => 1
+    }
+}
+
+pub fn configure_set(a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let name = a.text("varname") ?? ""
+    let v: V = text_of(a.text("value") ?? "")
+    let profile: str = "default"
+    let asked_for = top.s.asked_profile()
+    let below = Dict.new()
+    if !name.contains(".") { if asked_for is .Some(p) { profile = p.clone() } }
+    else {
+        let parts = name.split(".")
+        if parts[0] == "default" || parts[0] == "profile" {
+            let at: u64 = 1
+            if parts[0] == "profile" { profile = parts[1].clone(); at = 2 }
+            if at >= parts.len() { fail general("list index out of range") }
+            name = parts[at].clone()
+            if parts.len() == at + 2 { below.push(parts[at + 1], v.clone()) }
+        } else if !"plugins".contains(parts[0]) {
+            if asked_for is .Some(p) { profile = p.clone() }
+            name = parts[0].clone()
+            if parts.len() == 2 { below.push(parts[1], v.clone()) }
+        } else if parts.len() == 2 { profile = parts[0].clone(); name = parts[1].clone() }
+    }
+    if below.len() > 0 { v = .Map(below) }
+    let values = Dict.new()
+    values.push(name, move v)
+    if name == "aws_access_key_id" || name == "aws_secret_access_key" || name == "aws_session_token" { update_config(expand_user(credentials_path()), profile, values)? }
+    else { update_config(expand_user(config_path()), if "plugins".contains(profile) { profile.clone() } else { section_of(profile) }, values)? }
+    0
+}
+
+pub fn configure_import(a: Asks) -> u8 needs { World } fails { Stop } {
+    let text = a.text("csv") ?? ""
+    if text.trim() == "" { fail general("Provided CSV contains no contents") }
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if lines[lines.len() - 1] == "" { let _ = lines.pop() ?? "" }
+    let heads: Vec<str> = []
+    for h in lines[0].split(",") { heads.push(std.text.lower(if h.starts_with("\u{feff}") { "${h[3..]}" } else { h.clone() }).trim()) }
+    let names: [str; 3] = ["User Name", "Access Key ID", "Secret Access key"]
+    let places: Vec<u64> = []
+    for n in names { match index_of(heads, std.text.lower(n)) { .Some(i) => places.push(i), .None => fail general("Expected header \"$n\" not found") } }
+    let rows: Vec<Vec<str>> = []
+    for i in 1..lines.len() {
+        let cols = lines[i].split(",")
+        let own: Vec<str> = []
+        let bad = false
+        for k in 0..3u64 {
+            let v: str = if places[k] < cols.len() { cols[places[k]].trim() } else { "" }
+            if v == "" { if a.is("skip_invalid") { bad = true; break }; fail general("Failed to parse entry #$i: Row missing value for header \"${names[k]}\"") }
+            own.push(v)
+        }
+        if !bad { rows.push(own) }
+    }
+    let path = expand_user(credentials_path())
+    for r in rows {
+        let d = Dict.new()
+        d.push("aws_access_key_id", text_of(r[1]))
+        d.push("aws_secret_access_key", text_of(r[2]))
+        update_config(path, "${a.text("profile_prefix") ?? ""}${r[0]}", d)?
+    }
+    print("Successfully imported ${rows.len()} profile(s)\n")
+    0
+}
+
+pub const CHAIN: str = "_AWS_CLI_PROFILE_CHAIN"
+
+pub fn export_credentials(a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let profile = top.s.profile_name()
+    let chain = Vars.var(CHAIN) ?? ""
+    let seen: Vec<str> = if chain == "" { [] } else { chain.split(",") }
+    if seen.len() >= 4 { fail bad_config("Maximum recursive credential process resolution reached (4).\nProfiles seen: ${std.text.join(seen, " -> ")}") }
+    let again = seen.contains(profile)
+    seen.push(profile)
+    if again { fail bad_config("Credential process resolution detected an infinite loop, profile cycle: ${std.text.join(seen, " -> ")}\n") }
+    let g = Globals { times: top.g.times.clone(), chain: std.text.join(seen, ",") }
+    let l = try { let _ = top.s.scoped()?; find_lender(top.s, g)? } catch { Stop { text, .. } => fail bad_config("Unable to retrieve credentials: ${text.trim()}\n") }
+    let .Some(k) = l.borrow(top.s, g)? else { fail bad_config("Unable to retrieve credentials: no credentials found") }
+    let ends: Option<str> = match k.expires { .Some(t) => match when_of(text_of(t)) { .Some(w) => .Some(w.iso()), .None => .None }, .None => .None }
+    let format = a.text("format") ?? "process"
+    if format == "process" {
+        let d = Dict.new()
+        d.push("Version", .Num("1"))
+        d.push("AccessKeyId", text_of(k.id))
+        d.push("SecretAccessKey", text_of(k.secret))
+        if k.token is .Some(t) { d.push("SessionToken", text_of(t)) }
+        if ends is .Some(e) { d.push("Expiration", text_of(e)) }
+        print("${json_text(.Map(d), Style { indent: 2 })}\n")
+        return 0
+    }
+    let vars: Vec<(str, str)> = [("AWS_ACCESS_KEY_ID", k.id.clone()), ("AWS_SECRET_ACCESS_KEY", k.secret.clone())]
+    if k.token is .Some(t) { vars.push(("AWS_SESSION_TOKEN", t.clone())) }
+    if ends is .Some(e) { vars.push(("AWS_CREDENTIAL_EXPIRATION", e.clone())) }
+    for v in vars {
+        print(match format { "env" => "export ${v.0}=${v.1}\n", "env-no-export" => "${v.0}=${v.1}\n", "powershell" => "$$Env:${v.0}=\"${v.1}\"\n", _ => "set ${v.0}=${v.1}\n" })
+    }
+    0
+}

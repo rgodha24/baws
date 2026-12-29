@@ -1,0 +1,238 @@
+/// Reads the YAML that programs write: blocks, lists, quotes and simple flow. All else is refused, not guessed at.
+namespace aws
+
+pub struct BadYaml { pub line: u64, pub what: str }
+
+priv struct Row { indent: u64, text: str, line: u64 }
+
+priv struct Rows { rows: Vec<Row>, at: u64 = 0 }
+
+/// The one document of `text`; `Null` when there is nothing in it.
+pub fn parse_yaml(text: str) -> V fails { BadYaml } {
+    let all = Rows { rows: [] }
+    let n: u64 = 0
+    let source = text.clone()
+    for l in source.split("\n") {
+        n += 1
+        let own = if l.ends_with("\r") { "${l[..l.len() - 1]}" } else { "$l" }
+        let indent: u64 = 0
+        while indent < own.len() && own.byte(indent) == ' ' { indent += 1 }
+        let rest = "${own[indent..]}"
+        while rest.ends_with(" ") { rest = "${rest[..rest.len() - 1]}" }
+        if rest == "" || rest.starts_with("#") { continue }
+        if rest.contains("\t") { fail BadYaml { line: n, what: "a tab" } }
+        if indent == 0 && (rest == "---" || rest.starts_with("--- ") || rest == "..." || rest.starts_with("%")) {
+            if rest == "---" && all.rows.len() == 0 { continue }
+            fail BadYaml { line: n, what: "a second document or a directive" }
+        }
+        all.rows.push(Row { indent, text: move rest, line: n })
+    }
+    if all.rows.len() == 0 { return .Null }
+    let v = all.node(all.rows[0].indent)?
+    if all.at < all.rows.len() { fail all.bad("an indentation that fits nothing") }
+    v
+}
+
+priv fn Rows.bad(r: Rows, what: str) -> BadYaml { BadYaml { line: r.rows[std.num.min(r.at, r.rows.len() - 1)].line, what: what.clone() } }
+
+priv fn is_item(s: str) -> bool { s == "-" || s.starts_with("- ") }
+
+/// What is at the current row, whose lines begin at `indent`.
+priv fn Rows.node(mut r: Rows, indent: u64) -> V fails { BadYaml } {
+    if is_item(r.rows[r.at].text) { return r.items(indent)? }
+    if key_end(r.rows[r.at].text) is .Some(_) { return r.pairs(indent)? }
+    let text = r.rows[r.at].text.clone()
+    let v = r.value(text)?
+    r.at += 1
+    v
+}
+
+priv fn Rows.items(mut r: Rows, indent: u64) -> V fails { BadYaml } {
+    let out: Vec<V> = []
+    while r.at < r.rows.len() && r.rows[r.at].indent == indent && is_item(r.rows[r.at].text) {
+        let text = r.rows[r.at].text.clone()
+        let skip: u64 = 1
+        while skip < text.len() && text.byte(skip) == ' ' { skip += 1 }
+        if skip >= text.len() || text.byte(skip) == '#' {
+            r.at += 1
+            out.push(if r.at < r.rows.len() && r.rows[r.at].indent > indent { let next = r.rows[r.at].indent; r.node(next)? } else { V.Null })
+            continue
+        }
+        // What follows the dash is a row of its own, further in.
+        r.rows[r.at].indent = indent + skip
+        r.rows[r.at].text = "${text[skip..]}"
+        out.push(r.node(indent + skip)?)
+    }
+    if r.at < r.rows.len() && r.rows[r.at].indent > indent { fail r.bad("an indentation that fits nothing") }
+    .List(out)
+}
+
+priv fn Rows.pairs(mut r: Rows, indent: u64) -> V fails { BadYaml } {
+    let out = Dict.new()
+    while r.at < r.rows.len() && r.rows[r.at].indent == indent {
+        let text = r.rows[r.at].text.clone()
+        if is_item(text) { break }
+        let end = key_end(text) ?? fail r.bad("a line without a key")
+        let .Str(key) = r.value("${text[..end]}")? else { fail r.bad("a key that is not text") }
+        if out.has(key) { fail r.bad("the key \"$key\" twice") }
+        let rest = "${text[end + 1..]}"
+        while rest.starts_with(" ") { rest = "${rest[1..]}" }
+        if rest != "" && !rest.starts_with("#") { let v = r.value(rest)?; r.at += 1; out.push(key, v); continue }
+        r.at += 1
+        if r.at >= r.rows.len() { out.push(key, .Null); break }
+        let next = r.rows[r.at].indent
+        // A list may begin where its key does.
+        let v: V = if next > indent { r.node(next)? } else if next == indent && is_item(r.rows[r.at].text) { r.items(indent)? } else { .Null }
+        out.push(key, v)
+    }
+    if r.at < r.rows.len() && r.rows[r.at].indent > indent { fail r.bad("a value over several lines") }
+    .Map(out)
+}
+
+/// Where the `:` after a key is.
+priv fn key_end(s: str) -> Option<u64> {
+    let i: u64 = 0
+    if s.starts_with("\"") || s.starts_with("'") {
+        i = quote_end(s, 0) ?? return .None
+        while i < s.len() && s.byte(i) == ' ' { i += 1 }
+        return if i < s.len() && s.byte(i) == ':' && (i + 1 == s.len() || s.byte(i + 1) == ' ') { .Some(i) } else { .None }
+    }
+    if s.starts_with("[") || s.starts_with("{") { return .None }
+    while i < s.len() {
+        if s.byte(i) == '#' && i > 0 && s.byte(i - 1) == ' ' { return .None }
+        if s.byte(i) == ':' && (i + 1 == s.len() || s.byte(i + 1) == ' ') { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// What is after the quoted text that begins at `at`.
+priv fn quote_end(s: str, at: u64) -> Option<u64> {
+    let mark = s.byte(at)
+    let i = at + 1
+    while i < s.len() {
+        if s.byte(i) == mark {
+            if mark == '\'' && i + 1 < s.len() && s.byte(i + 1) == mark { i += 2; continue }
+            return .Some(i + 1)
+        }
+        i += if mark == '"' && s.byte(i) == '\\' { 2 } else { 1 }
+    }
+    .None
+}
+
+/// A value that is all on one line.
+priv fn Rows.value(r: Rows, text: str) -> V fails { BadYaml } {
+    let (v, end) = r.flow(text, 0, false)?
+    let rest = "${text[end..]}"
+    let blank = rest.starts_with(" ")
+    while rest.starts_with(" ") { rest = "${rest[1..]}" }
+    if rest != "" && !(blank && rest.starts_with("#")) { fail r.bad("something after a value") }
+    v
+}
+
+priv fn past_blanks(s: str, from: u64) -> u64 { let i = from; while i < s.len() && s.byte(i) == ' ' { i += 1 }; i }
+
+/// The value at `at`, and where it ends; `inside` a list or a map of flow style.
+priv fn Rows.flow(r: Rows, s: str, at: u64, inside: bool) -> (V, u64) fails { BadYaml } {
+    if at >= s.len() { return (.Null, at) }
+    match s.byte(at) {
+        '"' | '\'' => {
+            let end = quote_end(s, at) ?? fail r.bad("quoted text over several lines")
+            let own = "${s[at + 1..end - 1]}"
+            return (.Str(if s.byte(at) == '\'' { own.replace("''", "'") } else { r.escapes(own)? }), end)
+        }
+        '[' => {
+            let out: Vec<V> = []
+            let i = past_blanks(s, at + 1)
+            loop {
+                if i >= s.len() { fail r.bad("a list over several lines") }
+                if s.byte(i) == ']' { return (.List(out), i + 1) }
+                let (v, end) = r.flow(s, i, true)?
+                if end == i { fail r.bad("an empty place in a list") }
+                out.push(v)
+                i = past_blanks(s, end)
+                if i < s.len() && s.byte(i) == ',' { i = past_blanks(s, i + 1) } else if i >= s.len() || s.byte(i) != ']' { fail r.bad("a list that isn't simple") }
+            }
+        }
+        '{' => {
+            let out = Dict.new()
+            let i = past_blanks(s, at + 1)
+            loop {
+                if i >= s.len() { fail r.bad("a map over several lines") }
+                if s.byte(i) == '}' { return (.Map(out), i + 1) }
+                let (k, end) = r.flow(s, i, true)?
+                let .Str(key) = k else { fail r.bad("a key that is not text") }
+                i = past_blanks(s, end)
+                if i >= s.len() || s.byte(i) != ':' || out.has(key) { fail r.bad("a map that isn't simple") }
+                let (v, after) = r.flow(s, past_blanks(s, i + 1), true)?
+                out.push(key, v)
+                i = past_blanks(s, after)
+                if i < s.len() && s.byte(i) == ',' { i = past_blanks(s, i + 1) } else if i >= s.len() || s.byte(i) != '}' { fail r.bad("a map that isn't simple") }
+            }
+        }
+        '&' | '*' | '!' | '|' | '>' | '%' | '@' | '`' => fail r.bad("an anchor, a tag or a block of text")
+        '?' | '-' | ':' => if at + 1 >= s.len() || s.byte(at + 1) == ' ' { fail r.bad("a mark that stands alone") }
+        _ => {}
+    }
+    let end = at
+    while end < s.len() {
+        let b = s.byte(end)
+        let last = end + 1 == s.len()
+        if b == '#' && end > at && s.byte(end - 1) == ' ' { break }
+        if b == ':' && (last || s.byte(end + 1) == ' ' || inside && (s.byte(end + 1) == ',' || s.byte(end + 1) == ']' || s.byte(end + 1) == '}')) { if inside { break }; fail r.bad("a \": \" in a value") }
+        if inside && (b == ',' || b == '[' || b == ']' || b == '{' || b == '}') { break }
+        end += 1
+    }
+    while end > at && s.byte(end - 1) == ' ' { end -= 1 }
+    let own = "${s[at..end]}"
+    (r.plain(own)?, end)
+}
+
+/// What text without quotes stands for.
+priv fn Rows.plain(r: Rows, s: str) -> V fails { BadYaml } {
+    match s {
+        "" | "~" | "null" | "Null" | "NULL" => return .Null
+        "true" | "True" | "TRUE" => return .Bool(true)
+        "false" | "False" | "FALSE" => return .Bool(false)
+        _ => {}
+    }
+    if !is_yaml_other(s) { return .Str(s.clone()) }
+    let digits = if s.starts_with("-") { "${s[1..]}" } else { s.clone() }
+    for i in 0..digits.len() { if !is_digit(digits.byte(i)) { fail r.bad("the number or time $s") } }
+    if digits == "" || digits.len() > 1 && digits.starts_with("0") || s == "-0" { fail r.bad("the number $s") }
+    .Num(s.clone())
+}
+
+priv fn Rows.escapes(r: Rows, s: str) -> str fails { BadYaml } {
+    if !s.contains("\\") { return s.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let n = width_at(s, i)
+        if s.byte(i) != '\\' { out.push(s[i..i + n]); i += n; continue }
+        if i + 1 >= s.len() { fail r.bad("quoted text over several lines") }
+        let size: u64 = 0
+        match s.byte(i + 1) {
+            'n' => out.push("\n")
+            't' => out.push("\t")
+            'r' => out.push("\r")
+            '0' => out.push("\0")
+            '"' => out.push("\"")
+            '\\' => out.push("\\")
+            '/' => out.push("/")
+            ' ' => out.push(" ")
+            'x' => { size = 2 }
+            'u' => { size = 4 }
+            'U' => { size = 8 }
+            _ => fail r.bad("an escape")
+        }
+        i += 2
+        if size == 0 { continue }
+        if i + size > s.len() { fail r.bad("an escape") }
+        let c = std.num.parse_u64_radix(s[i..i + size], 16) ?? fail r.bad("an escape")
+        if c > 0x10ffff || c >= 0xd800 && c < 0xe000 { fail r.bad("an escape") }
+        std.text.push_scalar(mut out, c.to_u32())
+        i += size
+    }
+    out
+}

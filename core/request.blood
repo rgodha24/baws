@@ -1,0 +1,298 @@
+/// Putting values into a request: path labels, query strings and form bodies.
+namespace distilled
+
+priv fn refuse_label(member: str) -> InvalidInput {
+    InvalidInput { member: member.clone(), message: "as a path label it would address another resource" }
+}
+
+/// Appends a path label, percent-encoded. An empty label, `.` or `..` would address another
+/// resource, so each is refused; `optional` allows an empty one, which some APIs document.
+pub fn push_label(mut path: str, member: str, value: str, optional: bool = false) fails { InvalidInput } {
+    if (value == "" && !optional) || value == "." || value == ".." { fail refuse_label(member) }
+    std.enc.push_percent(mut path, value, .Component)
+}
+
+/// Appends a label that spans path segments (`{name+}`): each is encoded on its own, and the
+/// slashes stay. Leading slashes are dropped.
+pub fn push_greedy_label(mut path: str, member: str, value: str, optional: bool = false) fails { InvalidInput } {
+    let start: u64 = 0
+    while start < value.len() && value.byte(start) == '/' { start += 1 }
+    let text = "${value[start..]}"
+    if text == "" && !optional { fail refuse_label(member) }
+    let first = true
+    for part in text.split("/") {
+        if part == "." || part == ".." { fail refuse_label(member) }
+        if !first { path.push("/") }
+        first = false
+        std.enc.push_percent(mut path, part, .Component)
+    }
+}
+
+/// Appends `name=value` to a request target, percent-encoded.
+pub fn push_query(mut target: str, name: str, value: str) {
+    target.push(if target.contains("?") { "&" } else { "?" })
+    std.enc.push_percent(mut target, name, .Component)
+    target.push("=")
+    std.enc.push_percent(mut target, value, .Component)
+}
+
+/// How nested keys are spelled.
+@derive(Copy, std.Eq)
+pub enum KeyStyle {
+    /// `a.b=1`; an array repeats its key.
+    Dotted
+    /// `a[b]=1`; an array indexes it: `a[0]=1`.
+    Brackets
+}
+
+/// The `name=value` pairs of a JSON value. Nulls are left out.
+pub fn pairs(name: str, value: std.json.Value, style: KeyStyle) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    push_pairs(mut out, name, value, style)
+    out
+}
+
+priv fn push_pairs(mut out: Vec<(str, str)>, name: str, value: std.json.Value, style: KeyStyle) {
+    match value {
+        .Null => {}
+        .Str { value } => out.push((name.clone(), value.clone()))
+        .List { items } => for i in 0..items.len() {
+            push_pairs(mut out, if style == .Dotted { name.clone() } else { "$name[${i}]" }, items[i], style)
+        }
+        .Object { keys, values } => for i in 0..keys.len() {
+            let key = if name == "" { keys[i].clone() } else if style == .Dotted { "$name.${keys[i]}" } else { "$name[${keys[i]}]" }
+            push_pairs(mut out, key, values[i], style)
+        }
+        _ => out.push((name.clone(), std.json.Value.encode(value)))
+    }
+}
+
+/// Appends a structure to a query in the API's spelling.
+pub fn push_query_value(mut target: str, name: str, value: std.json.Value, style: KeyStyle) {
+    for p in pairs(name, value, style) { push_query(mut target, p.0, p.1) }
+}
+
+/// An `application/x-www-form-urlencoded` body of the JSON object `json`, nested keys in brackets.
+pub fn form_body(json: str) -> str {
+    let out: str = std.text.with_capacity(json.len() + 32)
+    let c = std.json.Cursor.new(json)
+    let _: Option<()> = try push_form(mut out, "", c)
+    out
+}
+
+/// Appends the pairs of the value at `c`, whose name is `name`. Nulls are left out.
+priv fn push_form(mut out: str, name: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let at = c
+    match c.kind()? {
+        .Null => {}
+        .Object => while at.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            push_form(mut out, if name == "" { key } else { "$name[$key]" }, f.value)?
+        }
+        .Array => {
+            let i: u64 = 0
+            while at.next_elem()? is .Some(e) { push_form(mut out, "$name[${i}]", e)?; i += 1 }
+        }
+        .Str => {
+            begin_pair(mut out, name)
+            std.enc.push_percent(mut out, c.as_str()?, .Form)
+        }
+        _ => {
+            begin_pair(mut out, name)
+            std.enc.push_percent_bytes(mut out, c.raw()?, .Form)
+        }
+    }
+}
+
+priv fn begin_pair(mut out: str, name: str) {
+    if out != "" { out.push("&") }
+    std.enc.push_percent(mut out, name, .Form)
+    out.push("=")
+}
+
+/// A form body whose lists are joined with commas, and whose other nested values are JSON.
+pub fn flat_form_body(json: str) -> str {
+    let out: str = std.text.with_capacity(json.len() + 32)
+    let _: Option<()> = try push_flat_form(mut out, std.json.Cursor.new(json))
+    out
+}
+
+priv fn push_flat_form(mut out: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let at = c
+    while at.next_field()? is .Some(f) {
+        if f.value.kind()? is .Null { continue }
+        begin_pair(mut out, f.key_str()?)
+        match f.value.kind()? {
+            .Str => std.enc.push_percent(mut out, f.value.as_str()?, .Form)
+            .Array | .Object => std.enc.push_percent(mut out, flat_text(std.json.Value.parse_bytes(f.value.raw()?)?), .Form)
+            _ => std.enc.push_percent_bytes(mut out, f.value.raw()?, .Form)
+        }
+    }
+}
+
+/// A list of scalars joined with commas, text as it is, and anything else as JSON.
+pub fn flat_text(value: std.json.Value) -> str {
+    if value is .Str { value } { return value.clone() }
+    let .List { items } = value else { return std.json.Value.encode(value) }
+    let parts: Vec<str> = []
+    for i in 0..items.len() {
+        match items[i] {
+            .List { .. } | .Object { .. } => return std.json.Value.encode(value)
+            .Str { value } => parts.push(value.clone())
+            _ => parts.push(std.json.Value.encode(items[i]))
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+/// A boolean as `1` or `0`.
+pub fn digit(value: bool) -> i64 { if value { 1 } else { 0 } }
+
+/// The caller's idempotency key, or a new one for this call. Every retry sends the same.
+pub fn idempotency_key(given: Option<str>) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    match given {
+        .Some(key) => key.clone()
+        .None => std.Uuid.v4()?.text()
+    }
+}
+
+/// One request, before the provider adds its credentials.
+pub struct Call {
+    pub method: http.Method
+    pub target: str
+    pub headers: Vec<(str, str)> = []
+    pub body: http.ClientBody = http.ClientBody.Empty
+    /// The `Accept` header, when neither the call nor the endpoint sets one. "" sends none.
+    pub accept: str = "application/json"
+    /// Without a total limit: a model can think for minutes, and a list can be large.
+    pub timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, total_ms: 0, idle_ms: 300_000 }
+    pub max_response_bytes: u64 = 1_073_741_824
+}
+
+/// A `multipart/form-data` body.
+pub struct Multipart {
+    priv boundary: str
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A file part: its bytes, and what the server is told of them.
+pub struct File {
+    pub name: str
+    pub data: Vec<u8>
+    pub content_type: str = "application/octet-stream"
+}
+
+pub fn Multipart.new() -> Multipart needs { std.sys.Random } fails { std.os.Errno } {
+    Multipart { boundary: std.Uuid.v4()?.text() }
+}
+
+/// A name inside a part's quoted header, escaped as browsers do.
+priv fn quoted(name: str) -> str { name.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A") }
+
+pub fn Multipart.push(mut m: Multipart, name: str, value: str) {
+    m.out.push_str("--${m.boundary}\r\nContent-Disposition: form-data; name=\"${quoted(name)}\"\r\n\r\n$value\r\n")
+}
+
+pub fn Multipart.push_file(mut m: Multipart, name: str, file: File) {
+    let kind = file.content_type.replace("\r", "").replace("\n", "")
+    m.out.push_str("--${m.boundary}\r\nContent-Disposition: form-data; name=\"${quoted(name)}\"; filename=\"${quoted(file.name)}\"\r\nContent-Type: $kind\r\n\r\n")
+    m.out.push_bytes(file.data)
+    m.out.push_str("\r\n")
+}
+
+/// Appends a part for each entry of a JSON object: text as it is, anything else as JSON.
+pub fn push_parts(mut m: Multipart, value: std.json.Value) {
+    let .Object { keys, values } = value else { return }
+    for i in 0..keys.len() {
+        if values[i].is_null() { continue }
+        m.push(keys[i], if values[i].as_str() is .Some(s) { s.clone() } else { std.json.Value.encode(values[i]) })
+    }
+}
+
+pub fn Multipart.content_type(m: Multipart) -> str { "multipart/form-data; boundary=${m.boundary}" }
+
+pub fn Multipart.finish(move m: Multipart) -> http.ClientBody {
+    m.out.push_str("--${m.boundary}--\r\n")
+    http.ClientBody.Bytes { data: std.bytes.Bytes.into_vec(move m.out) }
+}
+
+/// The `Content-MD5` of a body.
+pub fn body_md5(body: http.ClientBody) -> str { std.enc.base64_str(std.crypto.md5(body_bytes(body)), .Standard) }
+
+/// Adds a body's checksum: in the algorithm the caller names in `x-amz-sdk-checksum-algorithm`,
+/// else as `Content-MD5` when the operation needs one. The caller's own wins.
+pub fn push_checksum(mut headers: Vec<(str, str)>, body: http.ClientBody, required: bool) {
+    let named: Option<str> = .None
+    for h in headers { if std.text.lower(h.0) == "x-amz-sdk-checksum-algorithm" { named = .Some(std.text.lower(h.1)) } }
+    if named is .None && !required || body is .Empty || body is .Text { data: "" } { return }
+    let kind = named ?? "md5"
+    let name = if kind == "md5" { "content-md5" } else { "x-amz-checksum-$kind" }
+    for h in headers { if std.text.lower(h.0) == name { return } }
+    let data = body_bytes(body)
+    let value: Option<str> = match kind {
+        "md5" => .Some(body_md5(body))
+        "crc32" => .Some(four_bytes(std.hash.crc32(data)))
+        "crc32c" => .Some(four_bytes(std.hash.crc32c(data)))
+        "sha256" => .Some(std.enc.base64_str(std.crypto.sha256(data), .Standard))
+        "sha1" => .Some(std.enc.base64_str(std.crypto.sha1(data), .Standard))
+        _ => .None
+    }
+    if value is .Some(v) { headers.push((name, v)) }
+}
+
+priv fn four_bytes(n: u32) -> str {
+    let out: Vec<u8> = []
+    for shift in [24u32, 16, 8, 0] { out.push(((n >> shift) & 255).to_u8()) }
+    std.enc.base64_str(out, .Standard)
+}
+
+/// The response headers that start with `prefix`, by the rest of their names.
+pub fn prefixed_headers(res: http.ClientResponse, prefix: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for h in res.headers.entries() {
+        if h.name.len() >= prefix.len() && std.text.eq_ignore_ascii_case(h.name[..prefix.len()], prefix) {
+            out.insert(std.text.lower(h.name[prefix.len()..]), std.text.from_utf8_lossy(h.value))
+        }
+    }
+    out
+}
+
+/// The lengths of an answer's header names, a bit for each. An operation that reads forty headers
+/// of an answer that has ten looks only for those that can be there.
+pub fn header_lengths(res: http.ClientResponse) -> u64 {
+    let out: u64 = 0
+    for h in res.headers.entries() { out = out | (1u64 << (h.name.len() & 63)) }
+    out
+}
+
+/// The response header `name`, given the answer's [[header_lengths]].
+@inline(always)
+pub fn header_in(res: http.ClientResponse, lengths: u64, name: str) -> Option<str> {
+    if (lengths >> (name.len() & 63)) & 1 == 0 { .None } else { res.header(name) }
+}
+
+/// A numeric response header.
+pub fn header_float(value: Option<str>) -> Option<f64> {
+    let .Some(text) = value else { return .None }
+    (try std.num.parse_f64(text.trim())).ok()
+}
+
+/// `url` without the slashes at its end.
+pub fn trim_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    "${url[..end]}"
+}
+
+/// A body of 10 KB or more, compressed, for an operation that takes it so.
+pub fn gzipped(move body: http.ClientBody, mut headers: Vec<(str, str)>) -> http.ClientBody {
+    let data = body_bytes(body)
+    if data.len() < 10_240 { return body }
+    let out: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]
+    std.compress.deflate.deflate_into(data, mut out)
+    for n in [std.hash.crc32(data), (data.len() & 0xffff_ffff).to_u32()] { for shift in [0u32, 8, 16, 24] { out.push(((n >> shift) & 255).to_u8()) } }
+    let named = false
+    for i in 0..headers.len() { if std.text.lower(headers[i].0) == "content-encoding" { headers[i].1 = "${headers[i].1}, gzip"; named = true } }
+    if !named { headers.push(("Content-Encoding", "gzip")) }
+    http.ClientBody.Bytes { data: out }
+}

@@ -1,0 +1,94 @@
+/// `aws logs tail`.
+namespace aws
+
+/// A time as `--since` says it, in milliseconds since 1970.
+priv fn since_ms(text: str) -> i64 needs { std.sys.Clock } fails { Stop } {
+    let n = count_digits(text, 0)
+    if n > 0 && n + 1 == text.len() {
+        let unit: i64 = match text.byte(n) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400, 'w' => 604800, _ => 0 }
+        if unit > 0 {
+            let back = std.num.parse_i64(text[..n]) ?? fail general("Python int too large to convert to C int")
+            if back > 63000000000 / unit { fail general("date value out of range") }
+            return std.sys.Clock.wall().ns / 1000000 - back * unit * 1000
+        }
+    }
+    let .Some(w) = when_of(text_of(text)) else { fail general("Invalid timestamp \"$text\": ${if text == "" { "String does not contain a date: " } else { "Unknown string format: $text" }}") }
+    w.epoch() * 1000 + (w.micros / 1000).to_i64()
+}
+
+priv struct Paint { on: bool }
+
+priv fn Paint.of(p: Paint, code: str, text: str) -> str { if p.on { "\x1b[${code}m$text\x1b[0m" } else { text.clone() } }
+
+priv fn show_event(e: V, how: str, p: Paint) needs { World } {
+    let ms = std.num.parse_i64(py_str(e.copy_of("timestamp"))) ?? 0
+    let seconds = ms / 1000
+    let part = ms % 1000
+    if part < 0 { part += 1000; seconds -= 1 }
+    let day = "${When { wall: seconds }.iso()[..19]}"
+    let text = e.str_of("message")
+    let line: str = if how == "short" { "${p.of("32", day)} $text" } else {
+        let fine = if how == "json" && part == 0 { "" } else { ".${padded(part.to_u64(), 3)}000" }
+        if how == "json" { if (try parse_json(text)).ok() is .Some(v) { text = "\n${json_text(v, Style { indent: 4 })}" } }
+        "${p.of("32", "$day$fine+00:00")} ${p.of("36", e.str_of("logStreamName"))} $text"
+    }
+    print("${std.text.trim_end(line)}\n")
+}
+
+pub fn logs_tail(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let c = client_for(root, service, top)?
+    let ask = Dict.new()
+    ask.push("logGroupName", a.values.copy_of("group_name"))
+    ask.push("interleaved", .Bool(true))
+    ask.push("startTime", .Num("${since_ms(a.text("since") ?? "10m")?}"))
+    for q in [("filter_pattern", "filterPattern"), ("log_stream_names", "logStreamNames"), ("log_stream_name_prefix", "logStreamNamePrefix")] {
+        if !a.values.copy_of(q.0).is_null() { ask.push(q.1, a.values.copy_of(q.0)) }
+    }
+    let how = a.text("format") ?? "detailed"
+    let tty = std.sys.Stdio.is_tty(1)
+    let p = Paint { on: match top.values.copy_of("color") { .Str(s) => if s == "on" { true } else if s == "off" { false } else { tty }, _ => tty } }
+    let op = c.op_named("FilterLogEvents")
+    if !a.is("follow") {
+        let w = Walk.open(move c, op, ask, Dict.new())?
+        while w.next()? is .Some(page) { if page.copy_of("events") is .List(l) { for e in l { show_event(e, how, p) } } }
+        if p.on && tty { print("\x1b[0m") }
+        return 0
+    }
+    // Ends when a person says so.
+    let watch = (try std.sys.Signals.open([.Int])).ok()
+    let r = follow(mut c, op, ask, how, p, watch)
+    if move watch is .Some(w) { let _ = try w.close() }
+    if p.on && tty { print("\x1b[0m") }
+    match r { .Ok(_) => 0, .Err(e) => fail e.clone() }
+}
+
+/// Asks again and again, and shows what is new.
+priv fn follow(mut c: Client, op: Op, ask: Dict, how: str, p: Paint, watch: view Option<std.sys.SignalWatcher>) -> Result<bool, Stop> needs { World } {
+    let seen: Vec<(str, str)> = []
+    let now = ask.clone()
+    loop {
+        let v = match try c.must(op, .Map(now.clone()), .None) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if v.copy_of("events") is .List(l) {
+            for e in l {
+                let key = (py_str(e.copy_of("timestamp")), e.str_of("eventId"))
+                if seen.contains(key) { continue }
+                seen.push(key)
+                show_event(e, how, p)
+            }
+        }
+        let newest: Option<i64> = .None
+        for s in seen { let n = std.num.parse_i64(s.0) ?? 0; if newest is .Some(m) && m >= n { continue }; newest = .Some(n) }
+        if newest is .Some(n) { let kept: Vec<(str, str)> = []; for s in seen { if s.0 == "$n" { kept.push(s.clone()) } }; seen = kept }
+        let next = v.copy_of("nextToken")
+        let pause: u64 = 0
+        if next.is_null() {
+            if newest is .Some(n) { now.set("startTime", .Num("$n")) }
+            let _ = now.take("nextToken")
+            pause = 5_000_000_000
+        } else { now.set("nextToken", next) }
+        match watch {
+            .Some(w) => if (try std.sys.Signals.wait(w, .Some(pause))).ok() is .Some(got) { if got is .Some(_) { return .Ok(true) } }
+            .None => std.sys.Clock.sleep(std.time.millis((pause / 1000000).to_i64()))
+        }
+    }
+}

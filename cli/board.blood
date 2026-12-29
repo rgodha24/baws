@@ -1,0 +1,129 @@
+/// What transfers say of themselves as they go: the `ResultRecorder` and `ResultPrinter` of the reference.
+namespace aws
+
+pub const LOUD: u64 = 0
+pub const NO_PROGRESS: u64 = 1
+pub const ONLY_ERRORS: u64 = 2
+pub const SILENT: u64 = 3
+
+pub struct Board {
+    how: u64
+    bytes_done: i64 = 0
+    bytes_failed: i64 = 0
+    bytes_expected: i64 = 0
+    files_done: u64 = 0
+    pub failed: u64 = 0
+    pub warned: u64 = 0
+    files_expected: u64 = 0
+    /// How many there will be, once that is known.
+    all: Option<u64> = .None
+    began: Option<i64> = .None
+    speed: f64 = 0.0
+    /// How long the progress is that the next line writes over.
+    length: u64 = 0
+    /// Bytes a second, where there is a limit.
+    limit: Option<u64> = .None
+    paced: u64 = 0
+}
+
+pub fn Board.new(how: u64, limit: Option<u64>) -> Board { Board { how, limit } }
+
+/// A size as people say it.
+pub fn human_size(value: f64) -> str {
+    if value == 1.0 { return "1 Byte" }
+    if value < 1024.0 { return "${value.to_i64()} Bytes" }
+    let unit = 1024.0
+    for suffix in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
+        let n = value / unit
+        if std.f64.round_ties_even(n) < 1024.0 {
+            let tenths = std.f64.round_ties_even(n * 10.0).to_u64()
+            return "${tenths / 10}.${tenths % 10} $suffix"
+        }
+        unit *= 1024.0
+    }
+    "None"
+}
+
+priv fn Board.total(b: Board, text: str) -> str { if b.final() { text.clone() } else { "~$text" } }
+
+priv fn Board.final(b: Board) -> bool { match b.all { .Some(n) => n == b.files_expected, .None => false } }
+
+priv fn Board.left(b: Board) -> bool { !b.final() || b.files_done != b.files_expected }
+
+/// Pads a line over the progress that it takes the place of.
+priv fn Board.over(b: Board, text: str) -> str { let n = char_count(text); let out = text.clone(); while n < b.length { out.push(" "); n += 1 }; out }
+
+priv fn Board.show(mut b: Board) needs { std.sys.Stdio } {
+    if b.how != LOUD { return }
+    let left = b.total("${b.files_expected.to_i64() - b.files_done.to_i64()}")
+    let text: str = if b.bytes_expected > 0 {
+        "Completed ${human_size((b.bytes_done + b.bytes_failed).to_f64())}/${b.total(human_size(b.bytes_expected.to_f64()))} (${human_size(b.speed)}/s) with $left file(s) remaining"
+    } else { "Completed ${b.files_done} file(s) with $left file(s) remaining" }
+    if !b.final() { text.push(" (calculating...)") }
+    let line = b.over(text)
+    b.length = char_count(line)
+    print("$line\r")
+}
+
+priv fn Board.again(mut b: Board) needs { std.sys.Stdio } { b.length = 0; if b.left() { b.show() } }
+
+pub fn Board.queued(mut b: Board, size: Option<u64>) needs { std.sys.Clock } {
+    if b.began.is_none() { b.began = .Some(std.sys.Clock.wall().ns) }
+    b.bytes_expected += (size ?? 0).to_i64()
+    b.files_expected += 1
+}
+
+pub fn Board.settle(mut b: Board, n: u64) needs { std.sys.Stdio } {
+    b.all = .Some(n)
+    if b.how != SILENT && b.length > 0 && !b.left() { print("${b.over("")}\n") }
+}
+
+pub fn Board.moved(mut b: Board, bytes: i64) needs { std.sys.Clock, std.sys.Stdio } {
+    b.bytes_done += bytes
+    let gone = (std.sys.Clock.wall().ns - (b.began ?? 0)).to_f64() / 1000000000.0
+    if gone > 0.0 { b.speed = b.bytes_done.to_f64() / gone }
+    b.show()
+}
+
+priv fn where_to(src: str, dest: Option<str>) -> str { match dest { .Some(d) => "$src to $d", .None => src.clone() } }
+
+pub fn Board.done(mut b: Board, kind: str, src: str, dest: Option<str>) needs { std.sys.Stdio } {
+    b.files_done += 1
+    if b.how >= ONLY_ERRORS { return }
+    print("${b.over("$kind: ${where_to(src, dest)}")}\n")
+    b.again()
+}
+
+/// `left` is what of it was not moved.
+pub fn Board.broke(mut b: Board, kind: str, src: str, dest: Option<str>, why: str, left: i64) needs { std.sys.Stdio } {
+    b.bytes_failed += left
+    b.failed += 1
+    b.files_done += 1
+    if b.how == SILENT { return }
+    warn("${b.over("$kind failed: ${where_to(src, dest)} $why")}\n")
+    b.again()
+}
+
+pub fn Board.warning(mut b: Board, text: str) needs { std.sys.Stdio } {
+    b.warned += 1
+    if b.how == SILENT { return }
+    warn("${b.over(text)}\n")
+    b.again()
+}
+
+/// What ends all of it.
+pub fn Board.fatal(mut b: Board, why: str) needs { std.sys.Stdio } {
+    b.failed += 1
+    if b.how != SILENT { warn("${b.over("fatal error: $why")}\n") }
+}
+
+pub fn Board.dry(b: Board, kind: str, src: str, dest: Option<str>) needs { std.sys.Stdio } { if b.how != SILENT { print("(dryrun) $kind: ${where_to(src, dest)}\n") } }
+
+/// How long to wait before that many bytes more, in milliseconds.
+pub fn Board.pace(mut b: Board, bytes: u64) -> i64 needs { std.sys.Clock } {
+    let .Some(limit) = b.limit else { return 0 }
+    let gone = (std.sys.Clock.wall().ns - (b.began ?? 0)) / 1000000
+    let due = (b.paced * 1000 / std.num.max(limit, 1u64)).to_i64()
+    b.paced += bytes
+    due - gone
+}

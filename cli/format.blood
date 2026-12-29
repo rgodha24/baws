@@ -1,0 +1,301 @@
+/// `--output`: how an answer is printed.
+namespace aws
+
+// Text.
+priv fn is_nested(v: V) -> bool { v is .List(_) | .Map(_) }
+
+/// `format_text(v)`.
+pub fn text_output(v: V) -> str {
+    let out: str = ""
+    text_item(mut out, v, .None, .None)
+    out
+}
+
+priv fn text_item(mut out: str, v: V, name: Option<str>, keys: Option<Vec<str>>) {
+    match v {
+        .Map(d) => text_map(mut out, d, name, keys)
+        .List(l) => text_list(mut out, l, name)
+        _ => { out.push(py_str(v)); out.push("\n") }
+    }
+}
+
+priv fn text_scalars(mut out: str, items: Vec<V>, name: Option<str>) {
+    if name is .Some(n) { for x in items { out.push("${std.text.upper(n)}\t${py_str(x)}\n") }; return }
+    for i in 0..items.len() { if i > 0 { out.push("\t") }; out.push(py_str(items[i])) }
+    out.push("\n")
+}
+
+priv fn text_list(mut out: str, l: Vec<V>, name: Option<str>) {
+    if l.len() == 0 { return }
+    let maps = false
+    let lists = false
+    for x in l { if x is .Map(_) { maps = true }; if x is .List(_) { lists = true } }
+    if maps {
+        let keys: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        for x in l { if x is .Map(d) { for i in 0..d.len() { if !is_nested(d.values[i]) && !seen.contains(d.keys[i]) { let _ = seen.insert(d.keys[i].clone()); keys.push(d.keys[i].clone()) } } } }
+        keys.sort()
+        for x in l { text_item(mut out, x, name.clone(), .Some(keys.clone())) }
+    } else if lists {
+        let flat: Vec<V> = []
+        for x in l { if !is_nested(x) { flat.push(x.clone()) } }
+        if flat.len() > 0 { text_scalars(mut out, flat, name.clone()) }
+        for x in l { if is_nested(x) { text_item(mut out, x, name.clone(), .None) } }
+    } else { text_scalars(mut out, l, name) }
+}
+
+priv fn text_map(mut out: str, d: Dict, name: Option<str>, keys: Option<Vec<str>>) {
+    let words: Vec<str> = []
+    let nested: Vec<str> = []
+    let order = d.keys.clone()
+    order.sort()
+    match keys {
+        .None => { for k in order { let v = d.copy_of(k); if is_nested(v) { nested.push(k.clone()) } else { words.push(py_str(v)) } } }
+        .Some(all) => {
+            for k in all { words.push(if d.has(k) { py_str(d.copy_of(k)) } else { "" }) }
+            for k in order { if !all.contains(k) { nested.push(k.clone()) } }
+        }
+    }
+    if words.len() > 0 {
+        if name is .Some(n) { out.push(std.text.upper(n)); out.push("\t") }
+        out.push(std.text.join(words, "\t"))
+        out.push("\n")
+    }
+    for k in nested { text_item(mut out, d.copy_of(k), .Some(k.clone()), .None) }
+}
+
+// Tables.
+/// How many columns a text takes, as `east_asian_width` has it.
+pub fn columns(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) < 0x80 { n += 1; i += 1; continue }
+        let d = std.text.decode_char(s, i)
+        n += if is_wide(d.c) { 2 } else { 1 }
+        i += d.len
+    }
+    n
+}
+
+priv fn is_wide(c: u32) -> bool { in_ranges(c, WIDE_RANGES) }
+
+/// Whether a terminal gives a character two columns.
+pub fn is_double(c: u32) -> bool { in_ranges(c, DOUBLE_RANGES) }
+
+priv fn in_ranges(c: u32, ranges: [u32]) -> bool {
+    let low: u64 = 0
+    let high = ranges.len / 2
+    while low < high {
+        let mid = (low + high) / 2
+        if c < ranges[mid * 2] { high = mid } else if c > ranges[mid * 2 + 1] { low = mid + 1 } else { return true }
+    }
+    false
+}
+
+priv struct Section {
+    title: str = ""
+    indent: u64 = 0
+    headers: Vec<str> = []
+    rows: Vec<Vec<str>> = []
+    widths: Vec<u64> = []
+    count: Option<u64> = .None
+}
+
+priv fn Section.fit(mut s: Section, row: Vec<str>) fails { Stop } {
+    if s.widths.len() == 0 { for x in row { s.widths.push(columns(x)) }; return }
+    if row.len() > s.widths.len() { fail general("list index out of range") }
+    for i in 0..row.len() { s.widths[i] = std.num.max(s.widths[i], columns(row[i])) }
+}
+
+priv fn Section.head(mut s: Section, names: Vec<str>) fails { Stop } {
+    s.fit(names)?
+    if s.count is .None { s.count = .Some(names.len()) }
+    s.headers = names.clone()
+}
+
+priv fn Section.row(mut s: Section, row: Vec<str>) fails { Stop } {
+    let want = s.count ?? row.len()
+    s.count = .Some(want)
+    if row.len() != want { fail general("Row should have $want elements, instead it has ${row.len()}") }
+    s.rows.push(row.clone())
+    s.fit(row)?
+}
+
+priv fn Section.width(s: Section) -> u64 {
+    let total: u64 = 2 + s.indent * 2
+    for w in s.widths { total += w + 4 }
+    std.num.max(columns(s.title) + 2 + s.indent * 2, total)
+}
+
+/// The widths of the columns when they fill `width`.
+priv fn Section.scaled(s: Section, width: i64) -> Vec<i64> {
+    let sum: u64 = 0
+    for w in s.widths { sum += w + 4 }
+    let out: Vec<i64> = []
+    if sum == 0 { return out }
+    let scale = width.to_f64() / sum.to_f64()
+    let all: i64 = 0
+    for w in s.widths { let x = std.f64.round_ties_even(scale * (w + 4).to_f64()).to_i64(); out.push(x); all += x }
+    let off = all - width
+    let n = out.len()
+    while off != 0 {
+        for i in 0..n {
+            if off > 0 { out[i] -= 1; off -= 1 } else { out[n - 1 - i] += 1; off += 1 }
+            if off == 0 { break }
+        }
+    }
+    out
+}
+
+priv struct Grid { sections: Vec<Section>, color: bool }
+
+priv fn Grid.last(g: Grid) -> u64 { g.sections.len() - 1 }
+
+priv fn Grid.build(mut g: Grid, title: Option<str>, v: V, indent: u64) -> bool fails { Stop } {
+    if !v.truthy() { return false }
+    if title is .Some(name) { g.sections.push(Section { title: name.clone(), indent }) }
+    match v {
+        .List(l) => {
+            if l[0] is .Map(_) { g.rows_of(l, indent, title ?? "")?; return true }
+            for x in l {
+                match x {
+                    .List(inner) => {
+                        let flat = true
+                        for y in inner { if is_nested(y) { flat = false } }
+                        if flat { let row: Vec<str> = []; for y in inner { row.push(py_str(y)) }; let at = g.last(); g.sections[at].row(row)? }
+                        else { let _ = g.build(.None, x, 0)? }
+                    }
+                    .Map(inner) => { if inner.len() > 0 { let _ = g.build(.None, x, 0)? } else { let at = g.last(); g.sections[at].row([])? } }
+                    _ => { let at = g.last(); g.sections[at].row([py_str(x)])? }
+                }
+            }
+        }
+        .Map(d) => g.one(d, indent)?
+        _ => {}
+    }
+    true
+}
+
+/// The keys whose values are plain, and the others, both in order.
+priv fn sorted_keys(d: Dict) -> (Vec<str>, Vec<str>) {
+    let flat: Vec<str> = []
+    let more: Vec<str> = []
+    for i in 0..d.len() { if is_nested(d.values[i]) { more.push(d.keys[i].clone()) } else { flat.push(d.keys[i].clone()) } }
+    flat.sort()
+    more.sort()
+    (flat, more)
+}
+
+priv fn Grid.one(mut g: Grid, d: Dict, indent: u64) fails { Stop } {
+    let (flat, more) = sorted_keys(d)
+    let at = g.last()
+    if flat.len() == 1 { g.sections[at].row([flat[0].clone(), py_str(d.copy_of(flat[0]))])? }
+    else if flat.len() > 1 {
+        g.sections[at].head(flat)?
+        let row: Vec<str> = []
+        for k in flat { row.push(py_str(d.copy_of(k))) }
+        g.sections[at].row(row)?
+    }
+    for k in more { let _ = g.build(.Some(k.clone()), d.copy_of(k), indent + 1)? }
+}
+
+priv fn Grid.rows_of(mut g: Grid, l: Vec<V>, indent: u64, title: str) fails { Stop } {
+    let flat: Vec<str> = []
+    let more: Vec<str> = []
+    for x in l {
+        let .Map(d) = x else { fail general("'${plain_type(x)}' object is not subscriptable") }
+        let (a, b) = sorted_keys(d)
+        for k in a { if !flat.contains(k) { flat.push(k.clone()) } }
+        for k in b { if !more.contains(k) { more.push(k.clone()) } }
+    }
+    flat.sort()
+    more.sort()
+    let at = g.last()
+    g.sections[at].head(flat)?
+    let first = true
+    for x in l {
+        if !first && more.len() > 0 { g.sections.push(Section { title: title.clone(), indent }); let at = g.last(); g.sections[at].head(flat)? }
+        first = false
+        let row: Vec<str> = []
+        for k in flat { row.push(match x.get(k) { .Some(v) => py_str(v), .None => "" }) }
+        let at = g.last()
+        g.sections[at].row(row)?
+        for k in more { if x.get(k).is_some() { let _ = g.build(.Some(k.clone()), x.copy_of(k), indent + 1)? } }
+    }
+}
+
+pub fn spaces(n: i64) -> str { if n <= 0 { "" } else { std.text.repeat(" ", n.to_u64()) } }
+
+priv fn dashes(n: i64) -> str { if n <= 0 { "" } else { std.text.repeat("-", n.to_u64()) } }
+
+priv fn center(text: str, length: i64, left: str, size: i64) -> str {
+    let start = length / 2 - size / 2 - 1
+    let so_far = left.len().to_i64() + start + size
+    "$left${spaces(start)}$text${spaces(length - 1 - so_far)}|"
+}
+
+priv fn Grid.break_line(g: Grid, widths: Vec<i64>) -> str {
+    let out: str = ""
+    for i in 0..widths.len() { if i == 0 { out.push("+${dashes(widths[i] - 2)}+") } else { out.push("${dashes(widths[i] - 1)}+") } }
+    out
+}
+
+/// A line, with the edges of the tables it is in.
+priv fn Grid.edged(g: Grid, mut out: str, line: str, indent: u64) {
+    let edge = if g.color { "\x1b[2m\x1b[33m|\x1b[0m" } else { "|" }
+    for _ in 0..indent { out.push(edge) }
+    out.push(line)
+    for _ in 0..indent { out.push(edge) }
+    out.push("\n")
+}
+
+priv fn Grid.width(g: Grid) -> u64 { let w: u64 = 0; for s in g.sections { w = std.num.max(w, s.width()) }; w }
+
+/// The table of an answer; "" when nothing is in it.
+pub fn table_output(title: str, v: V, color: bool, terminal: u64) -> str fails { Stop } {
+    let g = Grid { sections: [], color }
+    if !g.build(.Some(title.clone()), v, 0)? { return "" }
+    if g.width() > terminal {
+        for i in 0..g.sections.len() {
+            if g.sections[i].rows.len() != 1 || g.sections[i].headers.len() == 0 { continue }
+            let s = Section { title: g.sections[i].title.clone(), indent: g.sections[i].indent }
+            for j in 0..g.sections[i].headers.len() { s.row([g.sections[i].headers[j].clone(), g.sections[i].rows[0][j].clone()])? }
+            g.sections[i] = move s
+        }
+    }
+    let all = g.width().to_i64()
+    let out = "${dashes(all)}\n"
+    for s in g.sections {
+        let width = all - s.indent.to_i64() * 2
+        if s.title != "" {
+            g.edged(mut out, center(s.title, width, "|", columns(s.title).to_i64()), s.indent)
+            if s.headers.len() == 0 && s.rows.len() == 0 { g.edged(mut out, "+${dashes(width - 2)}+", s.indent) }
+        }
+        let widths = s.scaled(width)
+        if s.headers.len() > 0 {
+            let line: str = ""
+            for i in 0..s.headers.len() { line.push(center(s.headers[i], widths[i], if i == 0 { "|" } else { "" }, columns(s.headers[i]).to_i64())) }
+            g.edged(mut out, g.break_line(widths), s.indent)
+            g.edged(mut out, line, s.indent)
+        }
+        if s.rows.len() == 0 || widths.len() == 0 { continue }
+        g.edged(mut out, g.break_line(widths), s.indent)
+        for row in s.rows {
+            let line: str = ""
+            for i in 0..std.num.min(row.len(), widths.len()) {
+                let edge: i64 = if i == 0 { 1 } else { 0 }
+                let size = columns(row[i]).to_i64()
+                let room: i64 = if widths[i] - (size + 2 + edge + 1) >= 0 { 2 } else { 0 }
+                if edge == 1 { line.push("|") }
+                line.push(spaces(room))
+                line.push(if g.color { "\x1b[1m\x1b[34m${row[i]}\x1b[0m" } else { row[i].clone() })
+                line.push(spaces(widths[i] - (edge + room + size) - 1))
+                line.push("|")
+            }
+            g.edged(mut out, line, s.indent)
+        }
+        g.edged(mut out, g.break_line(widths), s.indent)
+    }
+    out
+}

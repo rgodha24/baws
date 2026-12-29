@@ -1,0 +1,355 @@
+/// YAML as libyaml writes it for `ruamel.yaml`'s safe dumper, which the reference prints with.
+namespace aws
+
+priv struct Yaml { out: str, column: u64 = 0, blank: bool = true, fresh: bool = true, in_order: bool = false }
+
+/// One document whose keys keep the order they have.
+pub fn yaml_as_is(v: V) -> str {
+    let y = Yaml { out: "", in_order: true }
+    y.block(v, 0, false)
+    if !y.out.ends_with("\n") { y.out.push("\n") }
+    y.out
+}
+
+/// One document.
+pub fn yaml_text(v: V) -> str {
+    let y = Yaml { out: "" }
+    y.block(v, 0, false)
+    if !y.out.ends_with("\n") { y.out.push("\n") }
+    y.out
+}
+
+priv fn Yaml.put(mut y: Yaml, s: str) { y.out.push(s); y.column += char_count(s); y.blank = false; y.fresh = false }
+
+priv fn Yaml.line(mut y: Yaml, indent: u64) {
+    y.out.push("\n")
+    y.out.push(std.text.repeat(" ", indent))
+    y.column = indent
+    y.blank = true
+    y.fresh = true
+}
+
+/// Begins a line at `indent`, unless this one is there already.
+priv fn Yaml.at(mut y: Yaml, indent: u64) { if !(y.fresh && y.column == indent) { y.line(indent) } }
+
+priv fn is_empty(v: V) -> bool { match v { .List(l) => l.len() == 0, .Map(d) => d.len() == 0, _ => false } }
+
+/// Writes a value; `indent` is where its own lines begin.
+priv fn Yaml.block(mut y: Yaml, v: V, indent: u64, after: bool) {
+    match v {
+        .List(items) => {
+            if items.len() == 0 { if after { y.put(" ") }; y.put("[]"); return }
+            for x in items {
+                y.at(indent)
+                y.put("-")
+                y.child(x, indent, false)
+            }
+        }
+        .Map(d) => {
+            if d.len() == 0 { if after { y.put(" ") }; y.put("{}"); return }
+            let order: Vec<u64> = []
+            for i in 0..d.len() { order.push(i) }
+            if !y.in_order { order.sort_by { a, b => d.keys[a].cmp(d.keys[b]) } }
+            for i in order {
+                y.at(indent)
+                let looks = Looks.of(d.keys[i])
+                if d.keys[i].len() > 128 || looks.lines {
+                    y.put("? ")
+                    y.scalar(d.keys[i], indent + 2, false)
+                    y.line(indent)
+                    y.put(":")
+                    y.child(d.values[i], indent, false)
+                    continue
+                } else { y.scalar(d.keys[i], indent + 2, true) }
+                y.put(":")
+                y.child(d.values[i], indent, true)
+            }
+        }
+        .Str(s) => { if after { y.put(" ") }; y.scalar(s, indent, false) }
+        .Bytes(b) => {
+            if after { y.put(" ") }
+            y.put("!!binary |")
+            let text = to_base64(b)
+            let i: u64 = 0
+            while i < text.len() { y.line(indent); y.put(text[i..std.num.min(i + 76, text.len())]); i += 76 }
+        }
+        _ => {
+            if after { y.put(" ") }
+            y.put(match v {
+                .Null => "null"
+                .Bool(b) => if b { "true" } else { "false" }
+                .Float(f) => match py_float(f) { "nan" => ".nan", "inf" => ".inf", "-inf" => "-.inf", x => x.clone() }
+                _ => py_str(v)
+            })
+        }
+    }
+}
+
+/// What follows a `-` or a `key:`.
+priv fn Yaml.child(mut y: Yaml, v: V, indent: u64, keyed: bool) {
+    if is_empty(v) { y.block(v, indent, true); return }
+    match v {
+        // Under a key a list begins where the key does.
+        .List(_) => if keyed { y.line(indent); y.block(v, indent, true) } else { y.put(" "); y.fresh = true; y.block(v, indent + 2, true) }
+        .Map(_) => if keyed { y.line(indent + 2); y.block(v, indent + 2, true) } else { y.put(" "); y.fresh = true; y.block(v, indent + 2, true) }
+        _ => y.block(v, indent + 2, true)
+    }
+}
+
+/// What libyaml looks for in a scalar.
+@derive(Copy)
+priv struct Looks { plain: bool, single: bool, lines: bool }
+
+/// The number of bytes of a break at `i`: 0 when it is none.
+priv fn break_at(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    let b = s.byte(i)
+    if b == '\n' || b == '\r' { return 1 }
+    if b == 0xc2 && s.byte(i + 1) == 0x85 { return 2 }
+    if b == 0xe2 && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xa8 || s.byte(i + 2) == 0xa9) { return 3 }
+    0
+}
+
+priv fn blank_at(s: str, i: u64) -> bool { i >= s.len() || s.byte(i) == ' ' || s.byte(i) == '\t' || break_at(s, i) > 0 }
+
+priv fn width_at(s: str, i: u64) -> u64 { let b = s.byte(i); if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 } }
+
+priv fn printable_at(s: str, i: u64) -> bool {
+    let b = s.byte(i)
+    if b == '\n' { return true }
+    if b < 0x80 { return b >= 0x20 && b <= 0x7e }
+    if b == 0xc2 { return s.byte(i + 1) >= 0xa0 }
+    if b == 0xed { return s.byte(i + 1) < 0xa0 }
+    if b == 0xef { return !(s.byte(i + 1) == 0xbb && s.byte(i + 2) == 0xbf) && !(s.byte(i + 1) == 0xbf && s.byte(i + 2) >= 0xbe) }
+    b < 0xf0
+}
+
+priv fn Looks.of(s: str) -> Looks {
+    if s == "" { return Looks { plain: false, single: true, lines: false } }
+    let block = s.starts_with("---") || s.starts_with("...")
+    let special = false
+    let lines = false
+    let edge = false
+    let break_space = false
+    let space_break = false
+    let was_space = false
+    let was_break = false
+    let blank_before = true
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let n = width_at(s, i)
+        let blank_after = blank_at(s, i + n)
+        if i == 0 {
+            match b {
+                '#' | ',' | '[' | ']' | '{' | '}' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' => { block = true }
+                '-' | '?' | ':' => { if blank_after { block = true } }
+                _ => {}
+            }
+        } else if b == ':' && blank_after || b == '#' && blank_before { block = true }
+        if !printable_at(s, i) { special = true }
+        let broken = break_at(s, i) > 0
+        if broken { lines = true }
+        let end = i + n >= s.len()
+        if b == ' ' {
+            if i == 0 || end { edge = true }
+            if was_break { break_space = true }
+            was_space = true
+            was_break = false
+        } else if broken {
+            if i == 0 || end { edge = true }
+            if was_space { space_break = true }
+            was_space = false
+            was_break = true
+        } else { was_space = false; was_break = false }
+        blank_before = b == ' ' || b == '\t' || broken
+        i += n
+    }
+    let bad = space_break || special
+    Looks { plain: !(edge || break_space || bad || lines || block), single: !(break_space || bad), lines }
+}
+
+/// Whether YAML would read a plain scalar as something other than text.
+pub fn is_yaml_other(s: str) -> bool {
+    match s {
+        "" | "~" | "null" | "Null" | "NULL" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE" | "<<" | "=" | "!" | "&" | "*" | ".nan" | ".NaN" | ".NAN" => return true
+        _ => {}
+    }
+    let first = s.byte(0)
+    if !(is_digit(first) || first == '-' || first == '+' || first == '.') { return false }
+    let body: str = if first == '-' || first == '+' { "${s[1..]}" } else { s.clone() }
+    if body == ".inf" || body == ".Inf" || body == ".INF" { return true }
+    if body == "" { return false }
+    is_yaml_int(body) || is_yaml_float(body) || is_yaml_time(s)
+}
+
+priv fn all_of(s: str, from: u64, fits: u8 -> bool) -> bool {
+    if from >= s.len() { return false }
+    for i in from..s.len() { if !fits(s.byte(i)) { return false } }
+    true
+}
+
+priv fn is_yaml_int(s: str) -> bool {
+    if all_of(s, 0, { b => is_digit(b) || b == '_' }) { return true }
+    if s.starts_with("0b") { return all_of(s, 2, { b => b == '0' || b == '1' || b == '_' }) }
+    if s.starts_with("0o") { return all_of(s, 2, { b => b >= '0' && b <= '7' || b == '_' }) }
+    s.starts_with("0x") && all_of(s, 2, { b => std.enc.hex_nibble(b).is_some() || b == '_' })
+}
+
+priv fn is_yaml_float(s: str) -> bool {
+    let i: u64 = 0
+    let whole = is_digit(s.byte(0))
+    while i < s.len() && (is_digit(s.byte(i)) || s.byte(i) == '_' && i > 0) { i += 1 }
+    let point = i < s.len() && s.byte(i) == '.'
+    if point {
+        i += 1
+        let from = i
+        while i < s.len() && (is_digit(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+        if !whole && i == from { return false }
+        if i == s.len() { return true }
+    } else if !whole { return false }
+    if i >= s.len() || s.byte(i) != 'e' && s.byte(i) != 'E' { return false }
+    i += 1
+    let signed = i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-')
+    if signed { i += 1 } else if !whole { return false }
+    all_of(s, i, { b => is_digit(b) })
+}
+
+/// `2015-01-01`, and with a time.
+priv fn is_yaml_time(s: str) -> bool {
+    if s.len() < 8 { return false }
+    for i in 0..4u64 { if !is_digit(s.byte(i)) { return false } }
+    if s.byte(4) != '-' { return false }
+    let i: u64 = 5
+    let month = count_digits(s, i)
+    if month < 1 || month > 2 { return false }
+    i += month
+    if i >= s.len() || s.byte(i) != '-' { return false }
+    i += 1
+    let day = count_digits(s, i)
+    if day < 1 || day > 2 { return false }
+    i += day
+    if i == s.len() { return month == 2 && day == 2 }
+    if s.byte(i) == 'T' || s.byte(i) == 't' { i += 1 }
+    else { let from = i; while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }; if i == from { return false } }
+    let hour = count_digits(s, i)
+    if hour < 1 || hour > 2 { return false }
+    i += hour
+    for _ in 0..2u64 { if i >= s.len() || s.byte(i) != ':' || count_digits(s, i + 1) != 2 { return false }; i += 3 }
+    if i < s.len() && s.byte(i) == '.' { i += 1; i += count_digits(s, i) }
+    if i == s.len() { return true }
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    if i >= s.len() { return false }
+    if s.byte(i) == 'Z' { return i + 1 == s.len() }
+    if s.byte(i) != '+' && s.byte(i) != '-' { return false }
+    let zone = count_digits(s, i + 1)
+    if zone < 1 || zone > 2 { return false }
+    i += 1 + zone
+    i == s.len() || s.byte(i) == ':' && count_digits(s, i + 1) == 2 && i + 3 == s.len()
+}
+
+priv fn count_digits(s: str, from: u64) -> u64 { let i = from; while i < s.len() && is_digit(s.byte(i)) { i += 1 }; i - from }
+
+/// How wide a line is before a blank may end it.
+priv const WIDE: u64 = 80
+
+priv fn Yaml.scalar(mut y: Yaml, s: str, indent: u64, key: bool) {
+    let looks = Looks.of(s)
+    if looks.plain && !is_yaml_other(s) { y.plain(s, indent, key) }
+    else if looks.single && !(key && looks.lines) { y.single(s, indent, key) }
+    else { y.double(s, indent, key) }
+}
+
+priv fn Yaml.plain(mut y: Yaml, s: str, indent: u64, key: bool) {
+    let was_space = false
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) != ' ' { was_space = false; continue }
+        if !was_space && !key {
+            y.put(s[from..i])
+            from = i
+            if y.column > WIDE && !(i + 1 < s.len() && s.byte(i + 1) == ' ') { y.line(indent); from = i + 1 }
+        }
+        was_space = true
+    }
+    y.put(s[from..])
+}
+
+priv fn Yaml.single(mut y: Yaml, s: str, indent: u64, key: bool) {
+    y.put("'")
+    let was_space = false
+    let was_break = false
+    let i: u64 = 0
+    while i < s.len() {
+        let n = width_at(s, i)
+        if s.byte(i) == ' ' {
+            if !key && !was_space && y.column > WIDE && i != 0 && i + 1 < s.len() && s.byte(i + 1) != ' ' { y.line(indent) } else { y.put(" ") }
+            was_space = true
+        } else if break_at(s, i) > 0 {
+            if !was_break && s.byte(i) == '\n' { y.out.push("\n") }
+            y.out.push(s[i..i + n])
+            y.column = 0
+            y.fresh = true
+            was_break = true
+        } else {
+            if was_break { y.lead(indent) }
+            if s.byte(i) == '\'' { y.put("'") }
+            y.put(s[i..i + n])
+            was_space = false
+            was_break = false
+        }
+        i += n
+    }
+    if was_break { y.lead(indent) }
+    y.put("'")
+}
+
+/// The blanks before text on a line that has just begun.
+priv fn Yaml.lead(mut y: Yaml, indent: u64) { y.out.push(std.text.repeat(" ", indent)); y.column = indent }
+
+priv fn Yaml.double(mut y: Yaml, s: str, indent: u64, key: bool) {
+    y.put("\"")
+    let was_space = false
+    let i: u64 = 0
+    while i < s.len() {
+        let n = width_at(s, i)
+        let b = s.byte(i)
+        if !printable_at(s, i) || break_at(s, i) > 0 || b == '"' || b == '\\' {
+            let d = std.text.decode_char(s, i)
+            let c: u32 = d.c
+            y.put(match c {
+                0 => "\\0"
+                7 => "\\a"
+                8 => "\\b"
+                9 => "\\t"
+                10 => "\\n"
+                11 => "\\v"
+                12 => "\\f"
+                13 => "\\r"
+                27 => "\\e"
+                '"' => "\\\""
+                '\\' => "\\\\"
+                0x85 => "\\N"
+                0xa0 => "\\_"
+                0x2028 => "\\L"
+                0x2029 => "\\P"
+                _ => if c <= 0xff { "\\x${upper_hex(c, 2)}" } else if c <= 0xffff { "\\u${upper_hex(c, 4)}" } else { "\\U${upper_hex(c, 8)}" }
+            })
+            was_space = false
+        } else if b == ' ' {
+            if !key && !was_space && y.column > WIDE && i != 0 && i + 1 < s.len() {
+                y.line(indent)
+                if s.byte(i + 1) == ' ' { y.put("\\") }
+            } else { y.put(" ") }
+            was_space = true
+        } else { y.put(s[i..i + n]); was_space = false }
+        i += n
+    }
+    y.put("\"")
+}
+
+priv fn upper_hex(c: u32, width: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(c.to_u64(), width, .Upper)
+    std.bytes.Bytes.into_str_lossy(move b)
+}

@@ -1,0 +1,270 @@
+/// The endpoint rules of a service, run where they lie in its tables.
+namespace aws
+
+/// Where a call goes, and what its rules say of the way it is signed.
+pub struct Place {
+    pub url: str
+    pub properties: V = .Null
+    pub headers: Vec<(str, str)> = []
+}
+
+/// The rules said no.
+pub struct NoPlace { pub message: str }
+
+priv struct Scope { names: Vec<str>, values: Vec<V> }
+
+priv fn Scope.get(s: Scope, name: str) -> V {
+    let i = s.names.len()
+    while i > 0 { i -= 1; if s.names[i] == name { return s.values[i].clone() } }
+    .Null
+}
+
+priv struct Rules { t: Table, partitions: V, scope: Scope }
+
+/// Runs the rules. `params` has what is known of them by name, with defaults not yet in.
+pub fn place_of(move t: Table, partitions: V, given: Dict) -> (Table, Result<Place, NoPlace>) {
+    let r = Rules { t, partitions: partitions.clone(), scope: Scope { names: [], values: [] } }
+    let out: Result<Place, NoPlace> = try { .Ok(r.run(given)?) } catch { e => .Err(e) }
+    (r.t, out)
+}
+
+priv fn Rules.run(mut r: Rules, given: Dict) -> Place fails { NoPlace } {
+    let at = r.t.meta_word(1)
+    for i in 0..r.t.node(at, 0) {
+        let p = 1 + i * 5
+        let name = r.t.str(r.t.node(at, p))
+        let v = given.copy_of(name)
+        let kind = r.t.node(at, p + 1)
+        if !v.is_null() && (kind == 0 && !(v is .Str(_)) || kind == 1 && !(v is .Bool(_))) { fail NoPlace { message: "Value ($name) is the wrong type. Must be ${if kind == 0 { "<class 'str'>" } else { "<class 'bool'>" }}." } }
+        if v.is_null() && r.t.node(at, p + 3) != 0 { v = r.t.value(r.t.node(at, p + 3)) }
+        if v.is_null() && r.t.node(at, p + 4) != 0 { fail NoPlace { message: "Cannot find value for required parameter $name" } }
+        r.scope.names.push(name)
+        r.scope.values.push(move v)
+    }
+    let rules = r.t.meta_word(2)
+    for i in 0..r.t.node(rules, 0) { if r.rule(r.t.node(rules, 1 + i))? is .Some(p) { return p.clone() } }
+    let lines: str = "No endpoint found for parameters:"
+    for i in 0..given.len() { lines.push("\n${given.keys[i]}: ${py_str(given.values[i])}") }
+    fail NoPlace { message: lines }
+}
+
+priv fn Rules.rule(mut r: Rules, at: u64) -> Option<Place> fails { NoPlace } {
+    let kept = r.scope.names.len()
+    let out = r.rule_in(at)?
+    r.scope.names.truncate(kept)
+    r.scope.values.truncate(kept)
+    out
+}
+
+priv fn Rules.rule_in(mut r: Rules, at: u64) -> Option<Place> fails { NoPlace } {
+    let kind = r.t.node(at, 0)
+    let n = r.t.node(at, 1)
+    for i in 0..n {
+        let v = r.value(r.t.node(at, 2 + i))?
+        if v is .Null | .Bool(false) { return .None }
+    }
+    let rest = at + 2 + n
+    if kind == 21 { fail NoPlace { message: py_str(r.value(r.t.node(rest, 0))?) } }
+    if kind == 20 {
+        let url = py_str(r.value(r.t.node(rest, 0))?)
+        let headers: Vec<(str, str)> = []
+        if r.value(r.t.node(rest, 2))? is .Map(d) {
+            for i in 0..d.len() { if d.values[i] is .List(l) { if l.len() > 0 { headers.push((d.keys[i].clone(), py_str(l[0]))) } } }
+        }
+        return .Some(Place { url, properties: r.value(r.t.node(rest, 1))?, headers })
+    }
+    for i in 0..r.t.node(rest, 0) { if r.rule(r.t.node(rest, 1 + i))? is .Some(p) { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn Rules.value(mut r: Rules, at: u64) -> V fails { NoPlace } {
+    match r.t.node(at, 0) {
+        1 => {
+            let out: str = ""
+            for i in 0..r.t.node(at, 1) { out.push(py_str(r.value(r.t.node(at, 2 + i))?)) }
+            .Str(out)
+        }
+        4 => r.scope.get(r.t.str(r.t.node(at, 1)))
+        5 => {
+            let args: Vec<V> = []
+            for i in 0..r.t.node(at, 3) { args.push(r.value(r.t.node(at, 4 + i))?) }
+            let out = r.call(r.t.str(r.t.node(at, 1)), args)
+            if r.t.node(at, 2) != 0 { r.scope.names.push(r.t.str(r.t.node(at, 2))); r.scope.values.push(out.clone()) }
+            out
+        }
+        6 => {
+            let out: Vec<V> = []
+            for i in 0..r.t.node(at, 1) { out.push(r.value(r.t.node(at, 2 + i))?) }
+            .List(out)
+        }
+        7 => {
+            let out = Dict.new()
+            for i in 0..r.t.node(at, 1) { out.push(r.t.str(r.t.node(at, 2 + i * 2)), r.value(r.t.node(at, 3 + i * 2))?) }
+            .Map(out)
+        }
+        _ => r.t.value(at)
+    }
+}
+
+priv fn number(v: V) -> u64 { match v { .Num(n) => std.num.parse_u64(n) ?? 0, _ => 0 } }
+
+priv fn Rules.call(r: Rules, name: str, args: Vec<V>) -> V {
+    match name {
+        "isSet" => .Bool(!args[0].is_null())
+        "not" => .Bool(!args[0].truthy())
+        "getAttr" => attribute(args[0], py_str(args[1]))
+        "stringEquals" => .Bool(args[0] is .Str(a) && args[1] is .Str(b) && a == b)
+        "booleanEquals" => .Bool(args[0] is .Bool(a) && args[1] is .Bool(b) && a == b)
+        "isValidHostLabel" => .Bool(args[0] is .Str(s) && host_label(s, args[1].truthy()))
+        "aws.isVirtualHostableS3Bucket" => .Bool(args[0] is .Str(s) && hostable(s, args[1].truthy()))
+        "uriEncode" => match args[0] { .Str(s) => .Str(quote(s)), _ => .Null }
+        "aws.partition" => r.partition(args[0])
+        "aws.parseArn" => match args[0] { .Str(s) => parse_arn(s), _ => .Null }
+        "parseURL" => match args[0] { .Str(s) => parse_place(s), _ => .Null }
+        "substring" => {
+            let .Str(s) = args[0] else { return .Null }
+            let from = number(args[1])
+            let to = number(args[2])
+            if from >= to || s.len() < to { return .Null }
+            for i in 0..s.len() { if s.byte(i) > 127 { return .Null } }
+            if args[3].truthy() { .Str("${s[s.len() - to..s.len() - from]}") } else { .Str("${s[from..to]}") }
+        }
+        _ => .Null
+    }
+}
+
+/// `value#a.b[0]`.
+priv fn attribute(v: V, path: str) -> V {
+    let now = v.clone()
+    for part in path.split(".") {
+        let open = part.find("[") ?? part.len()
+        let name = "${part[..open]}"
+        if name != "" { now = now.copy_of(name) }
+        if open < part.len() {
+            let i = std.num.parse_u64(part[open + 1..part.len() - 1]) ?? 0
+            now = match now { .List(l) => if i < l.len() { l[i].clone() } else { V.Null }, _ => V.Null }
+            return now
+        }
+    }
+    now
+}
+
+/// `^(?!-)[a-zA-Z\d-]{1,63}(?<!-)$`, of each part when there may be dots.
+pub fn host_label(s: str, dotted: bool) -> bool {
+    if dotted { for p in s.split(".") { if !host_label(p, false) { return false } }; return true }
+    if s == "" || s.len() > 63 || s.starts_with("-") || s.ends_with("-") { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '-') { return false } }
+    true
+}
+
+pub fn is_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts { if p == "" || p.len() > 3 { return false }; for i in 0..p.len() { if !is_digit(p.byte(i)) { return false } } }
+    true
+}
+
+pub fn hostable(s: str, dotted: bool) -> bool {
+    if s.len() < 3 || std.text.lower(s) != s || is_ipv4(s) { return false }
+    if dotted { for p in s.split(".") { if !hostable(p, false) { return false } }; return true }
+    host_label(s, false)
+}
+
+pub fn is_partition_region(p: V, name: str) -> bool {
+    if p.get("regions") is .Some(rs) { if rs is .List(l) { for one in l { if one is .List(pair) { if py_str(pair[0]) == name { return true } } } } }
+    if p.get("starts") is .Some(ss) {
+        if ss is .List(l) { for s in l {
+            let start = py_str(s)
+            if !name.starts_with(start) { continue }
+            // A word and a number after it.
+            let dash = name.rfind("-") ?? 0
+            if dash <= start.len() || dash + 1 >= name.len() { continue }
+            let ok = true
+            for i in start.len()..dash { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '_') { ok = false } }
+            for i in dash + 1..name.len() { if !is_digit(name.byte(i)) { ok = false } }
+            if ok { return true }
+        } }
+    }
+    false
+}
+
+priv fn Rules.partition(r: Rules, place: V) -> V {
+    let .List(all) = r.partitions else { return .Null }
+    let which: u64 = 0
+    if place is .Str(name) { for i in 0..all.len() { if is_partition_region(all[i], name) { which = i; break } } }
+    let out = all[which].copy_of("outputs")
+    if out is .Map(d) { let e = d.clone(); e.set("name", .Str(all[which].str_of("id"))); return .Map(e) }
+    out
+}
+
+pub fn parse_arn(s: str) -> V {
+    let parts = s.splitn(":", 6)
+    if parts.len() < 6 || parts[0] != "arn" || parts[1] == "" || parts[2] == "" || parts[5] == "" { return .Null }
+    let d = Dict.new()
+    d.push("partition", text_of(parts[1]))
+    d.push("service", text_of(parts[2]))
+    d.push("region", text_of(parts[3]))
+    d.push("accountId", text_of(parts[4]))
+    let ids: Vec<V> = []
+    for p in parts[5].replace(":", "/").split("/") { ids.push(text_of(p)) }
+    d.push("resourceId", .List(ids))
+    .Map(d)
+}
+
+/// A URL in parts: scheme, authority, path and query.
+pub struct Url { pub scheme: str, pub authority: str, pub path: str, pub query: str }
+
+pub fn split_url(s: str) -> Url {
+    let u = Url { scheme: "", authority: "", path: "", query: "" }
+    let rest = s.clone()
+    let colon = rest.find(":") ?? 0
+    if colon > 0 {
+        let ok = true
+        for i in 0..colon { let b = rest.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) && i > 0 || (b == '+' || b == '-' || b == '.') && i > 0) { ok = false } }
+        if ok { u.scheme = std.text.lower(rest[..colon]); rest = "${s[colon + 1..]}" }
+    }
+    let hash = rest.find("#") ?? rest.len()
+    rest = "${rest[..hash]}"
+    if rest.starts_with("//") {
+        let end: u64 = 2
+        while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' { end += 1 }
+        u.authority = "${rest[2..end]}"
+        rest = "${rest[end..]}"
+    }
+    let mark = rest.find("?") ?? rest.len()
+    u.path = "${rest[..mark]}"
+    if mark < rest.len() { u.query = "${rest[mark + 1..]}" }
+    u
+}
+
+priv fn parse_place(s: str) -> V {
+    let u = split_url(s)
+    if u.scheme != "http" && u.scheme != "https" || u.query != "" { return .Null }
+    let host = if u.authority.starts_with("[") { u.authority.clone() } else { "${u.authority[..u.authority.find(":") ?? u.authority.len()]}" }
+    if !u.authority.starts_with("[") && u.authority.contains(":") {
+        let port = "${u.authority[(u.authority.find(":") ?? 0) + 1..]}"
+        for i in 0..port.len() { if !is_digit(port.byte(i)) { return .Null } }
+    }
+    let normal = quote(normal_path(u.path), "/")
+    if !normal.ends_with("/") { normal.push("/") }
+    let d = Dict.new()
+    d.push("scheme", text_of(u.scheme))
+    d.push("authority", text_of(u.authority))
+    d.push("path", text_of(u.path))
+    d.push("normalizedPath", .Str(normal))
+    d.push("isIp", .Bool(is_ipv4(host) || host.starts_with("[")))
+    .Map(d)
+}
+
+/// `normalize_url_path`: `.` and `..` and double slashes taken out.
+pub fn normal_path(path: str) -> str {
+    if path == "" { return "/" }
+    let out: Vec<str> = []
+    for p in path.split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." { let _ = try out.pop() } else { out.push(p.clone()) }
+    }
+    let first: str = if path.starts_with("/") { "/" } else { "" }
+    let last: str = if path.ends_with("/") && out.len() > 0 { "/" } else { "" }
+    "$first${std.text.join(out, "/")}$last"
+}

@@ -1,0 +1,72 @@
+/// `wait`: asks again until an answer is the one that is waited for.
+namespace aws
+
+priv fn told(a: V) -> str {
+    let want = py_str(a.copy_of("expected"))
+    let at = a.str_of("argument")
+    match a.str_of("matcher") {
+        "path" => "For expression \"$at\" we matched expected path: \"$want\""
+        "pathAll" => "For expression \"$at\" all members matched excepted path: \"$want\""
+        "pathAny" => "For expression \"$at\" we matched expected path: \"$want\" at least once"
+        "status" => "Matched expected HTTP status code: $want"
+        _ => "Matched expected service error code: $want"
+    }
+}
+
+priv fn fits(a: V, answer: Result<V, Fault>) -> bool fails { Stop } {
+    let want = a.copy_of("expected")
+    match a.str_of("matcher") {
+        "status" => match answer { .Ok(_) => py_str(want) == "200", .Err(f) => py_str(want) == "${f.status}" }
+        "error" => match want { .Bool(b) => answer.is_err() == b, _ => match answer { .Ok(_) => py_str(want) == "", .Err(f) => f.code == py_str(want) } }
+        kind => {
+            let v = match answer { .Ok(v) => v.clone(), .Err(_) => return false }
+            let found = try { parse_query(a.str_of("argument"))?.search(v)? } catch { _ => V.Null }
+            if kind == "path" { return same_value(found, want) }
+            let .List(items) = found else { return false }
+            if items.len() == 0 { return false }
+            let some = false
+            let every = true
+            for x in items { if same_value(x, want) { some = true } else { every = false } }
+            if kind == "pathAll" { every } else { some }
+        }
+    }
+}
+
+/// Waits with the waiter `name`, by the name of its command.
+pub fn wait_for(mut c: Client, op: Op, params: V, name: str) -> u8 needs { World } fails { Stop } {
+    let w: V = .Null
+    let own = name.clone()
+    if c.meta.copy_of("waiters") is .Map(all) { for i in 0..all.len() { if dashed(all.keys[i]) == name { w = all.values[i].clone(); own = all.keys[i].clone() } } }
+    let delay = std.num.parse_i64(w.str_of("delay")) ?? 30
+    let most = std.num.parse_i64(w.str_of("maxAttempts")) ?? 40
+    let last: str = ""
+    let tried: i64 = 0
+    let acceptors: Vec<V> = match w.copy_of("acceptors") { .List(l) => l.clone(), _ => [] }
+    loop {
+        let answer = c.ask(op, params, .None)?
+        tried += 1
+        let state: str = ""
+        for a in acceptors { if fits(a, answer)? { state = a.str_of("state"); last = told(a); break } }
+        if state == "" { if answer is .Err(f) { fail general("Waiter $own failed: An error occurred (${f.code}): ${f.message}") } }
+        if state == "success" { return 0 }
+        if state == "failure" { fail general("Waiter $own failed: Waiter encountered a terminal failure state: $last") }
+        if tried >= most { fail general("Waiter $own failed: Max attempts exceeded${if last == "" { "" } else { ". Previously accepted state: $last" }}") }
+        std.sys.Clock.sleep(std.time.seconds(delay))
+    }
+}
+
+/// `xform_name(name, '-')` for the names waiters have.
+pub fn dashed(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let upper = b >= 'A' && b <= 'Z'
+        if upper && i > 0 {
+            let p = name.byte(i - 1)
+            let next_low = i + 1 < name.len() && name.byte(i + 1) >= 'a' && name.byte(i + 1) <= 'z'
+            if p >= 'a' && p <= 'z' || is_digit(p) || p >= 'A' && p <= 'Z' && next_low { out.push("-") }
+        }
+        std.text.push_byte(mut out, if upper { b + 32 } else { b })
+    }
+    out
+}

@@ -1,0 +1,339 @@
+/// What botocore does to parameters before a request is made of them, and to answers after.
+namespace aws
+
+/// `base64.b64decode(text)`, which skips what is not base64. `None` when the padding is wrong.
+pub fn lenient_base64(text: str) -> Option<Vec<u8>> {
+    let kept: str = ""
+    let pads: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '=' {
+            pads += 1
+            if kept.len() % 4 >= 2 && kept.len() % 4 + pads >= 4 { break }
+            continue
+        }
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '+' || b == '/') { continue }
+        pads = 0
+        std.text.push_byte(mut kept, b)
+    }
+    let over = kept.len() % 4
+    if over == 1 || over != 0 && over + pads < 4 { return .None }
+    if over != 0 { for _ in over..4 { kept.push("=") } }
+    (try std.enc.base64_decode_vec(kept, .Standard)).ok()
+}
+
+/// Blobs that came as text, out of their base64.
+pub fn decoded_blobs(t: Table, at: u64, v: V) -> V fails { Stop } {
+    let s = t.shape(t.at_ref(at).shape)
+    match v {
+        .Str(text) => {
+            if s.kind != BLOB { return v.clone() }
+            match lenient_base64(text) { .Some(b) => .Bytes(b.clone()), .None => fail general("Invalid base64: \"$text\"") }
+        }
+        .Map(d) => {
+            if s.kind != STRUCTURE && s.kind != MAP { return v.clone() }
+            let out = Dict { keys: d.keys.clone(), values: [], ordered: d.ordered }
+            for i in 0..d.len() {
+                let to: Option<u64> = if s.kind == MAP { .Some(s.b) } else { match t.member_named(s, d.keys[i]) { .Some(m) => .Some(m.to), .None => .None } }
+                out.values.push(match to { .Some(r) => decoded_blobs(t, r, d.values[i])?, .None => d.values[i].clone() })
+            }
+            .Map(out)
+        }
+        .List(l) => {
+            if s.kind != LIST { return v.clone() }
+            let out: Vec<V> = []
+            for x in l { out.push(decoded_blobs(t, s.a, x)?) }
+            .List(out)
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn only_word(s: str, more: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) { continue }
+        let ok = false
+        for j in 0..more.len() { if more.byte(j) == b { ok = true } }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_arn_region(s: str) -> bool { only_word(s, "-") && s == std.text.lower(s) }
+
+priv fn is_account(s: str) -> bool {
+    if s.len() != 12 { return false }
+    for i in 0..12 { if !is_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn is_part(s: str, more: str) -> bool { s.len() >= 1 && s.len() <= 63 && only_word(s, more) }
+
+/// Whether it is an ARN of an access point.
+pub fn is_s3_arn(s: str) -> bool {
+    let p = s.splitn(":", 6)
+    if p.len() < 6 || p[0] != "arn" || !p[1].starts_with("aws") || !is_account(p[4]) || !is_arn_region(p[3]) { return false }
+    let r = p[5].replace(":", "/").split("/")
+    if p[2] == "s3" || p[2] == "s3-object-lambda" { return r.len() == 2 && r[0] == "accesspoint" && is_part(r[1], "-.") }
+    p[2] == "s3-outposts" && p[3] != "" && r.len() == 4 && r[0] == "outpost" && is_part(r[1], "-") && r[2] == "accesspoint" && is_part(r[3], "-")
+}
+
+priv const BUCKET_RULE: str = "^[a-zA-Z0-9.\\-_]{1,255}$$"
+priv const ARN_RULE: str = "^arn:(aws).*:(s3|s3-object-lambda):[a-z\\-0-9]*:[0-9]{12}:accesspoint[/:][a-zA-Z0-9\\-.]{1,63}$$|^arn:(aws).*:s3-outposts:[a-z\\-0-9]+:[0-9]{12}:outpost[/:][a-zA-Z0-9\\-]{1,63}[/:]accesspoint[/:][a-zA-Z0-9\\-]{1,63}$$"
+
+priv fn invalid(report: str) -> Stop { bad_params("Parameter validation failed:\n$report") }
+
+/// What a call remembers of its parameters for when the answer comes.
+pub struct Notes {
+    pub url_keys: bool = false
+    pub bucket: str = ""
+}
+
+priv fn sse_key(mut d: Dict, prefix: str) {
+    let name = "${prefix}Key"
+    if d.has("${prefix}KeyMD5") { return }
+    let bytes: Vec<u8> = match d.copy_of(name) { .Str(s) => std.bytes.of_str(s), .Bytes(b) => b.clone(), _ => { return } }
+    d.set(name, .Str(to_base64(bytes)))
+    d.set("${prefix}KeyMD5", .Str(to_base64(std.crypto.md5(bytes))))
+}
+
+/// `CopySource` with its path quoted, but for a version at its end.
+priv fn quoted_source(s: str) -> str {
+    let cut = s.find("?versionId=") ?? s.len()
+    let tail = "${s[cut..]}"
+    if tail.len() <= 11 || tail.contains(" ") || tail.contains("\t") || tail.contains("\n") { return quote(s, "/") }
+    "${quote(s[..cut], "/")}$tail"
+}
+
+priv fn alias(mut d: Dict, to: str, from: str, operation: str) fails { Stop } {
+    if !d.has(from) { return }
+    if d.has(to) { fail general("Parameter '$to' and its alias '$from' were provided for operation $operation.  Only one of them may be used.") }
+    if d.take(from) is .Some(v) { d.push(to, v.clone()) }
+}
+
+/// The `before-parameter-build` handlers.
+pub fn prepare(t: Table, service: str, op: Op, mut d: Dict, validate_answers: bool) -> Notes needs { std.sys.Random, std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let notes = Notes {}
+    let name = t.str(op.name)
+    if op.input == 0 { return notes }
+    let s = t.shape(t.at_ref(op.input - 1).shape)
+    if service == "ec2" { prepare_ec2(name, mut d)? }
+    if service == "ec2" && t.member_named(s, "Filter").is_some() { alias(mut d, "Filter", "Filters", name)? }
+    if service == "cloudwatch-logs" && name == "CreateExportTask" { alias(mut d, "from", "fromTime", name)? }
+    if service == "cloudsearch-domain" && name == "Search" { alias(mut d, "return", "returnFields", name)? }
+    for i in s.start..s.start + s.count {
+        let m = t.member(i)
+        if t.at_ref(m.to).flags & IDEMPOTENCY == 0 { continue }
+        let key = t.str(m.name)
+        if !d.has(key) { d.push(key, .Str(match try std.Uuid.v4() { .Ok(u) => u.text(), .Err(_) => fail general("No random bytes from the system") })) }
+    }
+    if service == "s3" { prepare_s3(name, mut d, mut notes)? }
+    if service == "ec2" && name == "RunInstances" || service == "auto-scaling" && name == "CreateLaunchConfiguration" {
+        match d.copy_of("UserData") { .Null => {}, v => d.set("UserData", .Str(base64_of(v))) }
+    }
+    if service == "route-53" {
+        for i in s.start..s.start + s.count {
+            let m = t.member(i)
+            let shape = t.str(t.shape(t.at_ref(m.to).shape).name)
+            if shape != "ResourceId" && shape != "DelegationSetId" && shape != "ChangeId" { continue }
+            let key = t.str(m.name)
+            if d.copy_of(key) is .Str(v) { let parts = v.split("/"); d.set(key, .Str(parts[parts.len() - 1].clone())) }
+        }
+    }
+    if service == "glacier" && d.copy_of("accountId").is_null() { d.set("accountId", .Str("-")) }
+    if op.more != 0 && validate_answers {
+        let mode = t.field_str(t.field(op.more, "checksum"), "requestValidationModeMember")
+        if mode != "" && !d.has(mode) { d.push(mode, .Str("ENABLED")) }
+    }
+    notes
+}
+
+/// The handlers that the CLI, not botocore, has for EC2.
+priv fn prepare_ec2(name: str, mut d: Dict) needs { std.sys.Clock } fails { Stop } {
+    match name {
+        "CreateNetworkAclEntry" | "ReplaceNetworkAclEntry" => if d.copy_of("Protocol") is .Str(p) {
+            match p { "tcp" => d.set("Protocol", .Str("6")), "udp" => d.set("Protocol", .Str("17")), "icmp" => d.set("Protocol", .Str("1")), "all" => d.set("Protocol", .Str("-1")), _ => {} }
+        }
+        "RunInstances" => {
+            if !d.has("MaxCount") { d.push("MaxCount", whole(1)) }
+            if !d.has("MinCount") { d.push("MinCount", whole(1)) }
+            let .List(all) = d.copy_of("NetworkInterfaces") else { return }
+            if all.len() == 0 { return }
+            let .Map(card) = all[0] else { return }
+            let own = card.clone()
+            if !own.has("PrivateIpAddresses") && !own.has("SecondaryPrivateIpAddressCount") && !own.has("AssociatePublicIpAddress") { return }
+            if d.take("SubnetId") is .Some(v) { own.set("SubnetId", v.clone()) }
+            if d.take("SecurityGroupIds") is .Some(v) { own.set("Groups", v.clone()) }
+            if d.take("PrivateIpAddress") is .Some(v) {
+                let first = Dict.new()
+                first.push("PrivateIpAddress", v.clone())
+                first.push("Primary", .Bool(true))
+                own.set("PrivateIpAddresses", .List([.Map(first)]))
+            }
+            for pair in [("Ipv6AddressCount", "Ipv6AddressCount"), ("Ipv6Addresses", "Ipv6Addresses"), ("EnablePrimaryIpv6", "PrimaryIpv6")] { if d.take(pair.0) is .Some(v) { own.set(pair.1, v.clone()) } }
+            let next = all.clone()
+            next[0] = .Map(own)
+            d.set("NetworkInterfaces", .List(next))
+        }
+        "BundleInstance" => {
+            let .Map(store) = d.copy_of("Storage") else { return }
+            let .Map(kept) = store.copy_of("S3") else { return }
+            let s = kept.clone()
+            if !s.has("UploadPolicy") {
+                for k in ["Bucket", "Prefix"] { if !s.has(k) { fail general("'$k'") } }
+                let end = std.sys.Clock.wall()
+                let at = when_epoch((end.ns / 1000000000 + 86400).to_f64())
+                let iso = match at { .Some(w) => w.zulu(), .None => "" }
+                let stamp = "${iso[..std.num.min(19, iso.len())]}.${padded(((end.ns / 1000) % 1000000).to_u64(), 6)}Z"
+                let text = "{\"expiration\": \"$stamp\",\"conditions\": [{\"bucket\": \"${py_str(s.copy_of("Bucket"))}\"},{\"acl\": \"ec2-bundle-read\"},[\"starts-with\", \"$$key\", \"${py_str(s.copy_of("Prefix"))}\"]]}"
+                s.set("UploadPolicy", .Bytes(std.bytes.of_str(text)))
+            }
+            if !s.has("UploadPolicySignature") && s.copy_of("UploadPolicy").truthy() && s.copy_of("_SAK").truthy() {
+                let policy = match s.copy_of("UploadPolicy") { .Bytes(b) => to_base64(b), v => to_base64(std.bytes.of_str(py_str(v))) }
+                s.set("UploadPolicySignature", .Str(to_base64(std.crypto.hmac_sha1(std.bytes.of_str(py_str(s.copy_of("_SAK"))), std.bytes.of_str(policy)))))
+                let _ = s.take("_SAK")
+            }
+            let outer = store.clone()
+            outer.set("S3", .Map(s))
+            d.set("Storage", .Map(outer))
+        }
+        _ => {}
+    }
+}
+
+priv fn prepare_s3(name: str, mut d: Dict, mut notes: Notes) fails { Stop } {
+    if d.copy_of("Bucket") is .Str(bucket) {
+        notes.bucket = bucket.clone()
+        if !(bucket.len() >= 1 && bucket.len() <= 255 && only_word(bucket, ".-_")) && !is_s3_arn(bucket) {
+            fail invalid("Invalid bucket name \"$bucket\": Bucket name must match the regex \"$BUCKET_RULE\" or be an ARN matching the regex \"$ARN_RULE\"")
+        }
+    }
+    match name {
+        "ListObjects" | "ListObjectsV2" | "ListObjectVersions" => if !d.has("EncodingType") { notes.url_keys = true; d.push("EncodingType", .Str("url")) }
+        "CopyObject" | "UploadPartCopy" => if d.copy_of("CopySource") is .Str(s) { d.set("CopySource", .Str(quoted_source(s))) }
+        _ => {}
+    }
+    match name {
+        "CopyObject" | "PutObject" | "CreateMultipartUpload" => if d.copy_of("Metadata") is .Map(m) {
+            for i in 0..m.len() {
+                let v = py_str(m.values[i])
+                if !std.text.is_ascii(m.keys[i]) || !std.text.is_ascii(v) { fail invalid("Non ascii characters found in S3 metadata for key \"${m.keys[i]}\", value: \"$v\".  \nS3 metadata can only contain ASCII characters. ") }
+            }
+        }
+        _ => {}
+    }
+    match name {
+        "HeadObject" | "GetObject" | "PutObject" | "CopyObject" | "CreateMultipartUpload" | "UploadPart" | "UploadPartCopy" | "CompleteMultipartUpload" => sse_key(mut d, "SSECustomer")
+        _ => {}
+    }
+    if name == "CopyObject" || name == "UploadPartCopy" { sse_key(mut d, "CopySourceSSECustomer") }
+}
+
+/// `unquote(text)`.
+pub fn unquoted(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() + 0 && hex_value(s.byte(i + 1)) < 16 && hex_value(s.byte(i + 2)) < 16 {
+            out.push((hex_value(s.byte(i + 1)) * 16 + hex_value(s.byte(i + 2))).to_u8())
+            i += 3
+        } else { out.push(s.byte(i)); i += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_value(b: u8) -> u64 {
+    if is_digit(b) { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { 16 }
+}
+
+priv fn unquote_at(mut d: Dict, key: str) { if d.copy_of(key) is .Str(s) { d.set(key, .Str(unquoted(s.replace("+", " ")))) } }
+
+priv fn unquote_each(mut d: Dict, key: str, inner: str) {
+    if d.copy_of(key) is .List(l) {
+        let out: Vec<V> = []
+        for x in l { match x { .Map(m) => { let c = m.clone(); unquote_at(mut c, inner); out.push(.Map(c)) }, _ => out.push(x.clone()) } }
+        d.set(key, .List(out))
+    }
+}
+
+/// IAM's policies, out of their quotes, wherever the model has one.
+priv fn policies(t: Table, at: u64, v: V) -> V {
+    let s = t.shape(t.at_ref(at).shape)
+    match v {
+        .Map(d) => {
+            if s.kind != STRUCTURE { return v.clone() }
+            let out = Dict { keys: d.keys.clone(), values: [], ordered: d.ordered }
+            for i in 0..d.len() {
+                let .Some(m) = t.member_named(s, d.keys[i]) else { out.values.push(d.values[i].clone()); continue }
+                let inner = t.shape(t.at_ref(m.to).shape)
+                if inner.kind == STRING && t.is(inner.name, "policyDocumentType") {
+                    out.values.push(match d.values[i] { .Str(text) => try { parse_json(unquoted(text))? } catch { _ => d.values[i].clone() }, _ => d.values[i].clone() })
+                } else { out.values.push(policies(t, m.to, d.values[i])) }
+            }
+            .Map(out)
+        }
+        .List(l) => {
+            if s.kind != LIST { return v.clone() }
+            let out: Vec<V> = []
+            for x in l { out.push(policies(t, s.a, x)) }
+            .List(out)
+        }
+        _ => v.clone()
+    }
+}
+
+/// The `after-call` handlers for an answer that is not an error.
+pub fn finish(t: Table, service: str, op: Op, move v: V, a: Answer, notes: Notes) -> V fails { Stop } {
+    let name = t.str(op.name)
+    match service {
+        "iam" => { if op.output != 0 { return policies(t, op.output - 1, v) } }
+        "ec2" => if name == "GetConsoleOutput" { if v is .Map(d) {
+            let out = d.clone()
+            if out.copy_of("Output") is .Str(s) { if lenient_base64(s) is .Some(b) { out.set("Output", .Str(std.text.from_utf8_lossy(b))) } }
+            return .Map(out)
+        } }
+        "cloudformation" => if name == "GetTemplate" { if v is .Map(d) {
+            let out = d.clone()
+            if out.copy_of("TemplateBody") is .Str(s) { let parsed: V = try { parse_json(s, true)? } catch { _ => .Str(s.clone()) }; out.set("TemplateBody", move parsed) }
+            return .Map(out)
+        } }
+        "s3" => if v is .Map(d) {
+            let out = d.clone()
+            if name == "GetObject" || name == "HeadObject" {
+                let when = a.header("expires") ?? (a.header("ExpiresString") ?? "")
+                if when != "" { out.set("ExpiresString", .Str(when)); return .Map(out) }
+            }
+            if name == "GetBucketLocation" {
+                let place: V = try { let dom = parse_dom(a.body)?; if dom.all[0].text == "" { V.Null } else { .Str(dom.all[0].text.clone()) } } catch { BadXml { message } => fail general(message) }
+                out.set("LocationConstraint", move place)
+                return .Map(out)
+            }
+            if notes.url_keys && out.copy_of("EncodingType") is .Str(e) && e == "url" {
+                let tops: Vec<str> = match name { "ListObjects" => ["Delimiter", "Marker", "NextMarker"], "ListObjectsV2" => ["Delimiter", "Prefix", "StartAfter"], _ => ["KeyMarker", "NextKeyMarker", "Prefix", "Delimiter"] }
+                for k in tops { unquote_at(mut out, k) }
+                if name == "ListObjectVersions" { unquote_each(mut out, "Versions", "Key"); unquote_each(mut out, "DeleteMarkers", "Key") } else { unquote_each(mut out, "Contents", "Key") }
+                unquote_each(mut out, "CommonPrefixes", "Prefix")
+                return .Map(out)
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+priv const REGION_HELP: str = "You can fix this issue by explicitly providing the correct region location using the --region argument, the AWS_DEFAULT_REGION environment variable, or the region variable in the AWS CLI configuration file.  You can get the bucket's location by running \"aws s3api get-bucket-location --bucket BUCKET\"."
+
+/// S3's errors, with what to do of them.
+pub fn helpful(mut f: Fault) fails { Stop } {
+    if f.more.get("Message") is .Some(m) && m.is_null() { fail general("argument of type 'NoneType' is not iterable") }
+    if f.message.contains("Please use AWS4-HMAC-SHA256") {
+        f.message = "You are attempting to operate on a bucket in a region that requires Signature Version 4.  $REGION_HELP"
+    } else if f.code == "PermanentRedirect" {
+        let end = if f.message.len() > 0 { f.message.len() - 1 } else { 0 }
+        f.message = "${f.message[..end]}: ${f.more.str_of("Endpoint")}\n$REGION_HELP"
+    } else if f.message.contains("AWS KMS managed keys require AWS Signature Version 4") {
+        f.message.push(" You can enable AWS Signature Version 4 by running the command: \naws configure set s3.signature_version s3v4")
+    }
+}

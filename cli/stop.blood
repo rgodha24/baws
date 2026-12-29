@@ -1,0 +1,23 @@
+/// How a command ends early: what it says, and its exit code.
+namespace aws
+
+pub struct Stop { pub code: u8, pub text: str }
+
+pub const USAGE: str = "aws [options] <command> <subcommand> [<subcommand> ...] [parameters]\nTo see help text, you can run:\n\n  aws help\n  aws <command> help\n  aws <command> <subcommand> help\n"
+
+/// A parameter that is not right: 252.
+pub fn bad_params(message: str) -> Stop { Stop { code: 252, text: "\n$message\n" } }
+
+pub fn bad_param(option: str, message: str) -> Stop { bad_params("Error parsing parameter '$option': $message") }
+
+pub fn bad_config(message: str) -> Stop { Stop { code: 253, text: "\n$message\n" } }
+
+/// What the service said no to: 254.
+pub fn refused_call(message: str) -> Stop { Stop { code: 254, text: "\n$message\n" } }
+
+/// Anything else: 255.
+pub fn general(message: str) -> Stop { Stop { code: 255, text: "\n$message\n" } }
+
+pub fn usage_stop(e: UsageError) -> Stop { Stop { code: 252, text: "\nusage: $USAGE\naws: error: ${e.message}\n\n" } }
+
+pub fn unknown_options(rest: Vec<str>) -> Stop { Stop { code: 252, text: "\nusage: $USAGE\nUnknown options: ${std.text.join(rest, ", ")}\n\n" } }

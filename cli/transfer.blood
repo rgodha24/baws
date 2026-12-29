@@ -1,0 +1,948 @@
+/// `aws s3 cp`, `mv`, `rm` and `sync`: what there is to move, and moving it.
+namespace aws
+
+/// The settings of `s3` in a profile.
+priv struct Tuning { threshold: u64 = 8388608, chunk: u64 = 8388608, workers: u64 = 10, limit: Option<u64> = .None }
+
+/// A file or an object, and what is done with it.
+priv struct Item {
+    src: str
+    dest: str
+    /// What both sides call it.
+    key: str
+    size: Option<u64> = .None
+    /// When it changed, in microseconds since 1970.
+    at: i64 = 0
+    from_s3: bool = false
+    /// `upload`, `download`, `copy` or `delete`.
+    kind: str
+    /// What S3 said of the object.
+    told: V = .Null
+}
+
+/// One end of a transfer.
+priv struct End { path: str, s3: bool }
+
+/// All that the parts of a command share.
+priv struct Plan {
+    command: str
+    values: Dict
+    kind: str
+    move_it: bool
+    dir_op: bool
+    tuning: Tuning
+    /// The endings of file names and their types.
+    mime: str
+    algorithm: bool
+}
+
+priv fn Plan.is(p: Plan, key: str) -> bool { p.values.copy_of(key).truthy() }
+
+priv fn Plan.verb(p: Plan, i: Item) -> str { if p.move_it { "move" } else { i.kind.clone() } }
+
+// Settings.
+priv fn size_of(value: str) -> str fails { Stop } {
+    let low = std.text.lower(value)
+    for unit in [("kib", 1024u64), ("mib", 1048576), ("gib", 1073741824), ("tib", 1099511627776), ("kb", 1024), ("mb", 1048576), ("gb", 1073741824), ("tb", 1099511627776)] {
+        if !low.ends_with(unit.0) { continue }
+        let head = "${low[..low.len() - unit.0.len()]}"
+        let .Some(n) = py_int(head) else { fail general("invalid literal for int() with base 10: ${py_repr(head)}") }
+        if n.starts_with("-") { return n }
+        return "${(std.num.parse_u64(n) ?? 0) * unit.1}"
+    }
+    let .Some(n) = py_int(low) else { fail general("Invalid size value: $low") }
+    n
+}
+
+priv fn rate_of(value: str) -> str fails { Stop } {
+    if py_int(value) is .Some(n) { return n.clone() }
+    let bits = value.ends_with("b/s")
+    if !bits && !value.ends_with("B/s") { fail general("Invalid rate: $value. The value must be expressed as an integer in terms of bytes per second (e.g. 10485760) or a rate in terms of bytes per second (e.g. 10MB/s or 800KB/s) or bits per second (e.g. 10Mb/s or 800Kb/s)") }
+    let head = "${value[..value.len() - 3]}"
+    let n = if py_int(head) is .Some(plain) { plain.clone() } else { size_of(value[..value.len() - 2])? }
+    if bits { "${(std.num.parse_u64(n) ?? 0) / 8}" } else { n }
+}
+
+priv fn tuning_of(s: Session) -> Tuning needs { Vars } fails { Stop } {
+    let t = Tuning {}
+    let found: Vec<(str, str)> = []
+    for key in ["multipart_chunksize", "multipart_threshold"] { if s.s3_setting(key)? is .Some(v) { found.push((key.clone(), size_of(v)?)) } }
+    for key in ["max_bandwidth", "target_bandwidth"] { if s.s3_setting(key)? is .Some(v) { found.push((key.clone(), rate_of(v)?)) } }
+    for key in ["max_concurrent_requests", "max_queue_size"] { if s.s3_setting(key)? is .Some(v) { found.push((key.clone(), v.clone())) } }
+    for key in ["multipart_chunksize", "multipart_threshold", "max_concurrent_requests", "max_queue_size", "max_bandwidth", "target_bandwidth"] {
+        for f in found {
+            if f.0 != key { continue }
+            let n: u64 = match py_int(f.1) { .Some(d) => std.num.parse_u64(d) ?? 0, .None => 0 }
+            if n == 0 { fail general("Value for $key must be a positive integer: ${f.1}") }
+            match key { "multipart_chunksize" => t.chunk = n, "multipart_threshold" => t.threshold = n, "max_concurrent_requests" => t.workers = n, "max_bandwidth" => t.limit = .Some(n), _ => {} }
+        }
+    }
+    if s.s3_setting("preferred_transfer_client")? is .Some(v) {
+        match v { "auto" | "classic" | "crt" | "default" => {}, _ => fail general("Invalid value: \"$v\" for configuration option: \"preferred_transfer_client\". Supported values are: auto, classic, crt") }
+    }
+    t
+}
+
+// What the paths are.
+priv fn shape_of(kind: str) -> str { match kind { "locals3" => "<LocalPath> <S3Uri>", "s3s3" => "<S3Uri> <S3Uri>", "s3local" => "<S3Uri> <LocalPath>", _ => "<S3Uri>" } }
+
+priv fn usage_of(command: str) -> str { if command == "rm" { "<S3Uri>" } else { "<LocalPath> <S3Uri> or <S3Uri> <LocalPath> or <S3Uri> <S3Uri>" } }
+
+priv fn same_path(src: str, dest: str) -> bool { src == dest || dest.ends_with("/") && src == join_path(dest, split_path(src).1) }
+
+/// Whether an access point can be called that.
+priv fn is_point(name: str) -> bool {
+    for i in 0..name.len() { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || is_digit(b) || b == '-') { return false } }
+    name.len() >= 3 && name.len() <= 50
+}
+
+priv fn hides_bucket(path: str) -> bool fails { Stop } {
+    let (bucket, _) = find_bucket_key(without_s3(path))?
+    if bucket.ends_with("-s3alias") || bucket.ends_with("--op-s3") { return true }
+    if !bucket.starts_with("arn:aws") { return false }
+    let p = bucket.splitn(":", 6)
+    if p.len() < 6 || p[4].len() != 12 || py_int(p[4]).is_none() { return false }
+    let parts = p[5].replace(":", "/").split("/")
+    match p[2] {
+        "s3" => parts.len() == 2 && parts[0] == "accesspoint" && (if p[3] == "" { p[1] == "aws" && parts[1].ends_with(".mrap") } else { is_point(parts[1]) })
+        "s3-outposts" => p[3] != "" && parts.len() == 4 && parts[0] == "outpost" && parts[1].starts_with("op-") && parts[2] == "accesspoint" && is_point(parts[3])
+        _ => false
+    }
+}
+
+/// The buckets behind an access point.
+priv fn behind(root: Table, top: Top, path: str, place: Option<str>) -> Vec<str> needs { Work } fails { Stop } {
+    let (bucket, key) = find_bucket_key(without_s3(path))?
+    let account: str = ""
+    let name = bucket.clone()
+    if bucket.ends_with("--op-s3") { fail bad_params("Can't resolve underlying bucket name of s3 outposts access point alias. Use arn instead to resolve the bucket name and validate the mv command.") }
+    let g = Globals { times: top.g.times.clone() }
+    if bucket.starts_with("arn:") {
+        let p = bucket.splitn(":", 6)
+        account = p[4].clone()
+        if p[2] == "s3" { name = "${p[5][12..]}" }
+    } else if bucket.ends_with("-s3alias") {
+        let sts = Client.open(root, service_number(root, "sts") ?? 0, top.s, g, top.s.region_or_own()?, find_lender(top.s, g)?)?
+        account = sts.must(sts.op_named("GetCallerIdentity"), .Map(Dict.new()), .None)?.str_of("Account")
+    } else { return [path.clone()] }
+    let own: Option<str> = match place { .Some(r) => .Some(r.clone()), .None => top.s.region_or_own()? }
+    let c = Client.open(root, service_number(root, "s3control") ?? 0, top.s, g, own, find_lender(top.s, g)?)?
+    let ask = Dict.new()
+    ask.push("AccountId", text_of(account))
+    if name.ends_with(".mrap") {
+        loop {
+            let v = c.must(c.op_named("ListMultiRegionAccessPoints"), .Map(ask.clone()), .None)?
+            if v.copy_of("AccessPoints") is .List(l) {
+                for a in l {
+                    if a.str_of("Alias") != name { continue }
+                    let out: Vec<str> = []
+                    if a.copy_of("Regions") is .List(rs) { for r in rs { out.push("s3://${r.str_of("Bucket")}/$key") } }
+                    return out
+                }
+            }
+            if v.str_of("NextToken") == "" { fail bad_params("Couldn't find multi-region access point with alias $name in account $account") }
+            ask.set("NextToken", v.copy_of("NextToken"))
+        }
+    }
+    ask.push("Name", text_of(name))
+    let v = c.must(c.op_named("GetAccessPoint"), .Map(ask), .None)?
+    ["s3://${v.str_of("Bucket")}/$key"]
+}
+
+/// `CommandParameters.add_paths`: the two paths, and what kind of a command that makes.
+priv fn check_paths(root: Table, top: Top, command: str, mut values: Dict, mut paths: Vec<str>) -> str needs { Work } fails { Stop } {
+    let kind: str = ""
+    for p in paths { kind.push(if is_s3(p) { "s3" } else { "local" }) }
+    let fits = if command == "rm" { kind == "s3" } else { kind == "s3s3" || kind == "s3local" || kind == "locals3" }
+    if !fits { fail bad_params("usage: aws s3 $command ${usage_of(command)}\nError: Invalid argument type") }
+    for i in 0..paths.len() {
+        if !is_s3(paths[i]) { continue }
+        let (_, key) = find_bucket_key(without_s3(paths[i]))?
+        if key == "" && !paths[i].ends_with("/") { paths[i].push("/") }
+    }
+    let src = paths[0].clone()
+    let dest = paths[paths.len() - 1].clone()
+    values.set("is_stream", .Bool(false))
+    if src == "-" || dest == "-" {
+        if command != "cp" || values.copy_of("dir_op").truthy() { fail bad_params("Streaming currently is only compatible with non-recursive cp commands") }
+        values.set("is_stream", .Bool(true))
+        values.set("only_show_errors", .Bool(true))
+    }
+    if command == "mv" && kind == "s3s3" {
+        if same_path(src, dest) { fail bad_params("Cannot mv a file onto itself: $src - $dest") }
+        let a = find_bucket_key(without_s3(src))?
+        let b = find_bucket_key(without_s3(dest))?
+        if same_path("/${a.1}", "/${b.1}") {
+            if values.copy_of("validate_same_s3_paths").truthy() || is_true(Vars.var("AWS_CLI_S3_MV_VALIDATE_SAME_S3_PATHS")) {
+                let from: Option<str> = match values.copy_of("source_region") { .Str(r) => .Some(r.clone()), _ => top.s.place.clone() }
+                let all = behind(root, top, src, from)?
+                for y in behind(root, top, dest, top.s.place)? { for x in all { if same_path(x, y) { fail bad_params("Cannot mv a file onto itself: $src - $dest") } } }
+            } else if hides_bucket(src)? || hides_bucket(dest)? {
+                warn("warning: Provided s3 paths may resolve to same underlying s3 object(s) and result in deletion instead of being moved. To resolve and validate underlying s3 paths are not the same, specify the --validate-same-s3-paths flag or set the AWS_CLI_S3_MV_VALIDATE_SAME_S3_PATHS environment variable to true. To resolve s3 outposts access point path, the arn must be used instead of the alias.\n")
+            }
+        }
+    }
+    if values.copy_of("checksum_algorithm").truthy() && kind != "locals3" && kind != "s3s3" { fail bad_params("Expected checksum-algorithm parameter to be used with one of following path formats: <LocalPath> <S3Uri>, <S3Uri> <S3Uri>. Instead, received ${shape_of(kind)}.") }
+    if values.copy_of("checksum_mode").truthy() && kind != "s3local" { fail bad_params("Expected checksum-mode parameter to be used with one of following path formats: <S3Uri> <LocalPath>. Instead, received ${shape_of(kind)}.") }
+    if kind == "locals3" && src != "-" { if !there(src) { fail general("The user-provided path $src does not exist.") } }
+    else if kind == "s3local" && values.copy_of("dir_op").truthy() && !there(dest) { try { std.sys.Fs.make_dir_all(abs_path(dest))? } catch { std.sys.IoError { kind, .. } => fail file_error(kind, dest) } }
+    for x in ["sse_c", "sse_c_copy_source"] {
+        let one = values.copy_of(x).truthy()
+        let two = values.copy_of("${x}_key").truthy()
+        let name = "--${x.replace("_", "-")}"
+        if one && !two { fail bad_params("If $name is specified, $name-key must be specified as well.") }
+        if two && !one { fail bad_params("If $name-key is specified, $name must be specified as well.") }
+    }
+    if values.copy_of("sse_c_copy_source").truthy() && kind != "s3s3" { fail bad_params("--sse-c-copy-source is only supported for copy operations.") }
+    if command == "sync" { for p in paths { if is_s3(p) && find_bucket_key(without_s3(p))?.0.ends_with("--x-s3") { fail bad_params("Cannot use sync command with a directory bucket.") } } }
+    kind
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
+
+/// `FileFormat`: the path as it is listed, and whether names go below it.
+priv fn end_of(path: str, dir_op: bool) -> (End, bool) needs { Vars, std.sys.Fs } {
+    if is_s3(path) {
+        let own = without_s3(path)
+        if dir_op && !own.ends_with("/") { own.push("/") }
+        let below = own.ends_with("/")
+        return (End { path: own, s3: true }, below)
+    }
+    let full = abs_path(path)
+    let below = dir_op || is_dir(full) || path.ends_with("/")
+    if below { full.push("/") }
+    (End { path: full, s3: false }, below)
+}
+
+/// Where a file goes, and what both sides call it.
+priv fn place_for(src: End, dest: End, dir_op: bool, below: bool, path: str) -> (str, str) {
+    let rel = if dir_op { "${path[src.path.len()..]}" } else { split_last(path) }
+    (if below { "${dest.path}$rel" } else { dest.path.clone() }, rel)
+}
+
+/// What comes after the last `/`.
+pub fn split_last(path: str) -> str { let cut = path.rfind("/") ?? path.len(); if cut == path.len() { path.clone() } else { "${path[cut + 1..]}" } }
+
+// Listing.
+priv struct Lister { src: End, dest: End, dir_op: bool, below: bool, kind: str, follow: bool, page_size: Option<str>, head: Dict, payer: Option<str>, warnings: Vec<str> }
+
+priv fn Lister.item(l: Lister, path: str, size: Option<u64>, at: i64, told: V) -> Item {
+    let (dest, key) = place_for(l.src, l.dest, l.dir_op, l.below, path)
+    Item { src: path.clone(), dest, key, size, at, from_s3: l.src.s3, kind: l.kind.clone(), told: told.clone() }
+}
+
+/// Whether a file is left out, with a warning where it has to be.
+priv fn Lister.skips(mut l: Lister, path: str) -> bool needs { std.sys.Fs } {
+    let own = path.clone()
+    if !l.follow {
+        if own.ends_with("/") && is_dir(own) { own = "${own[..own.len() - 1]}" }
+        match try std.sys.Fs.stat(own) { .Ok(s) => if s.kind == .Symlink { return true }, .Err(_) => {} }
+    }
+    let s = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(own)) { .Ok(s) => s, .Err(_) => { l.warnings.push("warning: Skipping file $own. File does not exist."); return true } }
+    if s.kind != .Dir && s.kind != .File { l.warnings.push("warning: Skipping file $own. File is character special device, block special device, FIFO, or socket."); return true }
+    let readable = if s.kind == .Dir { (try std.sys.Fs.list(own)).is_ok() } else {
+        match try std.sys.Fs.open(own, .Read) { .Ok(fd) => { let _ = try std.sys.Fs.close(move fd); true }, .Err(_) => false }
+    }
+    if !readable { l.warnings.push("warning: Skipping file $own. File/Directory is not readable."); return true }
+    false
+}
+
+priv fn Lister.stats(mut l: Lister, path: str, mut out: Vec<Item>) needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(s) => out.push(l.item(path, .Some(s.len), (s.modified.ns + 500) / 1000, .Null))
+        .Err(_) => l.warnings.push("warning: Skipping file $path. File does not exist.")
+    }
+}
+
+priv fn Lister.files(mut l: Lister, path: str, mut out: Vec<Item>) needs { std.sys.Fs } fails { Broke } {
+    if l.skips(path) { return }
+    if !l.dir_op { l.stats(path, mut out); return }
+    let all = try { std.sys.Fs.list_lossless(path)? } catch { std.sys.IoError { kind, .. } => fail Broke { message: "${os_error(kind)}: ${py_repr(path)}" } }
+    for i in 0..all.invalid.len() { l.warnings.push("warning: Skipping a file in $path. Its name is not UTF-8."); let _ = i }
+    let names: Vec<str> = []
+    for e in all.entries {
+        let full = join_path(path, e.name)
+        if l.skips(full) { continue }
+        names.push(if e.kind == .Dir || e.kind == .Symlink && is_dir(full) { "${e.name}/" } else { e.name.clone() })
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    for n in names { let full = join_path(path, n); if n.ends_with("/") { l.files(full, mut out)? } else { l.stats(full, mut out) } }
+}
+
+priv fn micros_of(v: V) -> i64 needs { std.sys.Clock } { match when_of(v) { .Some(w) => w.epoch() * 1000000 + w.micros.to_i64(), .None => 0 } }
+
+priv fn Lister.objects(mut l: Lister, mut c: Client, mut out: Vec<Item>) needs { Work } fails { Broke } {
+    let (bucket, prefix) = try { find_bucket_key(l.src.path)? } catch { Stop { text, .. } => fail Broke { message: bare_reason(text) } }
+    if !l.dir_op && prefix != "" {
+        if l.kind == "delete" { out.push(l.item(l.src.path, .None, 0, .Null)); return }
+        let ask = l.head.clone()
+        ask.set("Bucket", text_of(bucket))
+        ask.set("Key", text_of(prefix))
+        let op = c.op_named("HeadObject")
+        let r = try { c.ask(op, .Map(ask), .None)? } catch { Stop { text, .. } => fail Broke { message: bare_reason(text) } }
+        let v = match move r {
+            .Ok(v) => v
+            .Err(f) => { if f.code == "404" { f.message = "Key \"$prefix\" does not exist" }; fail Broke { message: f.line("HeadObject") } }
+        }
+        out.push(l.item(l.src.path, .Some(std.num.parse_u64(v.str_of("ContentLength")) ?? 0), micros_of(v.copy_of("LastModified")), v))
+        return
+    }
+    let ask = Dict.new()
+    ask.push("Bucket", text_of(bucket))
+    ask.push("Prefix", text_of(prefix))
+    if l.page_size is .Some(n) { ask.push("MaxKeys", .Num(n.clone())) }
+    if l.payer is .Some(p) { ask.push("RequestPayer", text_of(p)) }
+    loop {
+        let page = c.call("ListObjectsV2", ask)?
+        if page.copy_of("Contents") is .List(objects) {
+            for o in objects {
+                let path = "$bucket/${o.str_of("Key")}"
+                let size = std.num.parse_u64(o.str_of("Size")) ?? 0
+                if size == 0 && path.ends_with("/") { if l.kind != "delete" { continue } }
+                else if !l.dir_op && l.src.path != path { continue }
+                out.push(l.item(path, .Some(size), micros_of(o.copy_of("LastModified")), o))
+            }
+        }
+        let next = page.str_of("NextContinuationToken")
+        if next == "" { return }
+        if ask.copy_of("ContinuationToken") is .Str(old) && old == next { fail Broke { message: "Error during pagination: The same next token was received twice: ${py_show(.Map(token_of(next)))}" } }
+        ask.set("ContinuationToken", .Str(next))
+    }
+}
+
+priv fn token_of(next: str) -> Dict { let d = Dict.new(); d.push("ContinuationToken", text_of(next)); d }
+
+priv fn Lister.all(mut l: Lister, mut c: Client) -> Vec<Item> needs { Work } fails { Broke } {
+    let out: Vec<Item> = []
+    if l.src.s3 { l.objects(mut c, mut out)? } else { let path = l.src.path.clone(); l.files(path, mut out)? }
+    out
+}
+
+// Filters.
+priv fn filter_root(path: str, dir_op: bool) -> str needs { Vars } fails { Stop } {
+    if is_s3(path) {
+        let (bucket, key) = find_bucket_key(without_s3(path))?
+        if !dir_op && !key.ends_with("/") { key = "${key[..key.rfind("/") ?? 0]}" }
+        return "$bucket/$key"
+    }
+    if dir_op { abs_path(path) } else { let dir = split_path(path).0; abs_path(if dir == "" { "." } else { dir }) }
+}
+
+priv fn kept_by(items: Vec<Item>, filters: V, src: str, dest: str, dir_op: bool) -> Vec<Item> needs { Vars } fails { Stop } {
+    let .List(rules) = filters else { return items.clone() }
+    let from = filter_root(src, dir_op)?
+    let to = filter_root(dest, dir_op)?
+    let out: Vec<Item> = []
+    for i in items {
+        let keep = true
+        for r in rules {
+            let .List(pair) = r else { continue }
+            let pattern = py_str(match pair[1] { .List(l) => l[0].clone(), v => v.clone() })
+            if wild_match(i.src, join_path(from, pattern)) || wild_match(i.src, join_path(to, pattern)) { keep = py_str(pair[0]) == "--include" }
+        }
+        if keep { out.push(i.clone()) }
+    }
+    out
+}
+
+/// What `sync` does with both lists.
+priv fn compared(src: Vec<Item>, dest: Vec<Item>, p: Plan) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < src.len() || j < dest.len() {
+        if j >= dest.len() || i < src.len() && src[i].key < dest[j].key { out.push(src[i].clone()); i += 1; continue }
+        if i >= src.len() || dest[j].key < src[i].key {
+            if p.is("delete") { let gone = dest[j].clone(); gone.kind = "delete"; out.push(gone) }
+            j += 1
+            continue
+        }
+        let same_size = src[i].size == dest[j].size
+        let delta = dest[j].at - src[i].at
+        let fresh = if p.is("exact_timestamps") && src[i].kind == "download" { delta == 0 } else if src[i].kind == "download" { delta <= 0 } else { delta >= 0 }
+        // The last of the ways that were asked for is the one that counts.
+        let sync = if p.is("exact_timestamps") { !same_size || !fresh } else if p.is("size_only") { !same_size } else { !same_size || !fresh }
+        if sync { out.push(src[i].clone()) }
+        i += 1
+        j += 1
+    }
+    out
+}
+
+// The parameters of each call.
+priv fn take_value(mut d: Dict, p: Plan, key: str, name: str) { if p.is(key) { d.set(name, p.values.copy_of(key)) } }
+
+priv fn payer(mut d: Dict, p: Plan) { take_value(mut d, p, "request_payer", "RequestPayer") }
+
+priv fn customer_key(mut d: Dict, p: Plan) { if p.is("sse_c") { take_value(mut d, p, "sse_c", "SSECustomerAlgorithm"); take_value(mut d, p, "sse_c_key", "SSECustomerKey") } }
+
+priv fn source_key(mut d: Dict, p: Plan) { if p.is("sse_c_copy_source") { take_value(mut d, p, "sse_c_copy_source", "CopySourceSSECustomerAlgorithm"); take_value(mut d, p, "sse_c_copy_source_key", "CopySourceSSECustomerKey") } }
+
+/// What a new object is given.
+priv fn object_params(p: Plan) -> Dict fails { Broke } {
+    let d = Dict.new()
+    for q in [("acl", "ACL"), ("storage_class", "StorageClass"), ("website_redirect", "WebsiteRedirectLocation"), ("content_type", "ContentType"), ("cache_control", "CacheControl"), ("content_disposition", "ContentDisposition"), ("content_encoding", "ContentEncoding"), ("content_language", "ContentLanguage"), ("expires", "Expires")] { take_value(mut d, p, q.0, q.1) }
+    if p.values.copy_of("grants") is .List(grants) {
+        for g in grants {
+            let text = py_str(g)
+            let cut = text.find("=") ?? text.len()
+            if cut == text.len() { fail Broke { message: "grants should be of the form permission=principal" } }
+            let name = match "${text[..cut]}" { "read" => "GrantRead", "full" => "GrantFullControl", "readacl" => "GrantReadACP", "writeacl" => "GrantWriteACP", _ => fail Broke { message: "permission must be one of: read|readacl|writeacl|full" } }
+            d.set(name, .Str("${text[cut + 1..]}"))
+        }
+    }
+    if p.kind == "copy" { take_value(mut d, p, "metadata_directive", "MetadataDirective") }
+    take_value(mut d, p, "metadata", "Metadata")
+    if p.kind == "copy" && d.has("Metadata") && !d.has("MetadataDirective") { d.push("MetadataDirective", .Str("REPLACE")) }
+    take_value(mut d, p, "sse", "ServerSideEncryption")
+    take_value(mut d, p, "sse_kms_key_id", "SSEKMSKeyId")
+    customer_key(mut d, p)
+    if p.kind == "copy" { source_key(mut d, p) }
+    payer(mut d, p)
+    take_value(mut d, p, "checksum_algorithm", "ChecksumAlgorithm")
+    if p.kind == "upload" && p.algorithm && !d.has("ChecksumAlgorithm") { d.push("ChecksumAlgorithm", .Str("CRC64NVME")) }
+    d
+}
+
+priv fn only(d: Dict, names: Vec<str>) -> Dict { let out = Dict.new(); for i in 0..d.len() { if names.contains(d.keys[i]) { out.push(d.keys[i], d.values[i].clone()) } }; out }
+
+priv fn without(d: Dict, names: Vec<str>) -> Dict { let out = Dict.new(); for i in 0..d.len() { if !names.contains(d.keys[i]) { out.push(d.keys[i], d.values[i].clone()) } }; out }
+
+priv fn target(path: str, mut d: Dict) fails { Broke } {
+    let (bucket, key) = try { find_bucket_key(path)? } catch { Stop { text, .. } => fail Broke { message: bare_reason(text) } }
+    d.set("Bucket", .Str(bucket))
+    d.set("Key", .Str(key))
+}
+
+/// The size of the parts of a file.
+priv fn part_size(chunk: u64, size: u64) -> u64 {
+    let n = chunk
+    while (size + n - 1) / n > 10000 { n *= 2 }
+    std.num.max(std.num.min(n, 5368709120u64), 5242880u64)
+}
+
+priv const STEP: u64 = 262144
+
+priv fn note_bytes(board: view std.sync.Mutex<Board>, bytes: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let left = bytes
+    while left > 0 { let n = std.num.min(left, STEP); board.with { mut b => b.moved(n.to_i64()) }; left -= n }
+}
+
+priv fn hold(board: view std.sync.Mutex<Board>, bytes: u64) needs { std.sys.Clock } {
+    let ms = board.with { mut b => b.pace(bytes) }
+    if ms > 0 { std.sys.Clock.sleep(std.time.millis(ms)) }
+}
+
+priv fn read_part(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Broke } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let into = std.bytes.Bytes.with_capacity(len)
+        let got = try std.sys.Fs.read_at(fd, at, len, mut into)
+        std.sys.Fs.close(move fd)?
+        let _ = got?
+        into.view_of().to_vec()
+    } catch { std.sys.IoError { kind, .. } => fail Broke { message: "${os_error(kind)}: ${py_repr(path)}" } }
+}
+
+/// [[Client.call]] of a task beside others, with a client of its own.
+priv fn Client.call_alone(c: Client, name: str, params: Dict) -> V needs { Work } fails { Broke } {
+    let mine = c.clone()
+    mine.call(name, params)?
+}
+
+/// What came of a part: `why` when it failed.
+priv struct Part { row: Dict, why: Option<str> = .None, moved: u64 = 0 }
+
+/// The body of a part of an upload: of a file, or as it is.
+priv enum From { File(str), Data(Vec<u8>) }
+
+priv const PART_ARGS: [str; 6] = ["ChecksumAlgorithm", "SSECustomerKey", "SSECustomerAlgorithm", "SSECustomerKeyMD5", "RequestPayer", "ExpectedBucketOwner"]
+
+priv fn part_names(first: u64) -> Vec<str> { let out: Vec<str> = []; for i in first..6u64 { out.push(PART_ARGS[i].clone()) }; out }
+
+priv fn upload_part(c: Client, params: Dict, own: Dict, id: str, number: u64, body: Vec<u8>, board: view std.sync.Mutex<Board>) -> Part needs { Work } {
+    let size = body.len()
+    hold(board, size)
+    let ask = only(params, part_names(0))
+    for i in 0..own.len() { ask.set(own.keys[i], own.values[i].clone()) }
+    ask.push("UploadId", text_of(id))
+    ask.push("PartNumber", whole(number))
+    ask.push("Body", .Bytes(body.clone()))
+    let v = match try c.call_alone("UploadPart", ask) { .Ok(v) => v, .Err(e) => { if e.sent { note_bytes(board, size) }; return Part { row: Dict.new(), why: .Some(e.message), moved: if e.sent { size } else { 0 } } } }
+    note_bytes(board, size)
+    Part { row: part_row(v, number, py_str(params.copy_of("ChecksumAlgorithm"))), moved: size }
+}
+
+priv fn upload_file_part(c: Client, params: Dict, own: Dict, id: str, number: u64, path: str, at: u64, len: u64, board: view std.sync.Mutex<Board>) -> Part needs { Work } {
+    match try read_part(path, at, len) { .Ok(body) => upload_part(c, params, own, id, number, body, board), .Err(e) => Part { row: Dict.new(), why: .Some(e.message) } }
+}
+
+priv fn part_row(v: V, number: u64, algorithm: str) -> Dict {
+    let row = Dict.new()
+    row.push("ETag", v.copy_of("ETag"))
+    row.push("PartNumber", whole(number))
+    let sum = "Checksum${std.text.upper(algorithm)}"
+    if v.get(sum).is_some() { row.push(sum, v.copy_of(sum)) }
+    row
+}
+
+priv fn all_moved(parts: Vec<Part>) -> u64 { let n: u64 = 0; for p in parts { n += p.moved }; n }
+
+/// Ends an upload in parts, one way or the other.
+priv fn finish_parts(mut c: Client, params: Dict, own: Dict, id: str, parts: Vec<Part>) needs { Work } fails { Broke } {
+    let why: Option<str> = .None
+    let rows: Vec<V> = []
+    for p in parts { if p.why is .Some(w) { if why.is_none() || why == .Some("") { why = .Some(w.clone()) } } else { rows.push(.Map(p.row.clone())) } }
+    let ask = own.clone()
+    ask.push("UploadId", text_of(id))
+    if why.is_none() {
+        let all = ask.clone()
+        let more = only(params, part_names(1))
+        for i in 0..more.len() { all.set(more.keys[i], more.values[i].clone()) }
+        let d = Dict.new()
+        d.push("Parts", .List(rows))
+        all.push("MultipartUpload", .Map(d))
+        match try c.call("CompleteMultipartUpload", all) { .Ok(_) => return, .Err(e) => { why = .Some(e.message) } }
+    }
+    let _ = try c.call("AbortMultipartUpload", ask)
+    fail Broke { message: why ?? "", moved: all_moved(parts) }
+}
+
+priv fn begin_parts(mut c: Client, params: Dict, own: Dict) -> str needs { Work } fails { Broke } {
+    let ask = params.clone()
+    for i in 0..own.len() { ask.set(own.keys[i], own.values[i].clone()) }
+    c.call("CreateMultipartUpload", ask)?.str_of("UploadId")
+}
+
+/// A part that wasn't tried, since another failed.
+priv fn untried() -> Part { Part { row: Dict.new(), why: .Some("") } }
+
+/// Marks that a part failed, so that no more are begun.
+priv fn marked(p: Part, bad: std.sync.Atomic<bool>) -> Part { if p.why.is_some() { bad.store(true, .Release) }; p.clone() }
+
+priv fn upload(p: Plan, i: Item, mut c: Client, board: view std.sync.Mutex<Board>) needs { Work, std.tasks.Tasks } fails { Broke } {
+    let params = object_params(p)?
+    let own = Dict.new()
+    target(i.dest, mut own)?
+    if p.is("guess_mime_type") && !p.is("content_type") { if mime_of(i.src, p.mime) is .Some(kind) { params.set("ContentType", text_of(kind)) } }
+    let size = i.size ?? 0
+    if size < p.tuning.threshold {
+        hold(board, size)
+        let ask = params.clone()
+        for k in 0..own.len() { ask.set(own.keys[k], own.values[k].clone()) }
+        // Without a name there is nothing to read, since that is what fails.
+        ask.push("Body", .Bytes(if i.key == "" { [] } else { read_part(i.src, 0, size)? }))
+        match try c.call("PutObject", ask) {
+            .Ok(_) => note_bytes(board, size)
+            .Err(e) => { if !e.sent { fail e }; note_bytes(board, size); fail Broke { message: e.message, moved: size } }
+        }
+        return
+    }
+    let id = begin_parts(mut c, params, own)?
+    let step = part_size(p.tuning.chunk, size)
+    let shared = c.clone()
+    let bad = std.sync.Atomic.new(false)
+    let parts = std.tasks.for_n_bounded((size + step - 1) / step, p.tuning.workers) { k =>
+        if bad.load(.Acquire) { untried() } else { marked(upload_file_part(shared, params, own, id, k + 1, i.src, k * step, std.num.min(step, size - k * step), board), bad) }
+    }
+    finish_parts(mut c, params, own, id, parts)?
+}
+
+/// Reads up to `most` bytes of the input.
+priv fn from_input(most: u64) -> Vec<u8> needs { std.sys.Stdio } fails { Broke } {
+    let into = std.bytes.Bytes.new()
+    while into.len() < most {
+        let n = try { std.sys.Stdio.read_in_max(mut into, std.num.min(most - into.len(), 1048576u64))? } catch { std.sys.IoError { kind, .. } => fail Broke { message: os_error(kind) } }
+        if n == 0 { break }
+    }
+    into.view_of().to_vec()
+}
+
+priv fn upload_input(p: Plan, i: Item, mut c: Client, board: view std.sync.Mutex<Board>) needs { Work, std.tasks.Tasks } fails { Broke } {
+    let params = object_params(p)?
+    let own = Dict.new()
+    target(i.dest, mut own)?
+    let expected: Option<u64> = match p.values.copy_of("expected_size") { .Null => .None, v => (try std.num.parse_u64(py_str(v))).ok() }
+    let first = from_input(p.tuning.threshold)?
+    if (expected ?? first.len()) < p.tuning.threshold {
+        // All of it, however much was expected.
+        loop { let more = from_input(p.tuning.threshold)?; if more.len() == 0 { break }; first.push_bytes(more) }
+        for k in 0..own.len() { params.set(own.keys[k], own.values[k].clone()) }
+        params.push("Body", .Bytes(first))
+        let _ = c.call("PutObject", params)?
+        return
+    }
+    let step = part_size(p.tuning.chunk, expected ?? 0)
+    let id = begin_parts(mut c, params, own)?
+    let parts: Vec<Part> = []
+    let ended = false
+    let held = move first
+    while !ended {
+        // As many parts as go at once.
+        let bodies: Vec<Vec<u8>> = []
+        while bodies.len() < p.tuning.workers {
+            if held.len() < step && !ended { let more = from_input(step - held.len())?; if more.len() < step - held.len() { ended = true }; held.push_bytes(more) }
+            if held.len() == 0 && (parts.len() > 0 || bodies.len() > 0) { break }
+            let n = std.num.min(step, held.len())
+            bodies.push(held[..n].to_vec())
+            held = held[n..].to_vec()
+            if ended && held.len() == 0 { break }
+        }
+        let before = parts.len()
+        let shared = c.clone()
+        let bad = std.sync.Atomic.new(false)
+        let now = std.tasks.for_n_bounded(bodies.len(), p.tuning.workers) { k => if bad.load(.Acquire) { untried() } else { marked(upload_part(shared, params, own, id, before + k + 1, bodies[k], board), bad) } }
+        let any = false
+        for n in now { if n.why.is_some() { any = true }; parts.push(n.clone()) }
+        if any { break }
+        if held.len() > 0 { ended = false }
+    }
+    finish_parts(mut c, params, own, id, parts)?
+}
+
+priv const PROPS: [str; 7] = ["CacheControl", "ContentDisposition", "ContentEncoding", "ContentLanguage", "ContentType", "Expires", "Metadata"]
+
+/// `CopySource`, as a string.
+priv fn source_of(path: str) -> str fails { Broke } {
+    let d = Dict.new()
+    target(path, mut d)?
+    let bucket = d.copy_of("Bucket").text_or("")
+    let key = d.copy_of("Key").text_or("")
+    if key.contains("?versionId=") { fail Broke { message: "Keys with '?versionId=' in them can't be copied by baws" } }
+    if bucket.starts_with("arn:") { "$bucket/object/$key" } else { "$bucket/$key" }
+}
+
+priv fn copy_part(c: Client, params: Dict, own: Dict, id: str, from: str, at: u64, end: u64, number: u64, board: view std.sync.Mutex<Board>) -> Part needs { Work } {
+    let ask = Dict.new()
+    ask.push("CopySource", text_of(from))
+    let more = only(params, ["CopySourceSSECustomerKey", "CopySourceSSECustomerAlgorithm", "SSECustomerKey", "SSECustomerAlgorithm", "RequestPayer"])
+    for q in 0..more.len() { ask.push(more.keys[q], more.values[q].clone()) }
+    for q in 0..own.len() { ask.set(own.keys[q], own.values[q].clone()) }
+    ask.push("CopySourceRange", .Str("bytes=$at-${end - 1}"))
+    ask.push("UploadId", text_of(id))
+    ask.push("PartNumber", whole(number))
+    match try c.call_alone("UploadPartCopy", ask) {
+        .Ok(v) => { board.with { mut b => b.moved((end - at).to_i64()) }; Part { row: part_row(v.copy_of("CopyPartResult"), number, py_str(params.copy_of("ChecksumAlgorithm"))) } }
+        .Err(e) => Part { row: Dict.new(), why: .Some(e.message) }
+    }
+}
+
+priv fn copy(p: Plan, i: Item, mut c: Client, mut source: Client, board: view std.sync.Mutex<Board>) needs { Work, std.tasks.Tasks } fails { Broke } {
+    let params = object_params(p)?
+    let own = Dict.new()
+    target(i.dest, mut own)?
+    let size = i.size ?? 0
+    let in_many = size >= p.tuning.threshold
+    let props = p.values.copy_of("copy_props").text_or("default")
+    let tags: V = .Null
+    if !p.is("metadata_directive") {
+        if props == "none" { params.set("MetadataDirective", .Str("REPLACE")); params.set("TaggingDirective", .Str("REPLACE")) }
+        else {
+            let given = false
+            for name in PROPS { if params.has(name) { given = true } }
+            if in_many || given {
+                if !in_many { params.set("MetadataDirective", .Str("REPLACE")) }
+                let told = i.told.clone()
+                if p.dir_op {
+                    let ask = Dict.new()
+                    target(i.src, mut ask)?
+                    customer_key(mut ask, p)
+                    payer(mut ask, p)
+                    told = source.call("HeadObject", ask)?
+                }
+                for name in PROPS { if !params.has(name) && told.get(name).is_some() { params.push(name, told.copy_of(name)) } }
+            }
+            if props == "metadata-directive" { params.set("TaggingDirective", .Str("REPLACE")) }
+            else if in_many {
+                let ask = Dict.new()
+                target(i.src, mut ask)?
+                payer(mut ask, p)
+                let set = source.call("GetObjectTagging", ask)?.copy_of("TagSet")
+                if set is .List(l) && l.len() > 0 {
+                    let pairs: Vec<(str, str)> = []
+                    for t in l { pairs.push((t.str_of("Key"), t.str_of("Value"))) }
+                    let text = form(pairs).replace("+", "%20")
+                    if text.len() <= 2048 { params.set("Tagging", .Str(text)) } else { tags = set.clone() }
+                }
+            }
+        }
+    }
+    let from = source_of(i.src)?
+    if !in_many {
+        let ask = Dict.new()
+        ask.push("CopySource", .Str(from))
+        for k in 0..params.len() { ask.set(params.keys[k], params.values[k].clone()) }
+        for k in 0..own.len() { ask.set(own.keys[k], own.values[k].clone()) }
+        let _ = c.call("CopyObject", ask)?
+        board.with { mut b => b.moved(size.to_i64()) }
+        return
+    }
+    let source_args: Vec<str> = ["CopySourceSSECustomerKey", "CopySourceSSECustomerAlgorithm", "CopySourceSSECustomerKeyMD5", "MetadataDirective", "TaggingDirective"]
+    let id = begin_parts(mut c, without(params, source_args), own)?
+    let step = part_size(p.tuning.chunk, size)
+    let shared = c.clone()
+    let bad = std.sync.Atomic.new(false)
+    let parts = std.tasks.for_n_bounded((size + step - 1) / step, p.tuning.workers) { k =>
+        if bad.load(.Acquire) { untried() } else { marked(copy_part(shared, params, own, id, from, k * step, std.num.min((k + 1) * step, size), k + 1, board), bad) }
+    }
+    finish_parts(mut c, params, own, id, parts)?
+    if tags.is_null() { return }
+    let ask = own.clone()
+    payer(mut ask, p)
+    let d = Dict.new()
+    d.push("TagSet", move tags)
+    let all = ask.clone()
+    all.push("Tagging", .Map(d))
+    match try c.call("PutObjectTagging", all) { .Ok(_) => {}, .Err(e) => { let _ = try c.call("DeleteObject", ask); fail e.clone() } }
+}
+
+priv fn body_of(move v: V) -> Vec<u8> {
+    let .Map(d) = move v else { return [] }
+    match move d.take("Body") { .Some(b) => match move b { .Bytes(data) => move data, .Str(s) => std.bytes.of_str(s), _ => [] }, .None => [] }
+}
+
+priv fn broken_file(kind: std.sys.IoKind, path: str) -> Broke { Broke { message: "${os_error(kind)}: ${py_repr(path)}" } }
+
+/// What is asked for to have an object.
+priv fn get_params(p: Plan, i: Item) -> Dict fails { Broke } {
+    let d = Dict.new()
+    target(i.src, mut d)?
+    customer_key(mut d, p)
+    payer(mut d, p)
+    take_value(mut d, p, "checksum_mode", "ChecksumMode")
+    d
+}
+
+priv fn range_of(k: u64, step: u64, count: u64) -> str { "bytes=${k * step}-${if k + 1 == count { "" } else { "${(k + 1) * step - 1}" }}" }
+
+/// Gets an object or a range of it, into a file or, where that is "", as it is.
+priv fn get_part(c: Client, ask: Dict, range: str, path: str, at: u64, about: u64, board: view std.sync.Mutex<Board>) -> Part needs { Work } {
+    hold(board, about)
+    let own = ask.clone()
+    if range != "" { own.push("Range", text_of(range)) }
+    let v = match try c.call_alone("GetObject", own) { .Ok(v) => v, .Err(e) => return Part { row: Dict.new(), why: .Some(e.message) } }
+    let data = body_of(move v)
+    if path != "" { note_bytes(board, data.len()) }
+    let row = Dict.new()
+    if path == "" { row.push("Body", .Bytes(move data)); return Part { row } }
+    match try write_part(path, at, data, range == "") { .Ok(_) => Part { row, moved: data.len() }, .Err(e) => Part { row, why: .Some(e.message), moved: data.len() } }
+}
+
+priv fn download(p: Plan, i: Item, mut c: Client, board: view std.sync.Mutex<Board>) needs { Work, std.tasks.Tasks } fails { Broke } {
+    let ask = get_params(p, i)?
+    let dir = split_path(i.dest).0
+    if dir != "" && !there(dir) { try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { kind, .. } => fail Broke { message: "Could not create directory $dir: ${os_error(kind)}: ${py_repr(dir)}" } } }
+    // A device or a pipe is written to as it is; a file is put in place when it is whole.
+    let special = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(i.dest)) { .Ok(s) => s.kind != .File && s.kind != .Dir, .Err(_) => false }
+    let nonce = try { std.sys.Random.bytes(8)? } catch { _ => fail Broke { message: "No random bytes from the system" } }
+    let ending: str = ""
+    for b in nonce { let k = (b % 22).to_u64(); ending.push("0123456789abcdefABCDEF"[k..k + 1]) }
+    let path = if special { i.dest.clone() } else { "${i.dest}.$ending" }
+    let size = i.size ?? 0
+    let step = p.tuning.chunk
+    let count: u64 = if size < p.tuning.threshold { 1 } else { (size + step - 1) / step }
+    let shared = c.clone()
+    let whole_one = count == 1 && size < p.tuning.threshold
+    if !whole_one { try { let fd = create(path)?; std.sys.Fs.close(move fd)? } catch { std.sys.IoError { kind, .. } => fail broken_file(kind, path) } }
+    let bad = std.sync.Atomic.new(false)
+    let parts = std.tasks.for_n_bounded(count, p.tuning.workers) { k =>
+        if bad.load(.Acquire) { untried() } else { marked(get_part(shared, ask, if whole_one { "" } else { range_of(k, step, count) }, path, k * step, std.num.min(step, size), board), bad) }
+    }
+    let why: Option<str> = .None
+    for q in parts { if q.why is .Some(w) { if w != "" { why = .Some(w.clone()) } } }
+    if why is .Some(w) { if !special { let _ = try std.sys.Fs.remove(path) }; fail Broke { message: w.clone(), moved: all_moved(parts) } }
+    if !special { try { std.sys.Fs.rename(path, i.dest)? } catch { std.sys.IoError { kind, .. } => { let _ = try std.sys.Fs.remove(path); fail Broke { message: "${os_error(kind)}: ${py_repr(path)} -> ${py_repr(i.dest)}" } } } }
+    let at = std.time.Timestamp { ns: i.at / 1000000 * 1000000000 }
+    match try std.sys.Fs.set_times(i.dest, .At { value: at }, .At { value: at }) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let said = if e.kind == .NotPermitted { "The file was downloaded, but attempting to modify the utime of the file failed. Is the file owned by another user?" } else { os_error(e.kind) }
+            board.with { mut b => b.warning("warning: Skipping file ${i.dest}. Successfully Downloaded ${i.dest} but was unable to update the last modified time. $said") }
+        }
+    }
+}
+
+priv fn write_part(path: str, at: u64, data: [u8], whole: bool) needs { std.sys.Fs } fails { Broke } {
+    try {
+        let fd = if whole { create(path)? } else { std.sys.Fs.open(path, .WriteOnly)? }
+        let wrote: Result<u64, std.sys.IoError> = if at == 0 { match try std.sys.Fs.write_all(fd, data) { .Ok(_) => .Ok(data.len), .Err(e) => .Err(e) } } else { try std.sys.Fs.write_at(fd, at, data) }
+        std.sys.Fs.close(move fd)?
+        let n = wrote?
+        if n < data.len { fail Broke { message: "[Errno 28] No space left on device" } }
+    } catch { std.sys.IoError { kind, .. } => fail broken_file(kind, path), Broke { message, .. } => fail Broke { message } }
+}
+
+priv fn put_out(data: Vec<u8>) -> str needs { std.sys.Stdio } { match try std.sys.Stdio.write_out(data) { .Ok(_) => "", .Err(e) => os_error(e.kind) } }
+
+priv fn download_output(p: Plan, i: Item, mut c: Client, board: view std.sync.Mutex<Board>) needs { Work, std.tasks.Tasks } fails { Broke } {
+    let ask = get_params(p, i)?
+    let size = std.num.parse_u64(c.call("HeadObject", ask)?.str_of("ContentLength")) ?? 0
+    if size < p.tuning.threshold {
+        let why = put_out(body_of(c.call("GetObject", ask)?))
+        if why != "" { fail Broke { message: why } }
+        return
+    }
+    let step = p.tuning.chunk
+    let count = (size + step - 1) / step
+    let at: u64 = 0
+    let shared = c.clone()
+    while at < count {
+        let n = std.num.min(p.tuning.workers, count - at)
+        let first = at
+        let bad = std.sync.Atomic.new(false)
+        let parts = std.tasks.for_n_bounded(n, n) { k => if bad.load(.Acquire) { untried() } else { marked(get_part(shared, ask, range_of(first + k, step, count), "", 0, step, board), bad) } }
+        for q in parts { if q.why is .Some(w) && w != "" { fail Broke { message: w.clone() } } }
+        for q in parts { let why = put_out(body_of(.Map(q.row.clone()))); if why != "" { fail Broke { message: why } } }
+        at += n
+    }
+}
+
+/// Moves one thing, and says how that went.
+priv fn run_item(p: Plan, i: Item, mut c: Client, mut source: Client, board: view std.sync.Mutex<Board>) needs { Work, std.tasks.Tasks } {
+    let stream = p.is("is_stream")
+    let kind = p.verb(i)
+    let (from, to) = names_of(i, stream)
+    let r: Result<bool, Broke> = try {
+        match i.kind {
+            "upload" => if stream { upload_input(p, i, mut c, board)? } else { upload(p, i, mut c, board)?; if p.move_it { try { std.sys.Fs.remove(i.src)? } catch { std.sys.IoError { kind, .. } => fail broken_file(kind, i.src) } } }
+            "download" => if stream { download_output(p, i, mut c, board)? } else { download(p, i, mut c, board)?; if p.move_it { forget(p, i.src, mut source)? } }
+            "copy" => { copy(p, i, mut c, mut source, board)?; if p.move_it { forget(p, i.src, mut source)? } }
+            _ => if i.from_s3 { forget(p, i.src, mut c)? } else { try { std.sys.Fs.remove(i.src)? } catch { std.sys.IoError { kind, .. } => fail broken_file(kind, i.src) } }
+        }
+        .Ok(true)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(_) => board.with { mut b => b.done(kind, from, to) }
+        .Err(e) => board.with { mut b =>
+            b.broke(kind, from, to, e.message, (i.size ?? 0).to_i64() - e.moved.to_i64())
+        }
+    }
+}
+
+priv fn forget(p: Plan, path: str, mut c: Client) needs { Work } fails { Broke } {
+    let ask = Dict.new()
+    target(path, mut ask)?
+    payer(mut ask, p)
+    let _ = c.call("DeleteObject", ask)?
+}
+
+priv fn far(path: str) -> str { if is_s3(path) { path.clone() } else { "s3://$path" } }
+
+/// Both names of an item, as they are shown.
+priv fn names_of(i: Item, stream: bool) -> (str, Option<str>) needs { Vars } {
+    match i.kind {
+        "upload" => (if stream { "-" } else { relative_path(i.src) }, .Some(far(i.dest)))
+        "download" => (far(i.src), .Some(if stream { "-" } else { relative_path(i.dest) }))
+        "copy" => (far(i.src), .Some(far(i.dest)))
+        _ => (if i.from_s3 { far(i.src) } else { relative_path(i.src) }, .None)
+    }
+}
+
+/// Whether a thing can't be moved, with the warning it gives.
+priv fn stays(p: Plan, i: Item, mut warnings: Vec<str>) -> bool needs { Vars } {
+    if (i.kind == "copy" || i.kind == "download") && !p.is("force_glacier_transfer") {
+        let class = i.told.str_of("StorageClass")
+        if (class == "GLACIER" || class == "DEEP_ARCHIVE") && !i.told.str_of("Restore").contains("ongoing-request=\"false\"") {
+            if !p.is("ignore_glacier_warnings") { warnings.push("warning: Skipping file s3://${i.src}. Object is of storage class GLACIER. Unable to perform ${i.kind} operations on GLACIER objects. You must restore the object to be able to perform the operation. See aws s3 ${i.kind} help for additional parameter options to ignore or force these transfers.") }
+            return true
+        }
+    }
+    if i.kind == "download" && norm_path(i.key).starts_with("../") { warnings.push("warning: Skipping file ${i.key}. File references a parent directory."); return true }
+    if i.kind == "upload" && (i.size ?? 0) > 5497558138880 { let own = relative_path(i.src); warnings.push("warning: File $own exceeds s3 upload limit of 5.0 TiB.") }
+    false
+}
+
+/// `aws s3 cp`, `mv`, `rm` or `sync`.
+pub fn s3_transfer(root: Table, service: u64, a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let command = "${a.command[3..]}"
+    let c = client_for(root, service, top)?
+    let values = a.values.clone()
+    if command == "sync" { values.set("dir_op", .Bool(true)) }
+    let paths: Vec<str> = match values.copy_of("paths") { .List(l) => { let out: Vec<str> = []; for x in l { out.push(py_str(x)) }; out }, v => [py_str(v)] }
+    let kind = check_paths(root, top, command, mut values, mut paths)?
+    let src = paths[0].clone()
+    let dest = paths[paths.len() - 1].clone()
+    let source = c.clone()
+    if kind == "s3s3" && values.copy_of("source_region") is .Str(r) {
+        let g = top.g.clone()
+        g.endpoint = .None
+        source = Client.open(root, service, top.s, g, .Some(r.clone()), if g.sign { find_lender(top.s, g)? } else { Lender.none() })?
+    }
+    let p = Plan {
+        command: command.clone(), kind: match kind { "locals3" => "upload", "s3s3" => "copy", "s3local" => "download", _ => "delete" }, move_it: command == "mv", dir_op: values.copy_of("dir_op").truthy(),
+        tuning: tuning_of(top.s)?, mime: c.meta.str_of("mime"), algorithm: std.text.lower(top.s.setting("AWS_REQUEST_CHECKSUM_CALCULATION", "request_checksum_calculation")? ?? "when_supported") == "when_supported", values,
+    }
+    c.from_files = true
+    let how = if p.is("quiet") { SILENT } else if p.is("only_show_errors") { ONLY_ERRORS } else if p.values.copy_of("progress") is .Bool(false) { NO_PROGRESS } else { LOUD }
+    let board = Board.new(how, p.tuning.limit)
+    let (from, from_below) = end_of(src, p.dir_op)
+    let (to, to_below) = end_of(dest, p.dir_op)
+    let _ = from_below
+    if p.is("is_stream") {
+        let (place, key) = place_for(from, to, false, to_below, from.path)
+        let i = Item { src: from.path.clone(), dest: place, key, from_s3: from.s3, kind: p.kind.clone() }
+        return run_all(p, [i], move c, move source, move board)
+    }
+    let head = Dict.new()
+    payer(mut head, p)
+    customer_key(mut head, p)
+    if p.kind == "copy" && p.is("sse_c_copy_source") { head.set("SSECustomerAlgorithm", p.values.copy_of("sse_c_copy_source")); head.set("SSECustomerKey", p.values.copy_of("sse_c_copy_source_key")) }
+    let follow = !(p.values.copy_of("follow_symlinks") is .Bool(false))
+    let page_size: Option<str> = match p.values.copy_of("page_size") { .Null => .None, v => .Some(py_str(v)) }
+    let payer_name: Option<str> = match p.values.copy_of("request_payer") { .Str(s) => .Some(s.clone()), _ => .None }
+    let here_list = Lister { src: from.clone(), dest: to.clone(), dir_op: p.dir_op, below: to_below, kind: p.kind.clone(), follow, page_size: page_size.clone(), head, payer: payer_name.clone(), warnings: [] }
+    let items: Vec<Item> = match try here_list.all(mut source) {
+        .Ok(l) => l
+        .Err(e) => { for w in here_list.warnings { board.warning(w) }; board.fatal(e.message); return 1 }
+    }
+    items = kept_by(items, p.values.copy_of("filters"), src, dest, p.dir_op)?
+    let warnings = here_list.warnings.clone()
+    if command == "sync" {
+        let there_list = Lister { src: to, dest: from, dir_op: true, below: true, kind: "", follow, page_size, head: Dict.new(), payer: payer_name, warnings: [] }
+        let others: Vec<Item> = match try there_list.all(mut c) {
+            .Ok(l) => l
+            .Err(e) => { for w in warnings { board.warning(w) }; board.fatal(e.message); return 1 }
+        }
+        for w in there_list.warnings { warnings.push(w.clone()) }
+        items = compared(items, kept_by(others, p.values.copy_of("filters"), src, dest, true)?, p)
+    }
+    for w in warnings { board.warning(w) }
+    // What is wrong with the options is found when the first of them is used.
+    if items.len() > 0 && p.kind != "delete" && p.kind != "download" { match try object_params(p) { .Ok(_) => {}, .Err(e) => { board.fatal(e.message); return 1 } } }
+    let todo: Vec<Item> = []
+    for i in items {
+        let own: Vec<str> = []
+        let skip = stays(p, i, mut own)
+        for w in own { board.warning(w) }
+        if skip { continue }
+        if p.is("dryrun") { let (x, y) = names_of(i, false); board.dry(p.verb(i), x, y); continue }
+        board.queued(i.size)
+        todo.push(i.clone())
+    }
+    board.settle(todo.len())
+    run_all(p, todo, move c, move source, move board)
+}
+
+priv fn run_small(p: Plan, i: Item, c: Client, source: Client, board: view std.sync.Mutex<Board>) -> bool needs { Work, std.tasks.Tasks } {
+    let x = c.clone()
+    let y = source.clone()
+    run_item(p, i, mut x, mut y, board)
+    true
+}
+
+/// Runs everything there is to do, and says how the command ends.
+priv fn run_all(p: Plan, todo: Vec<Item>, move c: Client, move source: Client, move b: Board) -> u8 needs { Work, std.tasks.Tasks } {
+    let board = std.sync.Mutex.new(move b)
+    // The first goes alone: it gets the keys, and finds out where the bucket is.
+    if todo.len() > 0 { run_item(p, todo[0], mut c, mut source, board) }
+    let small: Vec<Item> = []
+    let large: Vec<Item> = []
+    for k in 1..std.num.max(todo.len(), 1u64) { if todo[k].kind != "delete" && (todo[k].size ?? 0) >= p.tuning.threshold { large.push(todo[k].clone()) } else { small.push(todo[k].clone()) } }
+    if small.len() > 0 {
+        let _ = std.tasks.for_n_bounded(small.len(), p.tuning.workers) { k => run_small(p, small[k], c, source, board) }
+    }
+    // The parts of what is large go at once, so the files themselves don't.
+    for i in large { run_item(p, i, mut c, mut source, board) }
+    let end = std.sync.Mutex.into_inner(move board)
+    if end.failed > 0 { 1 } else if end.warned > 0 { 2 } else { 0 }
+}

@@ -1,0 +1,508 @@
+/// From the words of a command line to what is printed.
+namespace aws
+
+/// What the options of the top level came to.
+pub struct Top {
+    pub values: Dict
+    pub s: Session
+    pub g: Globals
+    pub query: Option<Query> = .None
+    pub paginate: bool = true
+    pub words: Vec<str> = []
+}
+
+priv fn asked(d: Dict, key: str) -> Option<str> { match d.copy_of(key) { .Str(s) => .Some(s.clone()), .Num(s) => .Some(s.clone()), _ => .None } }
+
+priv const NOT_HERE: str = "is not supported by baws"
+
+/// Runs a command line, and says how it ended.
+pub fn run(words: Vec<str>) -> u8 needs { World } {
+    try { drive(words)? } catch { Stop { code, text } => { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)); code } }
+}
+
+priv fn drive(words: Vec<str>) -> u8 needs { World } fails { Stop } {
+    let root = root_table()
+    check_prompt(words)?
+    let aliases = load_aliases()
+    let (actions, names) = top_actions(root, aliases)
+    let p = try { parse_args(actions, words)? } catch { e => fail usage_stop(e) }
+    if p.version { print("${version_line(root)}\n"); return 0 }
+    let command = py_str(p.values.copy_of("command"))
+    let top = top_of(p.values)?
+    top.words = p.rest.clone()
+    if aliases.copy_of("toplevel") is .Map(own) {
+        if own.copy_of(command) is .Str(line) { return run_alias(root, actions, names, command, line.trim(), mut top)? }
+    }
+    dispatch(root, names, command, mut top)?
+}
+
+/// The arguments before a command, and the names of all commands.
+priv fn top_actions(root: Table, aliases: Dict) -> (Vec<Action>, Vec<str>) {
+    let actions: Vec<Action> = []
+    let at = root.meta_word(5)
+    for i in at..at + root.meta_word(6) { let a = root.arg(i); actions.push(action_of(root, a, a.required)) }
+    let names: Vec<str> = []
+    let from = root.meta_word(3)
+    for i in from..from + root.meta_word(4) { names.push(root.str(root.cmd(i).name)) }
+    let known = names.clone()
+    known.push("help")
+    if aliases.copy_of("toplevel") is .Map(own) { for k in own.keys { if !known.contains(k) { known.push(k.clone()) } } }
+    actions.push(Action { option: "", dest: "command", action: COMMAND, choices: known })
+    (actions, names)
+}
+
+priv fn dispatch(root: Table, names: Vec<str>, command: str, mut top: Top) -> u8 needs { World } fails { Stop } {
+    if command == "help" { return top_help(root, top)? }
+    let i: u64 = 0
+    while names[i] != command { i += 1 }
+    let c = root.cmd(root.meta_word(3) + i)
+    if c.op != 0 { return service_command(root, c.op - 1, command, mut top)? }
+    special_command(root, root, 0, c, command, mut top)?
+}
+
+pub fn unsupported(what: str) -> Stop { general("$what $NOT_HERE.") }
+
+pub fn print(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text)) }
+
+pub fn warn(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)) }
+
+priv fn check_prompt(words: Vec<str>) needs { World } fails { Stop } {
+    let on = words.contains("--cli-auto-prompt")
+    let off = words.contains("--no-cli-auto-prompt")
+    if on && off { fail bad_params("Both --cli-auto-prompt and --no-cli-auto-prompt cannot be specified at the same time.") }
+    if words.contains("help") || words.contains("--version") || off { return }
+    if on { fail unsupported("Auto-prompt") }
+    if std.text.lower(Vars.var("AWS_CLI_AUTO_PROMPT") ?? "") == "on" { fail unsupported("Auto-prompt") }
+}
+
+/// What `platform` and `distro` say of the machine.
+priv fn version_line(root: Table) -> str needs { Vars, std.sys.Fs } {
+    let meta = root.meta_word(0)
+    let env = Vars.var("AWS_EXECUTION_ENV")
+    let ran = match env { .Some(e) => " exec-env/$e", .None => "" }
+    let begin = "aws-cli/${root.field_str(meta, "version")} Python/${root.field_str(meta, "python")}"
+    let (system, release, arch) = Vars.kernel()
+    if std.os.target() is .MacOs { return "$begin $system/$release$ran source/$arch" }
+    let distro: str = "unknown"
+    let major: str = ""
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read("/etc/os-release") ?? []).split("\n") {
+        let cut = line.find("=") ?? line.len()
+        if cut == line.len() { continue }
+        let v = "${line[cut + 1..].trim()}"
+        let plain = v.replace("\"", "").replace("'", "")
+        if line.starts_with("ID=") { distro = std.text.lower(plain).replace(" ", "_") }
+        if line.starts_with("VERSION_ID=") { major = "${plain[..plain.find(".") ?? plain.len()]}" }
+    }
+    "$begin $system/$release$ran source/$arch.$distro${if major == "" { "" } else { ".$major" }}"
+}
+
+/// The handlers of `top-level-args-parsed` and `session-initialized`.
+priv fn top_of(values: Dict) -> Top needs { World } fails { Stop } {
+    let g = Globals {}
+    let query: Option<Query> = .None
+    if asked(values, "query") is .Some(text) {
+        query = .Some(try { parse_query(text)? } catch { BadQuery { message } => fail bad_params("Bad value for --query $text: $message") })
+    }
+    if asked(values, "endpoint_url") is .Some(u) {
+        if split_url(u).scheme == "" { fail bad_params("Bad value for --endpoint-url \"$u\": scheme is missing.  Must be of the form http://<hostname>/ or https://<hostname>/") }
+        g.endpoint = .Some(u.clone())
+    }
+    g.sign = values.copy_of("sign_request").truthy() || values.copy_of("sign_request").is_null()
+    if values.copy_of("verify_ssl") is .Bool(false) { fail unsupported("--no-verify-ssl") }
+    if asked(values, "ca_bundle") is .Some(path) { g.times.bundle = path.clone() }
+    if asked(values, "read_timeout") is .Some(t) { g.times.read = 1000 * seconds_of(t)? }
+    if asked(values, "connect_timeout") is .Some(t) { g.times.connect = 1000 * seconds_of(t)? }
+    let s = Session.load(asked(values, "profile"), asked(values, "region"))
+    let own: V = try { s.scoped()? } catch { _ => .Null }
+    if g.times.bundle == "" { g.times.bundle = Vars.var("AWS_CA_BUNDLE") ?? own.copy_of("ca_bundle").text_or("") }
+    let format = own.copy_of("cli_timestamp_format").text_or("iso8601")
+    match format { "wire" => g.wire_times = true, "iso8601" => {}, _ => fail bad_config("Unknown cli_timestamp_format value: $format, valid values are \"wire\" or \"iso8601\"") }
+    let blobs = asked(values, "cli_binary_format") ?? own.copy_of("cli_binary_format").text_or("base64")
+    match blobs { "raw-in-base64-out" => g.raw_blobs = true, "base64" => {}, _ => fail general(py_repr(blobs)) }
+    Top { values: values.clone(), s, g, query, paginate: !(values.copy_of("paginate") is .Bool(false)) }
+}
+
+priv fn seconds_of(t: str) -> u64 fails { Stop } {
+    match py_int(t) { .Some(n) => std.num.parse_u64(n) ?? 0, .None => fail general("invalid literal for int() with base 10: ${py_repr(t)}") }
+}
+
+// Aliases.
+priv fn load_aliases() -> Dict needs { Vars, std.sys.Fs } {
+    let path = expand_user("~/.aws/cli/alias")
+    if !(std.sys.Fs.exists(path) ?? false) { return Dict.new() }
+    try { read_ini(path)? } catch { _ => Dict.new() }
+}
+
+pub fn shell_quoted(s: str) -> str {
+    let plain = s != ""
+    for i in 0..s.len() { let b = s.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || is_digit(b) || b == '@' || b == '%' || b == '+' || b == '=' || b == ':' || b == ',' || b == '.' || b == '/' || b == '-' || b == '_') { plain = false } }
+    if plain { s.clone() } else { "'${s.replace("'", "'\"'\"'")}'" }
+}
+
+/// An alias that is a command of the shell.
+priv fn run_shell(line: str, words: Vec<str>) -> u8 needs { World } fails { Stop } {
+    let text = "${line[1..]}"
+    for w in words { text.push(" ${shell_quoted(w)}") }
+    let c = std.sys.command("/bin/sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, text)
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { kind, .. } => fail general("${os_error(kind)}: '/bin/sh'") }
+    match out.status { .Code { code } => code, .Signal { number } => 128 + number, _ => 1 }
+}
+
+/// What an alias stands for: a command, and `top` with its options and words.
+priv fn alias_top(actions: Vec<Action>, before: Vec<str>, name: str, line: str, top: Top) -> (str, Top) needs { World } fails { Stop } {
+    let .Some(own) = shell_split(line) else { fail general("Value of alias \"$name\" could not be parsed. Received error: No closing quotation when parsing:\n$line") }
+    let all = before.clone()
+    for w in own { all.push(w.clone()) }
+    let p = try { parse_args(actions, all)? } catch { e => fail usage_stop(e) }
+    let merged = top.values.clone()
+    for i in 0..p.values.len() {
+        let key = p.values.keys[i].clone()
+        let usual: V = .Null
+        for a in actions { if a.dest == key { usual = a.fallback.clone() } }
+        if key == "command" || same_value(usual, p.values.values[i]) { continue }
+        if key == "debug" || key == "profile" { fail general("Global parameter \"--$key\" detected in alias \"$name\" which is not supported in subcommand aliases.") }
+        merged.set(key, p.values.values[i].clone())
+    }
+    let next = top_of(merged)?
+    next.words = p.rest.clone()
+    for w in top.words { next.words.push(w.clone()) }
+    (py_str(p.values.copy_of("command")), next)
+}
+
+priv fn run_alias(root: Table, actions: Vec<Action>, names: Vec<str>, name: str, line: str, mut top: Top) -> u8 needs { World } fails { Stop } {
+    if line.starts_with("!") { return run_shell(line, top.words)? }
+    let (command, next) = alias_top(actions, [], name, line, top)?
+    // An alias may stand for another, but not for itself.
+    if command != name && load_aliases().copy_of("toplevel") is .Map(own) {
+        if own.copy_of(command) is .Str(other) { return run_alias(root, actions, names, command, other.trim(), mut next)? }
+    }
+    dispatch(root, names, command, mut next)?
+}
+
+// Services.
+pub fn sub_action(t: Table, from: u64, count: u64, dest: str, nargs: u64) -> Action {
+    let names: Vec<str> = []
+    for i in from..from + count { names.push(t.str(t.cmd(i).name)) }
+    Action { option: "", dest: dest.clone(), action: COMMAND, choices: names, nargs }
+}
+
+priv fn service_command(root: Table, i: u64, service: str, mut top: Top) -> u8 needs { World } fails { Stop } {
+    let t = service_table(i)
+    let from = t.meta_word(3)
+    let count = t.meta_word(4)
+    let which = sub_action(t, from, count, "operation", ONE)
+    let aliases = load_aliases()
+    let mine: V = .Null
+    for i in 0..aliases.len() { if std.text.join(aliases.keys[i].split_whitespace(), " ") == "command $service" { mine = aliases.values[i].clone() } }
+    let real = which.choices.clone()
+    if mine is .Map(d) { for k in d.keys { if !which.choices.contains(k) { which.choices.push(k.clone()) } } }
+    which.choices.push("help")
+    let p = try { parse_args([which], top.words)? } catch { e => fail usage_stop(e) }
+    let name = py_str(p.values.copy_of("operation"))
+    if name == "help" { return help(service)? }
+    top.words = p.rest.clone()
+    if mine.copy_of(name) is .Str(text) {
+        let line = "${text.trim()}"
+        if line.starts_with("!") { return run_shell(line, top.words)? }
+        let (_, next) = alias_top(top_actions(root, aliases).0, [service.clone()], name, line, top)?
+        if !real.contains(name) {
+            if next.words.len() > 0 && next.words[0] == name { fail general("maximum recursion depth exceeded") }
+            return service_command(root, i, service, mut next)?
+        }
+        // In place of an operation, the first word only names it again.
+        if next.words.len() > 0 { let _ = try next.words.remove(0) }
+        top = next
+    }
+    let at = from
+    while !t.is(t.cmd(at).name, name) { at += 1 }
+    let c = t.cmd(at)
+    if c.op == 0 { return special_command(root, t, i, c, "$service $name", mut top)? }
+    operation(root, t, i, c, service, name, .None, mut top)?
+}
+
+/// Runs an operation, or waits with it when `waiter` is one.
+pub fn operation(root: Table, t: Table, service: u64, c: Cmd, command: str, name: str, waiter: Option<str>, mut top: Top) -> u8 needs { World } fails { Stop } {
+    let op = t.op(c.op - 1)
+    let words = top.words.clone()
+    let eased = words.contains("--cli-input-json") || words.contains("--cli-input-yaml")
+    if index_of(words, "--generate-cli-skeleton") is .Some(k) { if k + 1 >= words.len() || words[k + 1] != "output" { eased = true } }
+    let args: Vec<Arg> = []
+    for i in c.args..c.args + c.arg_count { args.push(t.arg(i)) }
+    let actions: Vec<Action> = []
+    for a in args { if a.nargs != 99 { actions.push(action_of(t, a, a.required && !eased)) } }
+    if c.sub_count > 0 {
+        let sub = sub_words(t, c, args, words)?
+        if sub is .Some(found) { top.words = found.1.clone(); let k = c.subs; while !t.is(t.cmd(k).name, found.0) { k += 1 }; return special_command(root, t, service, t.cmd(k), "$command $name ${found.0}", mut top)? }
+    }
+    let page = if waiter.is_some() { "$command wait $name" } else { "$command $name" }
+    if words.len() == 1 && words[0] == "help" { return help(page)? }
+    if c.sub_count > 0 { actions.push(sub_action(t, c.subs, c.sub_count, "subcommand", MAYBE)) }
+    actions.push(Action { option: "", dest: "help", nargs: MAYBE })
+    let p = try { parse_args(actions, words)? } catch { e => fail usage_stop(e) }
+    let rest = p.rest.clone()
+    if asked(p.values, "help") is .Some(h) { if h == "help" { return help(page)? }; if h != "" { rest.push(h.clone()) } }
+    if rest.len() > 0 { fail unknown_options(rest) }
+
+    if op.pages != 0 { check_paging(t, op, args, p.values, mut top)? }
+    if op.more != 0 && t.field(op.more, "exclusive") != 0 { check_exclusive(t.value(t.field(op.more, "exclusive")), p.values)? }
+    check_together(command, name, args, t, p.values)?
+    let made = Made { params: Dict.new(), paging: Dict.new() }
+    for a in args {
+        let value = p.values.copy_of(t.str(a.py_name))
+        add_argument(t, op, a, command, name, value, p.values, top, mut made)?
+    }
+    load_input(p.values, mut made)?
+    if op.pages != 0 && top.paginate {
+        let own = page_inputs(t, op)
+        for k in made.params.keys { if own.contains(k) { top.paginate = false } }
+    }
+    let skeleton = asked(p.values, "generate_cli_skeleton") ?? ""
+    if skeleton == "input" { print(json_text(if op.input == 0 { V.Map(Dict.new()) } else { skeleton_of(t, op.input - 1, false, "", []) }, Style { indent: 4 })); print("\n"); return 0 }
+    if skeleton == "yaml-input" { fail unsupported("--generate-cli-skeleton yaml-input") }
+    if !top.g.raw_blobs && op.input != 0 { if decoded_blobs(t, op.input - 1, .Map(made.params.clone()))? is .Map(d) { made.params = d.clone() } }
+
+    let session = if skeleton == "output" { "" } else { match "$command $name" { "ssm start-session" => "ssm", "ecs execute-command" => "ecs", _ => "" } }
+    if session == "ecs" { if !plugin_there()? { return 0 } }
+    let lender = if top.g.sign { find_lender(top.s, top.g)? } else { Lender.none() }
+    let client = Client.open(root, service, top.s, top.g, top.s.region_or_own()?, move lender)?
+    if made.notes.get("root object") is .Some(root_object) {
+        let own = Dict.new()
+        own.push("Id", made.params.copy_of("Id"))
+        let now = client.must(client.op_named("GetDistributionConfig"), .Map(own), .None)?
+        made.params.set("IfMatch", now.copy_of("ETag"))
+        let config = match now.copy_of("DistributionConfig") { .Map(m) => m.clone(), _ => Dict.new() }
+        config.set("DefaultRootObject", root_object.to_owned())
+        made.params.set("DistributionConfig", .Map(config))
+    }
+    if skeleton == "output" {
+        client.rehearse(op, .Map(made.params.clone()))?
+        let v = if op.output == 0 { V.Map(Dict.new()) } else { skeleton_of(t, op.output - 1, true, "", []) }
+        if op.output != 0 { validate(t, op.output - 1, v)? }
+        return show(t.str(op.name), v, top)?
+    }
+    if session == "ssm" { return ssm_session(mut client, op, made.params, top)? }
+    if session == "ecs" { return ecs_session(mut client, op, made.params, top)? }
+    if waiter is .Some(w) { return wait_for(mut client, op, .Map(made.params.clone()), w)? }
+    if op.flags & OP_EVENTS_OUT != 0 { fail unsupported("Event stream output of $command $name") }
+    if op.pages != 0 && top.paginate {
+        let walk = Walk.open(move client, op, made.params, made.paging)?
+        return show_pages(t.str(op.name), mut walk, top)?
+    }
+    let v = client.must(op, .Map(made.params.clone()), made.outfile)?
+    let left = after_command(command, name, move v, made)?
+    show(t.str(op.name), left, top)?
+}
+
+pub fn index_of(words: Vec<str>, w: str) -> Option<u64> { for i in 0..words.len() { if words[i] == w { return .Some(i) } }; .None }
+
+/// The subcommand of an operation that has some, and the words without it.
+pub fn sub_words(t: Table, c: Cmd, args: Vec<Arg>, words: Vec<str>) -> Option<(str, Vec<str>)> fails { Stop } {
+    if words.len() == 1 && words[0] == "help" { return .None }
+    let actions: Vec<Action> = []
+    for a in args { if a.nargs != 99 { actions.push(action_of(t, a, false)) } }
+    actions.push(sub_action(t, c.subs, c.sub_count, "subcommand", MAYBE))
+    let p = try { parse_args(actions, words)? } catch { e => fail usage_stop(e) }
+    let .Some(name) = asked(p.values, "subcommand") else { return .None }
+    let out: Vec<str> = []
+    let gone = false
+    for w in words { if !gone && w == name { gone = true } else { out.push(w.clone()) } }
+    .Some((name.clone(), out))
+}
+
+/// The members a paged operation keeps for its pages.
+priv fn page_inputs(t: Table, op: Op) -> Vec<str> {
+    let at = t.field(op.pages, "input_token")
+    let out: Vec<str> = if t.node(at, 0) == 6 { t.names_in(at) } else { [t.str(t.node(at, 1))] }
+    let limit = t.field_str(op.pages, "limit_key")
+    if limit != "" { out.push(limit) }
+    out
+}
+
+priv fn check_paging(t: Table, op: Op, args: Vec<Arg>, values: Dict, mut top: Top) fails { Stop } {
+    let own = page_inputs(t, op)
+    for a in args {
+        if a.serialized == 0 || !own.contains(t.str(a.serialized)) { continue }
+        let key = t.str(a.py_name)
+        if key == "start_token" || key == "max_items" || values.copy_of(key).is_null() { continue }
+        top.paginate = false
+    }
+    if top.paginate { return }
+    let used: Vec<str> = []
+    for a in args {
+        if t.is_class(a, "PageArgument") && t.field_str(a.extra, "shadows") != "" { continue }
+        if values.copy_of(t.str(a.py_name)).truthy() { used.push(t.str(a.name)) }
+    }
+    let out: Vec<str> = []
+    for want in ["starting-token", "page-size", "max-items"] { if used.contains(want) { out.push("--$want") } }
+    if out.len() == 0 { return }
+    fail bad_params("Cannot specify --no-paginate along with pagination arguments: ${std.text.join(out, ", ")}")
+}
+
+/// What the arguments made.
+pub struct Made {
+    pub params: Dict
+    pub paging: Dict
+    pub outfile: Option<str> = .None
+    /// What is done with the answer, by the name of the argument.
+    pub notes: Dict = Dict { keys: [], values: [] }
+}
+
+priv fn add_argument(t: Table, op: Op, a: Arg, command: str, name: str, given: V, all: Dict, top: Top, mut made: Made) needs { World } fails { Stop } {
+    let option = if a.option != 0 { t.str(a.option) } else { t.str(a.name) }
+    let value = given.clone()
+    if !value.is_null() && !(a.extra != 0 && t.field_is(a.extra, "no_paramfile")) { value = load_param(option, value)? }
+    if a.kind == PLAIN || a.kind == LISTED || a.kind == SWITCH {
+        if value.is_null() || a.model == 0 { return }
+        if command == "lambda" && name == "update-function-code" && t.is(a.name, "zip-file") { check_zip(value)? }
+        let v = if a.kind == SWITCH && value is .Bool(_) { move value } else { unpack(t, option, a.model - 1, command, name, value)? }
+        made.params.set(t.str(a.serialized), move v)
+        return
+    }
+    if a.kind == CUSTOM { return }
+    if t.is_class(a, "PageArgument") {
+        if value.is_null() { return }
+        let member = t.field_str(a.extra, "shadows")
+        if !top.paginate && member != "" {
+            if t.member_named(t.shape(t.at_ref(op.input - 1).shape), member) is .Some(m) { made.params.set(member, unpack(t, option, m.to, command, name, value)?) }
+            return
+        }
+        let key = t.str(a.serialized)
+        if key == "MaxItems" { if py_str(value).starts_with("-") || py_str(value) == "0" { warn("warning: Non-positive values for --max-items may result in undefined behavior.\n") } }
+        made.paging.set(key, move value)
+        return
+    }
+    if t.is_class(a, "StreamingOutputArgument") { if value is .Str(path) { made.outfile = .Some(path.clone()) }; return }
+    if t.is_class(a, "CliInputJSONArgument") || t.is_class(a, "CliInputYAMLArgument") || t.is_class(a, "GenerateCliSkeletonArgument") { return }
+    special_argument(t, op, a, command, name, value, all, mut made)?
+}
+
+/// `--cli-input-json`: parameters that no argument gave.
+priv fn load_input(values: Dict, mut made: Made) needs { World } fails { Stop } {
+    let json = asked(values, "cli_input_json")
+    let yaml = asked(values, "cli_input_yaml")
+    if json.is_some() && yaml.is_some() { fail bad_params("Only one --cli-input- parameter may be specified.") }
+    let kind = if yaml.is_some() { "yaml" } else { "json" }
+    let given = if yaml.is_some() { yaml } else { json }
+    let .Some(text) = given else { return }
+    if try { param_file(text)? } catch { Unloadable { message } => fail general(message) } is .Some(v) { text = match v { .Bytes(b) => std.text.from_utf8_lossy(b), v => py_str(v) } }
+    let v: V = if kind == "yaml" { try { parse_yaml(text)? } catch { BadYaml { line, what } => fail bad_param("cli-input-yaml", "Invalid YAML received, or more of it than baws reads: $what in line $line.") } }
+        else { try { parse_json(text)? } catch { _ => fail bad_param("cli-input-json", "Invalid JSON received.") } }
+    let .Map(d) = v else { fail bad_param("--cli-input-$kind", "Invalid type: expecting map, received ${py_type(v)}") }
+    for i in 0..d.len() { if !made.params.has(d.keys[i]) { made.params.push(d.keys[i], d.values[i].clone()) } }
+}
+
+/// `ArgumentGenerator`: a value of each shape, with members' names for text in answers.
+pub fn skeleton_of(t: Table, at: u64, named: bool, name: str, stack: Vec<u64>) -> V {
+    let s = t.shape(t.at_ref(at).shape)
+    let deep = stack.clone()
+    deep.push(s.name)
+    match s.kind {
+        STRUCTURE => {
+            let out = Dict.new()
+            let times: u64 = 0
+            for n in deep { if n == s.name { times += 1 } }
+            if times > 1 { return .Map(out) }
+            for i in s.start..s.start + s.count { let m = t.member(i); out.push(t.str(m.name), skeleton_of(t, m.to, named, t.str(m.name), deep)) }
+            .Map(out)
+        }
+        LIST => .List([skeleton_of(t, s.a, named, if named { t.str(t.shape(t.at_ref(s.a).shape).name) } else { "" }, deep)])
+        MAP => { let out = Dict.new(); out.push("KeyName", skeleton_of(t, s.b, named, "", deep)); .Map(out) }
+        STRING => if named { .Str(name.clone()) } else { let all = t.names(s.choices); if all.len() > 0 { .Str(all[0].clone()) } else { .Str("") } }
+        INTEGER | LONG => .Num("0")
+        FLOAT | DOUBLE => .Float(0.0)
+        BOOLEAN => .Bool(true)
+        TIMESTAMP => .Str("1970-01-01T00:00:00")
+        _ => .Null
+    }
+}
+
+// What is printed.
+priv fn output_of(top: Top) -> str needs { Vars } fails { Stop } {
+    if asked(top.values, "output") is .Some(o) { return o.clone() }
+    top.s.setting("AWS_DEFAULT_OUTPUT", "output")? ?? "json"
+}
+
+priv fn searched(top: Top, move v: V) -> V fails { Stop } {
+    match top.query { .Some(q) => try { q.search(v)? } catch { BadQuery { message } => fail general(message) }, .None => v }
+}
+
+priv fn known_output(o: str) fails { Stop } { match o { "json" | "text" | "table" | "yaml" | "yaml-stream" => {}, _ => fail general("Unknown output type: $o") } }
+
+/// Prints an answer as `--output` and `--query` say.
+pub fn show(name: str, move v: V, top: Top) -> u8 needs { World } fails { Stop } {
+    let o = output_of(top)?
+    known_output(o)?
+    let out = searched(top, move v)?
+    match o {
+        "json" => if !(out is .Map(d) && d.len() == 0) { put(top, "${json_text(out, PRETTY)}\n")? }
+        "yaml" => if !(out is .Map(d) && d.len() == 0) { put(top, yaml_text(out))? }
+        "yaml-stream" => if !(out is .Map(d) && d.len() == 0) { put(top, yaml_text(.List([out])))? }
+        "text" => put(top, text_output(out))?
+        _ => {
+            let color = match asked(top.values, "color") ?? "auto" { "on" => true, "off" => false, _ => std.sys.Stdio.is_tty(1) }
+            put(top, table_output(name, out, color, terminal_width())?)?
+        }
+    }
+    0
+}
+
+pub fn terminal_width() -> u64 needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    match size { .Some(s) => s.cols.to_u64(), .None => 80 }
+}
+
+priv fn show_pages(name: str, mut w: Walk, top: Top) -> u8 needs { World } fails { Stop } {
+    let o = output_of(top)?
+    known_output(o)?
+    if o == "text" {
+        let first = true
+        while w.next()? is .Some(page) {
+            let part = w.part(page, first)?
+            first = false
+            put(top, text_output(searched(top, part)?))?
+        }
+        if w.resume is .Some(token) {
+            let inner = Dict.new()
+            inner.push("NextToken", text_of(token))
+            let outer = Dict.new()
+            outer.push("NextToken", .Map(inner))
+            put(top, text_output(searched(top, .Map(outer))?))?
+        }
+        return 0
+    }
+    if o == "yaml-stream" {
+        while w.next()? is .Some(page) { put(top, yaml_text(.List([searched(top, page.clone())?])))? }
+        return 0
+    }
+    let v = w.whole()?
+    show(name, move v, top)?
+}
+
+/// Writes out, through a pager when a person is looking.
+pub fn put(top: Top, text: str) needs { World } fails { Stop } {
+    if text == "" { return }
+    if !std.sys.Stdio.is_tty(1) || top.values.copy_of("no_cli_pager").truthy() { print(text); return }
+    let pager = match Vars.var("AWS_PAGER") { .Some(p) => p.clone(), .None => match top.s.setting("", "cli_pager")? { .Some(p) => p.clone(), .None => Vars.var("PAGER") ?? "less" } }
+    if pager == "" || !page_through("LESS=$${LESS-FRX} exec $pager", text) { print(text) }
+}
+
+/// Runs the line of a shell that begins a pager, and gives it a text. False when that can't be done.
+pub fn page_through(line: str, text: str) -> bool needs { World } {
+    // The pager reads what is in a file that is gone before it is opened by anyone else.
+    let name = match try std.Uuid.v4() { .Ok(u) => u.text(), .Err(_) => return false }
+    let path = "${Vars.var("TMPDIR") ?? "/tmp"}/aws-$name"
+    if (try write_private(path, text)).is_err() { return false }
+    let c = std.sys.command("/bin/sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "exec 3<${shell_quoted(path)}; rm -f ${shell_quoted(path)}; $line <&3 3<&-")
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let _ = try std.sys.Process.run_status(c)
+    true
+}

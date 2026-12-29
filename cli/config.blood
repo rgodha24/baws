@@ -1,0 +1,201 @@
+/// The shared config files, and settings as the reference looks them up: environment, then profile.
+namespace aws
+
+priv struct BadConfig { path: str }
+
+/// Splits as a shell does; `None` for a quote that never ends.
+pub fn shell_split(s: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let started = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if quote != 0 {
+            if b == quote { quote = 0 }
+            else if b == '\\' && quote == '"' && i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\\') { word.push(s.byte(i)); i += 1 }
+            else { word.push(b) }
+        } else if b == '\'' || b == '"' { quote = b; started = true }
+        else if b == '\\' {
+            if i >= s.len() { return .None }
+            word.push(s.byte(i))
+            i += 1
+            started = true
+        } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if started { out.push(std.text.from_utf8_lossy(word)); word = []; started = false }
+        } else { word.push(b); started = true }
+    }
+    if quote != 0 { return .None }
+    if started { out.push(std.text.from_utf8_lossy(word)) }
+    .Some(out)
+}
+
+/// `RawConfigParser().read(path)`: sections of options, whose values are text or, indented below, options again.
+priv fn read_ini(path: str) -> Dict needs { Vars, std.sys.Fs } fails { BadConfig } {
+    let sections = Dict.new()
+    let shared = Dict.new()
+    let real = expand_user(expand_vars(path))
+    let data = std.sys.Fs.read(real) ?? []
+    let text = try { std.text.from_utf8(data)? } catch { _ => fail BadConfig { path: real } }
+    if text.starts_with("\u{feff}") { fail BadConfig { path: real } }
+    let section: Option<str> = .None
+    let option: str = ""
+    let value: str = ""
+    let level: u64 = 0
+    let now = Dict.new()
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let line = raw.trim()
+        if line == "" { if section.is_some() && option != "" { value.push("\n") }; continue }
+        if line.starts_with("#") || line.starts_with(";") { continue }
+        let indent: u64 = 0
+        while indent < raw.len() && (raw.byte(indent) == ' ' || raw.byte(indent) == '\t') { indent += 1 }
+        if section.is_some() && option != "" && indent > level { value.push("\n"); value.push(line); continue }
+        level = indent
+        if option != "" { now.push(option, .Str(value.trim_end())); option = ""; value = "" }
+        if line.starts_with("[") && (line.find("]") ?? 0) > 1 {
+            if section is .Some(name) { if name == "DEFAULT" { shared = now.clone() } else { sections.push(name, .Map(now.clone())) } }
+            now = Dict.new()
+            let end = line.len()
+            while line.byte(end - 1) != ']' { end -= 1 }
+            let name = "${line[1..end - 1]}"
+            if sections.has(name) { fail BadConfig { path: real } }
+            section = .Some(name)
+            continue
+        }
+        if section.is_none() { fail BadConfig { path: real } }
+        let cut: u64 = 0
+        while cut < line.len() && line.byte(cut) != '=' && line.byte(cut) != ':' { cut += 1 }
+        if cut == line.len() || cut == 0 { fail BadConfig { path: real } }
+        option = std.text.lower(line[..cut].trim())
+        if option == "" || now.has(option) { fail BadConfig { path: real } }
+        value = line[cut + 1..].trim()
+    }
+    if option != "" { now.push(option, .Str(value.trim_end())) }
+    if section is .Some(name) { if name == "DEFAULT" { shared = now.clone() } else { sections.push(name, .Map(now.clone())) } }
+    let out = Dict.new()
+    for i in 0..sections.len() {
+        let own = Dict.new()
+        if sections.values[i] is .Map(d) {
+            for j in 0..d.len() { own.push(d.keys[j], nested(d.values[j], real)?) }
+            for j in 0..shared.len() { if !own.has(shared.keys[j]) { own.push(shared.keys[j], nested(shared.values[j], real)?) } }
+        }
+        out.push(sections.keys[i], .Map(own))
+    }
+    out
+}
+
+/// A value that starts on the next line is options again.
+priv fn nested(v: V, path: str) -> V fails { BadConfig } {
+    let text = match v { .Str(s) => s.clone(), _ => return v.clone() }
+    if !text.starts_with("\n") { return v.clone() }
+    let out = Dict.new()
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line == "" { continue }
+        let cut = line.find("=") ?? line.len()
+        if cut == line.len() { fail BadConfig { path: path.clone() } }
+        out.set(line[..cut].trim(), text_of(line[cut + 1..].trim()))
+    }
+    .Map(out)
+}
+
+/// What a command knows of its surroundings: the options of the top level, and the config files.
+pub struct Session {
+    pub profile: Option<str>
+    pub place: Option<str>
+    /// Of the config file and the credentials file together.
+    pub profiles: Dict
+    /// Of the config file alone.
+    pub own_profiles: Dict
+    /// Of the credentials file alone.
+    pub credentials: Dict
+    pub sso_sessions: Dict
+    pub services: Dict
+    /// The other sections: `plugins`, `preview`.
+    pub others: Dict
+    /// A file that does not parse.
+    pub broken: Option<str> = .None
+    pub credentials_broken: Option<str> = .None
+}
+
+pub fn config_path() -> str needs { Vars } { Vars.var("AWS_CONFIG_FILE") ?? "~/.aws/config" }
+
+pub fn credentials_path() -> str needs { Vars } { Vars.var("AWS_SHARED_CREDENTIALS_FILE") ?? "~/.aws/credentials" }
+
+pub fn Session.load(profile: Option<str>, place: Option<str>) -> Session needs { Vars, std.sys.Fs } {
+    let s = Session { profile: profile.clone(), place: place.clone(), profiles: Dict.new(), own_profiles: Dict.new(), credentials: Dict.new(), sso_sessions: Dict.new(), services: Dict.new(), others: Dict.new() }
+    let read = try { read_ini(config_path())? } catch { BadConfig { path } => { s.broken = .Some("Unable to parse config file: $path"); Dict.new() } }
+    for i in 0..read.len() {
+        let key = read.keys[i].clone()
+        let held = read.values[i].clone()
+        if key.starts_with("profile") { if named(key) is .Some(n) { s.own_profiles.set(n, move held) } }
+        else if key.starts_with("sso-session") { if named(key) is .Some(n) { s.sso_sessions.set(n, move held) } }
+        else if key.starts_with("services") { if named(key) is .Some(n) { s.services.set(n, move held) } }
+        else if key == "default" { s.own_profiles.set("default", move held) }
+        else { s.others.set(key, move held) }
+    }
+    s.profiles = s.own_profiles.clone()
+    s.credentials = try { read_ini(credentials_path())? } catch { BadConfig { path } => { s.credentials_broken = .Some("Unable to parse config file: $path"); Dict.new() } }
+    for i in 0..s.credentials.len() {
+        let name = s.credentials.keys[i].clone()
+        let both = match s.profiles.copy_of(name) { .Map(d) => d.clone(), _ => Dict.new() }
+        if s.credentials.values[i] is .Map(d) { for j in 0..d.len() { both.set(d.keys[j], d.values[j].clone()) } }
+        s.profiles.set(name, .Map(both))
+    }
+    s
+}
+
+/// The name in `profile name`.
+priv fn named(key: str) -> Option<str> {
+    let .Some(parts) = shell_split(key) else { return .None }
+    if parts.len() == 2 { .Some(parts[1].clone()) } else { .None }
+}
+
+/// The profile that was asked for by name.
+pub fn Session.asked_profile(s: Session) -> Option<str> needs { Vars } {
+    if s.profile is .Some(p) { return .Some(p.clone()) }
+    if Vars.var("AWS_PROFILE") is .Some(p) { return .Some(p.clone()) }
+    Vars.var("AWS_DEFAULT_PROFILE")
+}
+
+pub fn Session.profile_name(s: Session) -> str needs { Vars } {
+    match s.asked_profile() { .Some(p) => if p == "" { "default" } else { p.clone() }, .None => "default" }
+}
+
+/// The options of the profile in use.
+pub fn Session.scoped(s: Session) -> V needs { Vars } fails { Stop } {
+    if s.broken is .Some(why) { fail general(why) }
+    if s.credentials_broken is .Some(why) { fail general(why) }
+    match s.asked_profile() {
+        .None => match s.profiles.copy_of("default") { .Null => .Map(Dict.new()), v => v }
+        .Some(name) => match s.profiles.copy_of(name) { .Null => fail general("The config profile ($name) could not be found"), v => v }
+    }
+}
+
+/// A setting of the environment or else of the profile.
+pub fn Session.setting(s: Session, env: str, key: str) -> Option<str> needs { Vars } fails { Stop } {
+    if env != "" { if Vars.var(env) is .Some(v) { return .Some(v.clone()) } }
+    if key == "" { return .None }
+    let own = s.scoped()?
+    match own.get(key) { .Some(v) => match v { .Str(t) => .Some(t.clone()), _ => .None }, .None => .None }
+}
+
+pub fn is_true(v: Option<str>) -> bool { match v { .Some(t) => std.text.lower(t) == "true", .None => false } }
+
+/// A setting below `s3`.
+pub fn Session.s3_setting(s: Session, key: str) -> Option<str> needs { Vars } fails { Stop } {
+    let own = s.scoped()?
+    match own.get("s3") {
+        .Some(v) => match v { .Map(d) => match d.get(key) { .Some(x) => .Some(py_str(x)), .None => .None }, _ => .None }
+        .None => .None
+    }
+}
+
+/// The region of `--region`, the environment or the profile. A machine's own is asked for elsewhere.
+pub fn Session.region_name(s: Session) -> Option<str> needs { Vars } fails { Stop } {
+    if s.place is .Some(r) { return .Some(r.clone()) }
+    if Vars.var("AWS_REGION") is .Some(r) { return .Some(r.clone()) }
+    s.setting("AWS_DEFAULT_REGION", "region")?
+}

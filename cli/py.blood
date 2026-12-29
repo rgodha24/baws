@@ -1,0 +1,270 @@
+/// What Python prints for its values, and how it reads numbers.
+namespace aws
+
+/// `repr(f)`: the shortest digits that read back as `f`, with an exponent below 1e-4 and from 1e16.
+pub fn py_float(f: f64) -> str {
+    if f.is_nan() { return "nan" }
+    if f == 1.0 / 0.0 { return "inf" }
+    if f == -1.0 / 0.0 { return "-inf" }
+    let shown = "$f"
+    let out: str = ""
+    let i: u64 = 0
+    if shown.starts_with("-") { out.push("-"); i = 1 }
+    // The digits, and where the point is after the first of them.
+    let digits: str = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    while i < shown.len() {
+        let b = shown.byte(i)
+        if b == '.' { seen_point = true }
+        else if b == 'e' || b == 'E' { exponent = std.num.parse_i64(if shown.byte(i + 1) == '+' { shown[i + 2..] } else { shown[i + 1..] }) ?? 0; break }
+        else {
+            if !seen_point { point += 1 }
+            std.text.push_byte(mut digits, b)
+        }
+        i += 1
+    }
+    let lead: u64 = 0
+    while lead < digits.len() && digits.byte(lead) == '0' { lead += 1 }
+    let last = digits.len()
+    while last > lead && digits.byte(last - 1) == '0' { last -= 1 }
+    if lead == last { out.push("0.0"); return out }
+    let d = "${digits[lead..last]}"
+    // The value is 0.d * 10^e.
+    let e = point - lead.to_i64() + exponent
+    if e > 16 || e <= -4 {
+        out.push(d[..1])
+        if d.len() > 1 { out.push("."); out.push(d[1..]) }
+        let x = e - 1
+        out.push(if x < 0 { "e-" } else { "e+" })
+        let n = (if x < 0 { -x } else { x }).to_u64()
+        if n < 10 { out.push("0") }
+        out.push_u64(n)
+        return out
+    }
+    if e <= 0 {
+        out.push("0.")
+        for _ in 0..(-e).to_u64() { out.push("0") }
+        out.push(d)
+    } else if e.to_u64() >= d.len() {
+        out.push(d)
+        for _ in 0..e.to_u64() - d.len() { out.push("0") }
+        out.push(".0")
+    } else {
+        out.push(d[..e.to_u64()])
+        out.push(".")
+        out.push(d[e.to_u64()..])
+    }
+    out
+}
+
+/// `repr(s)`.
+pub fn py_repr(s: str) -> str {
+    let quote: str = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out: str = ""
+    out.push(quote)
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c == '\\' { out.push("\\\\") }
+        else if c == quote.byte(0).to_u32() { out.push("\\"); out.push(quote) }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 32 || c == 127 || c >= 128 && c < 161 || c == 0xad { out.push("\\x"); out.push(hex_wide(c.to_u64(), 2)) }
+        else if c >= 0x2000 && c <= 0x200f || c >= 0x2028 && c <= 0x202f || c == 0xfeff || c >= 0xe000 && c <= 0xf8ff { out.push("\\u"); out.push(hex_wide(c.to_u64(), 4)) }
+        else { out.push(s[i..i + d.len]) }
+        i += d.len
+    }
+    out.push(quote)
+    out
+}
+
+priv fn hex_wide(n: u64, width: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(n, width, .Lower)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// `repr(v)`.
+pub fn py_show(v: V) -> str {
+    match v {
+        .Null => "None"
+        .Bool(b) => if b { "True" } else { "False" }
+        .Num(n) => n.clone()
+        .Float(f) => py_float(f)
+        .Str(s) => py_repr(s)
+        .Bytes(b) => bytes_repr(b)
+        .File(p) => "<_io.BufferedReader name=${py_repr(p)}>"
+        .List(items) => {
+            let out: str = "["
+            for i in 0..items.len() { if i > 0 { out.push(", ") }; out.push(py_show(items[i])) }
+            out.push("]")
+            out
+        }
+        .Map(d) => {
+            let out: str = "{"
+            for i in 0..d.len() { if i > 0 { out.push(", ") }; out.push(py_repr(d.keys[i])); out.push(": "); out.push(py_show(d.values[i])) }
+            out.push("}")
+            if d.ordered { if d.len() == 0 { "OrderedDict()" } else { "OrderedDict($out)" } } else { out }
+        }
+    }
+}
+
+priv fn bytes_repr(b: [u8]) -> str {
+    let single = false
+    let double = false
+    for c in b { if c == '\'' { single = true }; if c == '"' { double = true } }
+    let quote: u8 = if single && !double { '"' } else { '\'' }
+    let out: str = "b"
+    std.text.push_byte(mut out, quote)
+    for c in b {
+        if c == '\\' || c == quote { out.push("\\"); std.text.push_byte(mut out, c) }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 32 || c >= 127 { out.push("\\x"); out.push(hex_wide(c.to_u64(), 2)) }
+        else { std.text.push_byte(mut out, c) }
+    }
+    std.text.push_byte(mut out, quote)
+    out
+}
+
+/// `str(v)`: a string is itself.
+pub fn py_str(v: V) -> str { match v { .Str(s) => s.clone(), _ => py_show(v) } }
+
+/// `str(type(v))`.
+pub fn py_type(v: V) -> str {
+    match v {
+        .Null => "<class 'NoneType'>"
+        .Bool(_) => "<class 'bool'>"
+        .Num(_) => "<class 'int'>"
+        .Float(_) => "<class 'float'>"
+        .Str(_) => "<class 'str'>"
+        .Bytes(_) => "<class 'bytes'>"
+        .List(_) => "<class 'list'>"
+        .Map(d) => if d.ordered { "<class 'collections.OrderedDict'>" } else { "<class 'dict'>" }
+        .File(_) => "<class '_io.BufferedReader'>"
+    }
+}
+
+/// `int(s)`, whatever its size.
+pub fn py_int(s: str) -> Option<str> {
+    let t = s.trim()
+    let minus = t.starts_with("-")
+    let body = if minus || t.starts_with("+") { "${t[1..]}" } else { t }
+    let digits: str = ""
+    let before: u8 = '_'
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == '_' { if before == '_' { return .None } }
+        else if b >= '0' && b <= '9' { std.text.push_byte(mut digits, b) }
+        else { return .None }
+        before = b
+    }
+    if before == '_' { return .None }
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits.byte(lead) == '0' { lead += 1 }
+    let n = "${digits[lead..]}"
+    .Some(if minus && n != "0" { "-$n" } else { n })
+}
+
+/// `float(s)`.
+pub fn py_parse_float(s: str) -> Option<f64> {
+    let t = std.text.lower(s.trim())
+    let bare = if t.starts_with("-") || t.starts_with("+") { "${t[1..]}" } else { t.clone() }
+    let sign: f64 = if t.starts_with("-") { -1.0 } else { 1.0 }
+    if bare == "inf" || bare == "infinity" { return .Some(sign / 0.0) }
+    if bare == "nan" { return .Some(0.0 / 0.0) }
+    let any = false
+    let clean: str = ""
+    for i in 0..bare.len() {
+        let b = bare.byte(i)
+        if b == '_' { if i == 0 || i + 1 == bare.len() || !is_digit(bare.byte(i - 1)) || !is_digit(bare.byte(i + 1)) { return .None }; continue }
+        if is_digit(b) { any = true }
+        else if !(b == '.' || b == 'e' && any || (b == '+' || b == '-') && i > 0 && bare.byte(i - 1) == 'e') { return .None }
+        std.text.push_byte(mut clean, b)
+    }
+    if !any { return .None }
+    if clean.starts_with(".") { clean = "0$clean" }
+    if clean.ends_with(".") { clean.push("0") }
+    let fixed = clean.replace(".e", ".0e")
+    match move try std.num.parse_f64(fixed) { .Ok(f) => .Some(sign * f), .Err(_) => .None }
+}
+
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `len(s)`: its characters.
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// `'%-Ns' % s`.
+pub fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = char_count(s)
+    while n < width { out.push(" "); n += 1 }
+    out
+}
+
+/// Whether the integer `a` is less than `b`, in digits.
+pub fn num_less(a: str, b: str) -> bool {
+    let am = a.starts_with("-")
+    let bm = b.starts_with("-")
+    if am != bm { return am }
+    if a.len() != b.len() { return (a.len() < b.len()) != am }
+    if am { b < a } else { a < b }
+}
+
+// `difflib.get_close_matches(word, choices, cutoff=0.8)`.
+
+/// How alike two strings are, as `SequenceMatcher(None, a, b).ratio()` has it.
+priv fn alike(a: [u32], b: [u32]) -> f64 {
+    let total = a.len + b.len
+    if total == 0 { return 1.0 }
+    2.0 * matched(a, b).to_f64() / total.to_f64()
+}
+
+/// The size of the longest common block and of those on both sides of it.
+priv fn matched(a: [u32], b: [u32]) -> u64 {
+    if a.len == 0 || b.len == 0 { return 0 }
+    let best: (u64, u64, u64) = (0, 0, 0)
+    let runs: Vec<u64> = Vec.filled(b.len + 1, 0u64)
+    for i in 0..a.len {
+        let j = b.len
+        while j > 0 {
+            j -= 1
+            let n = if a[i] == b[j] { runs[j] + 1 } else { 0 }
+            runs[j + 1] = n
+            // The earliest in `a`, then in `b`, of the longest.
+            if n > 0 && (n > best.2 || n == best.2 && i + 1 - n == best.0 && j + 1 - n < best.1) { best = (i + 1 - n, j + 1 - n, n) }
+        }
+    }
+    if best.2 == 0 { return 0 }
+    best.2 + matched(a[..best.0], b[..best.1]) + matched(a[best.0 + best.2..], b[best.1 + best.2..])
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() { let d = std.text.decode_char(s, i); let c: u32 = d.c; out.push(c); i += d.len }
+    out
+}
+
+pub fn close_matches(word: str, choices: Vec<str>) -> Vec<str> {
+    let w = scalars(word)
+    let found: Vec<(f64, str)> = []
+    for c in choices {
+        let score = alike(scalars(c), w)
+        if score >= 0.8 { found.push((score, c.clone())) }
+    }
+    // The best three; of equal ones, the greater string first.
+    found.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { b.1.cmp(a.1) } }
+    let out: Vec<str> = []
+    for f in found { if out.len() < 3 { out.push(f.1.clone()) } }
+    out
+}

@@ -1,0 +1,217 @@
+/// The shorthand of the reference: `Key=value,Other=[a,b]`.
+namespace aws
+
+pub struct BadShorthand { pub message: str }
+
+priv struct Short { text: str, at: u64 = 0, files: bool = false }
+
+priv fn Short.done(p: Short) -> bool { p.at >= p.text.len() }
+
+/// The byte here; 0 at the end.
+priv fn Short.here(p: Short) -> u8 { if p.at < p.text.len() { p.text.byte(p.at) } else { 0 } }
+
+/// Whether the next character is `b`, which the end never is.
+priv fn Short.is(p: Short, b: u8) -> bool { p.at < p.text.len() && p.text.byte(p.at) == b }
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+priv fn Short.blanks(mut p: Short) { while p.at < p.text.len() && is_blank(p.text.byte(p.at)) { p.at += 1 } }
+
+/// The input with a mark under the place that was not right.
+priv fn Short.place(p: Short, at: u64) -> str {
+    let from: u64 = 0
+    for i in 0..at { if p.text.byte(i) == '\n' { from = i + 1 } }
+    let end = p.text.find_from("\n", at) ?? p.text.len()
+    let out: str = "${p.text[..end]}\n"
+    for _ in 0..char_count(p.text[from..at]) { out.push(" ") }
+    out.push("^")
+    out.push(p.text[end..])
+    out
+}
+
+priv fn Short.wrong(p: Short, want: str, got: str) fails { BadShorthand } {
+    fail BadShorthand { message: "Expected: '$want', received: '$got' for input:\n ${p.place(std.num.min(p.at, p.text.len()))}" }
+}
+
+priv fn Short.expect(mut p: Short, want: str, blanks: bool) fails { BadShorthand } {
+    if blanks { p.blanks() }
+    if p.done() { p.wrong(want, "EOF")? }
+    if p.here() != want.byte(0) {
+        let d = std.text.decode_char(p.text, p.at)
+        p.wrong(want, p.text[p.at..p.at + d.len])?
+    }
+    p.at += 1
+    if blanks { p.blanks() }
+}
+
+/// `parser.parse(text)`.
+pub fn parse_shorthand(text: str) -> Dict needs { Vars, std.sys.Fs } fails { BadShorthand, Unloadable } {
+    let p = Short { text: text.clone() }
+    let out = Dict.new()
+    let (key, value) = p.pair()?
+    out.set(key, move value)
+    let last = p.at
+    while !p.done() {
+        p.expect(",", true)?
+        let (key, value) = p.pair()?
+        if out.has(key) {
+            fail BadShorthand { message: "Second instance of key \"$key\" encountered for input:\n${p.place(std.num.min(last + 1, p.text.len()))}\nThis is often because there is a preceding \",\" instead of a space." }
+        }
+        out.push(key, move value)
+        last = p.at
+    }
+    out
+}
+
+/// Reads the `=` after a key, and whether an `@` says its value can be a file.
+priv fn Short.equals(mut p: Short) fails { BadShorthand } {
+    p.blanks()
+    p.files = p.is('@')
+    if p.files { p.at += 1 }
+    p.expect("=", true)?
+}
+
+priv fn Short.pair(mut p: Short) -> (str, V) needs { Vars, std.sys.Fs } fails { BadShorthand, Unloadable } {
+    let key = p.key()
+    p.equals()?
+    let value: V = if p.done() { text_of("") }
+        else if p.is('[') { p.list()? }
+        else if p.is('{') { p.hash()? }
+        else { p.commas()? }
+    (key, value)
+}
+
+priv fn Short.key(mut p: Short) -> str {
+    let from = p.at
+    while !p.done() {
+        let b = p.here()
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '-' && b <= ':' || b == '_' || b == '#') { break }
+        p.at += 1
+    }
+    "${p.text[from..p.at]}"
+}
+
+priv fn Short.commas(mut p: Short) -> V needs { Vars, std.sys.Fs } fails { BadShorthand, Unloadable } {
+    let first = p.first()?
+    p.blanks()
+    if !p.is(',') { return first }
+    p.expect(",", true)?
+    let all: Vec<V> = [first.clone()]
+    loop {
+        let more = try {
+            let v = p.second()?
+            p.blanks()
+            if p.done() { all.push(move v); false } else {
+                p.expect(",", true)?
+                all.push(move v)
+                true
+            }
+        } catch {
+            BadShorthand { message } => {
+                if p.done() { fail BadShorthand { message } }
+                // That was the next key.
+                while p.at > 0 && !p.is(',') { p.at -= 1 }
+                false
+            }
+            e => fail e
+        }
+        if !more { break }
+    }
+    if all.len() == 1 { first } else { .List(all) }
+}
+
+priv fn Short.list(mut p: Short) -> V needs { Vars, std.sys.Fs } fails { BadShorthand, Unloadable } {
+    p.expect("[", true)?
+    let out: Vec<V> = []
+    while !p.is(']') {
+        out.push(p.inner()?)
+        p.blanks()
+        if !p.is(']') { p.expect(",", false)?; p.blanks() }
+    }
+    p.expect("]", false)?
+    .List(out)
+}
+
+priv fn Short.inner(mut p: Short) -> V needs { Vars, std.sys.Fs } fails { BadShorthand, Unloadable } {
+    if p.is('[') { p.list()? } else if p.is('{') { p.hash()? } else { p.first()? }
+}
+
+priv fn Short.hash(mut p: Short) -> V needs { Vars, std.sys.Fs } fails { BadShorthand, Unloadable } {
+    p.expect("{", true)?
+    let out = Dict.new()
+    while !p.is('}') {
+        let key = p.key()
+        p.equals()?
+        let v = p.inner()?
+        p.blanks()
+        if !p.is('}') { p.expect(",", false)?; p.blanks() }
+        out.set(key, move v)
+    }
+    p.expect("}", false)?
+    .Map(out)
+}
+
+/// A value read, or the file it names.
+priv fn Short.value(p: Short, text: str) -> V needs { Vars, std.sys.Fs } fails { Unloadable } {
+    if p.files { if param_file(text)? is .Some(v) { return v.clone() } }
+    .Str(text.clone())
+}
+
+priv fn Short.first(mut p: Short) -> V needs { Vars, std.sys.Fs } fails { BadShorthand, Unloadable } {
+    if p.is('\'') || p.is('"') { let text = p.quoted()?; return p.value(text)? }
+    let text = p.word(true)
+    p.value(text)?
+}
+
+priv fn Short.second(mut p: Short) -> V needs { Vars, std.sys.Fs } fails { BadShorthand, Unloadable } {
+    if p.is('\'') || p.is('"') { let text = p.quoted()?; return p.value(text)? }
+    let from = p.at
+    let text = p.word(false)
+    if p.at == from { p.wrong("<second>", "<none>")? }
+    p.value(text)?
+}
+
+priv fn Short.quoted(mut p: Short) -> str fails { BadShorthand } {
+    let quote = p.here()
+    let i = p.at + 1
+    // Where it ends: a quote with no backslash before it, or else the last of any.
+    let end: Option<u64> = .None
+    while i < p.text.len() {
+        if p.text.byte(i) == '\\' && i + 1 < p.text.len() && p.text.byte(i + 1) == quote { end = .Some(i + 1); i += 2; continue }
+        if p.text.byte(i) == quote { end = .Some(i); break }
+        i += 1
+    }
+    let .Some(e) = end else { p.wrong(if quote == '\'' { "<singled quoted>" } else { "<double quoted>" }, "<none>")?; return "" }
+    let raw = "${p.text[p.at + 1..e]}"
+    p.at = e + 1
+    if quote == '\'' { raw.replace("\\'", "'").replace("\\\\", "\\") } else { raw.replace("\\\"", "\"").replace("\\\\", "\\") }
+}
+
+/// Whether a character can begin a value.
+priv fn starts_word(b: u8) -> bool {
+    b == '!' || b >= '#' && b <= '&' || b >= '(' && b <= '+' || b >= '-' && b <= '<' || b >= '>' && b <= 'Z' || b >= '\\' && b <= 'z' || b >= '|'
+}
+
+priv fn in_first(b: u8) -> bool {
+    is_blank(b) || b >= 28 && b <= 31 || b == '!' || b >= '#' && b <= '&' || b >= '(' && b <= '+' || b >= '-' && b <= '\\' || b >= '^' && b <= '|' || b >= '~'
+}
+
+priv fn in_second(b: u8) -> bool {
+    is_blank(b) || b >= 28 && b <= 31 || b == '!' || b >= '#' && b <= '&' || b >= '(' && b <= '+' || b >= '-' && b <= '<' || b >= '>'
+}
+
+/// A value without quotes, up to what ends it. `\,` is a comma. No characters past U+FFFF.
+priv fn Short.word(mut p: Short, first: bool) -> str {
+    let from = p.at
+    let i = from
+    while i < p.text.len() {
+        let b = p.text.byte(i)
+        if b == '\\' && i + 1 < p.text.len() && p.text.byte(i + 1) == ',' { i += 2; continue }
+        if b >= 0xf0 { break }
+        if !(if i == from { starts_word(b) } else if first { in_first(b) } else { in_second(b) }) { break }
+        i += 1
+    }
+    p.at = i
+    let piece = "${p.text[from..i]}"
+    std.text.trim_end(piece.replace("\\,", ","))
+}

@@ -1,0 +1,317 @@
+/// `aws sso login`: gets a token by way of a person's browser, and keeps it where the reference does.
+namespace aws
+
+/// What an SSO session or an older profile says of where to log in.
+pub struct Portal {
+    pub url: str
+    pub place: str
+    /// The name of the session; an older profile has none.
+    pub session: Option<str> = .None
+    pub scopes: Option<Vec<str>> = .None
+}
+
+pub const USUAL_SCOPE: str = "sso:account:access"
+
+pub fn split_scopes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") { let scope = part.trim(); if scope != "" { out.push("$scope") } }
+    out
+}
+
+priv fn missing_in(held: V) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["sso_start_url", "sso_region"] { if held.get(key).is_none() { out.push(key.clone()) } }
+    out
+}
+
+pub fn session_portal(s: Session, name: str) -> Portal fails { Stop } {
+    let held = s.sso_sessions.copy_of(name)
+    if held.is_null() { fail bad_config("The specified sso-session does not exist: \"$name\"") }
+    let gone = missing_in(held)
+    if gone.len() > 0 { fail bad_config("Missing the following required SSO configuration values: ${std.text.join(gone, ", ")}. ") }
+    Portal { url: held.str_of("sso_start_url"), place: held.str_of("sso_region"), session: .Some(name.clone()), scopes: if held.get("sso_registration_scopes").is_some() { .Some(split_scopes(held.str_of("sso_registration_scopes"))) } else { .None } }
+}
+
+pub fn sso_login(a: Asks, top: Top) -> u8 needs { World } fails { Stop } {
+    let own = top.s.scoped()?
+    let name = a.text("sso_session") ?? own.str_of("sso_session")
+    let portal = if name != "" { session_portal(top.s, name)? } else {
+        let gone = missing_in(own)
+        if gone.len() > 0 { fail bad_config("Missing the following required SSO configuration values: ${std.text.join(gone, ", ")}. To make sure this profile is properly configured to use SSO, please run: aws configure sso") }
+        Portal { url: own.str_of("sso_start_url"), place: own.str_of("sso_region") }
+    }
+    let _ = log_in(portal, top, !a.is("no_browser"), a.is("use_device_code"), true)?
+    print("Successfully logged into Start URL: ${portal.url}\n")
+    0
+}
+
+/// `do_sso_login`: a token, new unless one that is kept will do.
+pub fn log_in(p: Portal, top: Top, opens: bool, by_code: bool, anew: bool) -> V needs { World } fails { Stop } {
+    let key = sha1_hex(p.session ?? p.url)
+    let through_browser = p.session.is_some() && !by_code
+    // The reference listens before all else, and says so when it can't.
+    let ear: Option<Ear> = if through_browser { .Some(Ear.open()?) } else { .None }
+    let held = if anew { V.Null } else { cached(TOKENS_DIR, key) }
+    if held.get("expiresAt").is_some() && seconds_left(held.copy_of("expiresAt")) >= 900 {
+        if move ear is .Some(e) { e.close() }
+        return held
+    }
+    let token = match move ear {
+        .Some(e) => { let got = try with_redirect(p, top, opens, e); e.close(); got? }
+        .None => with_code(p, top, opens)?
+    }
+    keep(TOKENS_DIR, key, token)
+    token
+}
+
+priv fn expired() -> Stop { general("The pending authorization to retrieve an SSO token has expired. The login flow to retrieve an SSO token must be restarted.") }
+
+/// This program's name with the service, which is kept until it runs out.
+priv fn registered(mut c: Client, p: Portal, redirect: Option<str>) -> V needs { World } fails { Stop } {
+    let scopes: V = match p.scopes { .Some(l) => { let out: Vec<V> = []; for x in l { out.push(text_of(x)) }; .List(out) }, .None => .Null }
+    let facts = Dict.new()
+    facts.push("region", text_of(p.place))
+    facts.push("scopes", scopes.clone())
+    facts.push("session_name", match p.session { .Some(n) => text_of(n), .None => .Null })
+    facts.push("startUrl", text_of(p.url))
+    facts.push("tool", .Str("botocore"))
+    let key = sha1_hex(json_text(.Map(facts), Style { indent: 0 }))
+    let held = cached(TOKENS_DIR, key)
+    if held.get("expiresAt").is_some() && seconds_left(held.copy_of("expiresAt")) >= 900 {
+        let for_browser = if held.copy_of("grantTypes") is .List(l) { let found = false; for x in l { if py_str(x) == "authorization_code" { found = true } }; found } else { false }
+        if for_browser == redirect.is_some() { return held }
+    }
+    let ask = Dict.new()
+    ask.push("clientName", .Str("botocore-client-${p.session ?? "${std.sys.Clock.wall().ns / 1_000_000_000}"}"))
+    ask.push("clientType", .Str("public"))
+    let grants: V = .List([.Str("authorization_code"), .Str("refresh_token")])
+    if redirect is .Some(url) {
+        if !scopes.truthy() { scopes = .List([.Str(USUAL_SCOPE)]) }
+        ask.push("grantTypes", grants.clone())
+        ask.push("redirectUris", .List([text_of(url)]))
+        ask.push("issuerUrl", text_of(p.url))
+    }
+    if scopes.truthy() { ask.push("scopes", scopes.clone()) }
+    let v = c.must(c.op_named("RegisterClient"), .Map(ask), .None)?
+    let ends = When { wall: std.num.parse_i64(py_str(wanted(v, "clientSecretExpiresAt")?)) ?? 0 }.zulu()
+    let out = Dict.new()
+    out.push("clientId", wanted(v, "clientId")?)
+    out.push("clientSecret", wanted(v, "clientSecret")?)
+    out.push("expiresAt", .Str(ends))
+    if scopes.truthy() { out.push("scopes", scopes) }
+    if redirect.is_some() { out.push("grantTypes", grants) }
+    keep(TOKENS_DIR, key, .Map(out.clone()))
+    .Map(out)
+}
+
+priv fn wanted(v: V, key: str) -> V fails { Stop } { match v.get(key) { .Some(x) => x.to_owned(), .None => fail general("'$key'") } }
+
+/// The token of an answer with what is kept beside it.
+priv fn login_token(v: V, p: Portal, registration: V) -> V needs { World } fails { Stop } {
+    let ends = std.sys.Clock.wall().ns / 1_000_000_000 + (std.num.parse_i64(py_str(wanted(v, "expiresIn")?)) ?? 0)
+    let out = Dict.new()
+    out.push("startUrl", text_of(p.url))
+    out.push("region", text_of(p.place))
+    out.push("accessToken", wanted(v, "accessToken")?)
+    out.push("expiresAt", .Str(When { wall: ends }.zulu()))
+    out.push("clientId", registration.copy_of("clientId"))
+    out.push("clientSecret", registration.copy_of("clientSecret"))
+    out.push("registrationExpiresAt", registration.copy_of("expiresAt"))
+    if v.get("refreshToken") is .Some(t) { out.push("refreshToken", t.to_owned()) }
+    .Map(out)
+}
+
+priv fn login_client(p: Portal, top: Top) -> Client needs { World } fails { Stop } {
+    inner("sso-oidc", top.s, top.g, .Some(p.place.clone()), false, Lender.none())?
+}
+
+// With a code that a person types into any browser.
+
+priv fn with_code(p: Portal, top: Top, opens: bool) -> V needs { World } fails { Stop } {
+    let c = login_client(p, top)?
+    let registration = registered(mut c, p, .None)?
+    let ask = Dict.new()
+    ask.push("clientId", registration.copy_of("clientId"))
+    ask.push("clientSecret", registration.copy_of("clientSecret"))
+    let start = ask.clone()
+    start.push("startUrl", text_of(p.url))
+    let begun = c.must(c.op_named("StartDeviceAuthorization"), .Map(start), .None)?
+    for key in ["expiresIn", "deviceCode", "userCode", "verificationUri", "verificationUriComplete"] { let _ = wanted(begun, key)? }
+    let pause = match begun.get("interval") { .Some(n) => std.num.parse_i64(py_str(n)) ?? 5, .None => 5 }
+    let form = Dict.new()
+    form.push("grantType", .Str("urn:ietf:params:oauth:grant-type:device_code"))
+    form.push("clientId", registration.copy_of("clientId"))
+    form.push("clientSecret", registration.copy_of("clientSecret"))
+    form.push("deviceCode", begun.copy_of("deviceCode"))
+    // It may be allowed already, and then nobody needs to be asked.
+    let first = true
+    loop {
+        match c.ask(c.op_named("CreateToken"), .Map(form.clone()), .None)? {
+            .Ok(v) => return login_token(v, p, registration)?
+            .Err(f) => match f.code {
+                "SlowDownException" => pause += 5
+                "AuthorizationPendingException" => {}
+                "ExpiredTokenException" => fail expired()
+                _ => fail refused_call(f.line("CreateToken"))
+            }
+        }
+        if first { first = false; send_person(begun.str_of("verificationUri"), begun.str_of("verificationUriComplete"), begun.str_of("userCode"), opens); continue }
+        std.sys.Clock.sleep(std.time.millis(1000 * pause))
+    }
+}
+
+/// Says where to go, and goes there.
+priv fn send_person(url: str, whole: str, code: str, opens: bool) needs { World } {
+    if opens {
+        print("Attempting to automatically open the SSO authorization page in your default browser.\nIf the browser does not open or you wish to use a different device to authorize this request, open the following URL:\n\n$url\n")
+        if code != "" { print("\nThen enter the code:\n\n$code\n") }
+        open_browser(whole)
+        return
+    }
+    print("Browser will not be automatically opened.\nPlease visit the following URL:\n\n$url\n")
+    if code != "" { print("\nThen enter the code:\n\n$code\n\nAlternatively, you may visit the following URL which will autofill the code upon loading:\n$whole\n") }
+}
+
+// With a page that sends the browser back to this machine.
+
+priv fn with_redirect(p: Portal, top: Top, opens: bool, ear: view Ear) -> V needs { World } fails { Stop } {
+    let c = login_client(p, top)?
+    let registration = registered(mut c, p, .Some("http://127.0.0.1/oauth/callback"))?
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+    let verifier: str = ""
+    while verifier.len() < 64 {
+        let some = try { std.sys.Random.bytes(64)? } catch { _ => fail general("No random bytes from the system") }
+        // Those above the last whole multiple would make some letters likelier than others.
+        for b in some { if b < 198 && verifier.len() < 64 { let k = (b % 66).to_u64(); verifier.push(letters[k..k + 1]) } }
+    }
+    let state = match try std.Uuid.v4() { .Ok(u) => u.text(), .Err(_) => fail general("No random bytes from the system") }
+    let back = "http://127.0.0.1:${ear.port}/oauth/callback"
+    let ask = Dict.new()
+    ask.push("clientName", .Str("temp"))
+    ask.push("clientType", .Str("public"))
+    let home = c.home(c.op_named("RegisterClient"), ask)?
+    let u = split_url(home)
+    let form: Vec<(str, str)> = [("response_type", "code"), ("client_id", registration.str_of("clientId")), ("redirect_uri", back.clone()), ("state", state.clone()), ("code_challenge_method", "S256"),
+        ("scopes", match p.scopes { .Some(l) => if l.len() > 0 { std.text.join(l, " ") } else { USUAL_SCOPE }, .None => USUAL_SCOPE })]
+    let parts: Vec<str> = []
+    for q in form { parts.push("${quote(q.0, "")}=${quote(q.1, "")}") }
+    let challenge = to_base64(std.crypto.sha256(verifier).to_vec()).replace("+", "-").replace("/", "_").replace("=", "")
+    let url = "${u.scheme}://${u.authority}/authorize?${std.text.join(parts, "&")}&code_challenge=$challenge"
+    send_person(url, url, "", opens)
+    let .Some(came) = ear.wait()? else { fail general("Error loading authorization code: Failed to retrieve an authorization code.") }
+    if came.1 != state { fail general("Error loading authorization code: State parameter does not match expected value.") }
+    let last = Dict.new()
+    last.push("grantType", .Str("authorization_code"))
+    last.push("clientId", registration.copy_of("clientId"))
+    last.push("clientSecret", registration.copy_of("clientSecret"))
+    last.push("redirectUri", .Str(back))
+    last.push("codeVerifier", .Str(verifier))
+    last.push("code", .Str(came.0))
+    match c.ask(c.op_named("CreateToken"), .Map(last), .None)? {
+        .Ok(v) => login_token(v, p, registration)?
+        .Err(f) => fail if f.code == "ExpiredTokenException" { expired() } else { refused_call(f.line("CreateToken")) }
+    }
+}
+
+/// Where the browser comes back to. The reference listens on every address of the machine; this one
+/// only on its own, which is all that the browser is sent to.
+priv linear struct Ear { fd: std.os.Fd, port: u16 }
+
+priv fn Ear.open() -> Ear needs { World } fails { Stop } {
+    try {
+        let fd = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        match try std.sys.Net.local_port(fd) { .Ok(port) => Ear { fd: move fd, port }, .Err(e) => { std.sys.Net.close_quiet(move fd); fail e } }
+    } catch { std.sys.IoError { kind, .. } => fail general("Unable to initialize the OAuth 2.0 authorization callback handler: ${os_error(kind)} \n You may use --use-device-code to fall back to the device code flow which does not require the callback handler.") }
+}
+
+priv fn Ear.close(move e: Ear) needs { World } { let Ear { fd, .. } = move e; std.sys.Net.close_quiet(move fd) }
+
+/// The code and the state the browser comes back with, or `None` when it brings an error.
+priv fn Ear.wait(e: view Ear) -> Option<(str, str)> needs { World } fails { Stop } {
+    let until = std.sys.Clock.wall().ns + 600_000_000_000
+    loop {
+        let left = until - std.sys.Clock.wall().ns
+        if left <= 0 { fail expired() }
+        if !readable(e.fd, left.to_u64()) { continue }
+        let fd = try { std.sys.Net.accept(e.fd)? } catch { _ => continue }
+        let path = answer_browser(fd)
+        std.sys.Net.close_quiet(move fd)
+        let all = path.split("#")[0]
+        let cut = all.find("?") ?? all.len()
+        let code: Option<str> = .None
+        let state: Option<str> = .None
+        let wrong = false
+        for part in "${all[cut..]}".replace("?", "").split("&") {
+            let mid = part.find("=") ?? part.len()
+            if mid + 1 >= part.len() { continue }
+            let value = unquoted("${part[mid + 1..]}".replace("+", " "))
+            match unquoted("${part[..mid]}".replace("+", " ")) { "error" => wrong = true, "code" => if code.is_none() { code = .Some(value) }, "state" => if state.is_none() { state = .Some(value) }, _ => {} }
+        }
+        if wrong { return .None }
+        if code is .Some(c) { if state is .Some(s) { return .Some((c, s)) } }
+    }
+}
+
+/// Whether something comes within the time.
+pub fn readable(fd: std.os.Fd, nanos: u64) -> bool needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() ?? return false
+    let found = false
+    let events: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok() { found = (std.sys.Poll.wait(mut poll, mut events, .Some(nanos)) ?? 0) > 0 }
+    std.sys.Poll.close(mut poll) ?? ()
+    found
+}
+
+/// Reads a request, shows the page that says how it went, and returns the path that was asked for.
+priv fn answer_browser(fd: std.os.Fd) -> str needs { World } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < 65536 && readable(fd, 10_000_000_000) {
+        if (std.sys.Net.recv_upto(fd, mut got, 8192) ?? 0) == 0 { break }
+        if std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") { break }
+    }
+    let line = std.text.from_utf8_lossy(got.view_of()).split("\r\n")[0].split(" ")
+    if line.len() < 2 { return "" }
+    if line[0] != "GET" { let _ = try std.sys.Net.send(fd, "HTTP/1.0 501 Unsupported method\r\nConnection: close\r\n\r\n"); return "" }
+    let _ = try std.sys.Net.send(fd, "HTTP/1.0 200 OK\r\nServer: AWS CLI/2.27.2\r\n\r\n")
+    let _ = try std.sys.Net.send(fd, SSO_PAGE)
+    let _ = try std.sys.Net.shutdown_write(fd)
+    line[1].clone()
+}
+
+/// `webbrowser.open_new_tab`: what `BROWSER` names, or else what the machine has.
+priv fn open_browser(url: str) needs { World } {
+    for own in (Vars.var("BROWSER") ?? "").split(":") {
+        if own == "" { continue }
+        // `%s` is where the address goes. Without it, all of it is the name of a program.
+        let words: Vec<str> = if own.contains("%s") { shell_split(own) ?? [] } else { [own.clone(), "%s"] }
+        if words.len() == 0 { continue }
+        let behind = words[words.len() - 1] == "&"
+        if behind { let _ = words.pop() ?? "" }
+        for i in 1..words.len() { words[i] = words[i].replace("%s", url) }
+        if start(words, behind) { return }
+    }
+    let screen = (Vars.var("DISPLAY") ?? "") != "" || (Vars.var("WAYLAND_DISPLAY") ?? "") != ""
+    let known: Vec<str> = if std.os.target() is .MacOs { ["/usr/bin/open"] } else if screen { ["xdg-open", "x-www-browser", "firefox", "google-chrome", "chromium", "chromium-browser"] } else { [] }
+    for name in known { if on_path(name) && start([name.clone(), url.clone()], true) { return } }
+    if (Vars.var("TERM") ?? "") != "" { for name in ["www-browser", "links", "elinks", "lynx", "w3m"] { if on_path(name) && start([name.clone(), url.clone()], false) { return } } }
+}
+
+pub fn on_path(name: str) -> bool needs { Vars, std.sys.Fs } {
+    if name.starts_with("/") { return std.sys.Fs.exists(name) ?? false }
+    for dir in (Vars.var("PATH") ?? "").split(":") { if std.sys.Fs.exists(if dir == "" { name.clone() } else { "$dir/$name" }) ?? false { return true } }
+    false
+}
+
+/// Starts a program, and says whether that went well; one that is left behind is not waited for.
+priv fn start(words: Vec<str>, behind: bool) -> bool needs { World } {
+    let c = std.sys.command(if behind { "/bin/sh" } else { words[0].clone() })
+    if behind {
+        let line: str = ""
+        for w in words { line.push("${shell_quoted(w)} ") }
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, "$line </dev/null &")
+    } else { for i in 1..words.len() { std.sys.arg(mut c, words[i]) } }
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    match try std.sys.Process.run_status(c) { .Ok(o) => o.status is .Code { code: 0 }, .Err(_) => false }
+}

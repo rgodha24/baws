@@ -1,0 +1,45 @@
+/// The environment and what else of the machine stays as it was when the command began.
+namespace aws
+
+/// Unlike `std.sys.Env`, tasks beside each other can read it.
+pub shareable service Vars {
+    fn var(name: str) -> Option<str>;
+    /// Every one, as `NAME=value`.
+    fn all() -> Vec<str>;
+    /// The directory the command runs in.
+    fn here() -> str;
+    /// The kernel's name and release, and the machine, as `uname` has them.
+    fn kernel() -> (str, str, str);
+}
+
+pub struct Kept { all: Vec<(str, str)>, here: str, uname: std.os.UtsName }
+
+pub fn kept_vars() -> Kept needs { std.sys.Env, std.sys.FsSys, std.os.UnameSys } {
+    let all: Vec<(str, str)> = []
+    for v in std.sys.Env.vars_bytes() { all.push((std.text.from_utf8_lossy(v.key.view_of()), std.text.from_utf8_lossy(v.value.view_of()))) }
+    let uname = std.os.UtsName { bytes: [0u8; 1536] }
+    let _ = std.os.UnameSys.uname(mut uname)
+    Kept { all, here: std.sys.cwd() ?? "/", uname }
+}
+
+pub layer Vars.Live(move kept: Kept): Vars {
+    fn var(name: str) -> Option<str> {
+        for v in kept.all { if v.0 == name { return .Some(v.1.clone()) } }
+        .None
+    }
+    fn all() -> Vec<str> {
+        let out: Vec<str> = []
+        for v in kept.all { out.push("${v.0}=${v.1}") }
+        out
+    }
+    fn here() -> str { kept.here.clone() }
+    fn kernel() -> (str, str, str) { (uname_field(kept.uname, 0), uname_field(kept.uname, 2), uname_field(kept.uname, 4)) }
+}
+
+/// Each field has as much room as the system gives it, and ends at a zero.
+priv fn uname_field(name: std.os.UtsName, i: u64) -> str {
+    let from: u64 = i * (if std.os.target() is .MacOs { 256 } else { 65 })
+    let to = from
+    while name.bytes[to] != 0 { to += 1 }
+    std.text.from_utf8_lossy(name.bytes[from..to])
+}
