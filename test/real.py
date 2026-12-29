@@ -7,6 +7,8 @@ and so is what returns secrets. DIR/.aws has the credentials: give it a copy wit
 --out, which gets private data; what may hold secrets is kept there as a hash only. `--check` runs nothing.
 """
 import argparse, concurrent.futures, hashlib, json, os, re, shlex, shutil, statistics, subprocess, sys, tempfile, time, urllib.error, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + '/../gen')
+import ref
 
 ENV = {'AWS_PROFILE', 'AWS_REGION', 'AWS_DEFAULT_REGION', 'AWS_DEFAULT_OUTPUT', 'AWS_PAGER', 'AWS_MAX_ATTEMPTS'}
 READS = re.compile(r'(describe|list|get|head|batch-get|search|lookup|filter)-[a-z0-9-]+$')
@@ -144,7 +146,7 @@ def status(url):
 
 def main():
     a = argparse.ArgumentParser(); a.add_argument('commands'); a.add_argument('only', nargs='?', default=''); a.add_argument('--home'); a.add_argument('--out')
-    a.add_argument('--ours', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '../out/baws')); a.add_argument('--reference', default=shutil.which('aws'))
+    a.add_argument('--ours', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '../out/baws')); a.add_argument('--reference', default=ref.find())
     a.add_argument('--jobs', type=int, default=3); a.add_argument('--times', type=int, default=0); a.add_argument('--timeout', type=int, default=60); a.add_argument('--check', action='store_true')
     o = a.parse_args()
     lines = [l.rstrip('\n') for l in open(o.commands) if l.strip() and not l.startswith('#') and re.search(o.only, l)]

@@ -1,0 +1,8 @@
+{
+  "version": "0.1.2",
+  "sha256": {
+    "baws-linux-arm64.tar.gz": "e43844158f8f4a9253b7cbff483d8baffb105d92647283b1b1741a5bbb45922c",
+    "baws-linux-x64.tar.gz": "792706170ed02e4b3a49b3263580b0ef070860c9494b867d7a977a12ada0bd74",
+    "baws-macos-arm64.tar.gz": "cc0fa9595645c838aa5257777dae68ac67c590c1b6793d704fd929ef8457ef34"
+  }
+}

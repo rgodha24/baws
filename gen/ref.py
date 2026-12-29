@@ -1,10 +1,19 @@
 """Finds the reference AWS CLI on this machine and makes its Python package importable.
 
 Run scripts here with `gen/py SCRIPT`, which picks the interpreter the CLI itself uses."""
-import os, re, shutil, sys
+import os, re, shutil, subprocess, sys
+
+def find():
+    """AWS_REF, or `aws` where that is the Python program and not baws under its name, or else the one flake.nix pins."""
+    aws = os.environ.get('AWS_REF') or shutil.which('aws')
+    if aws and open(aws, 'rb').read(2) == b'#!': return aws
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    link = root + '/out/reference'
+    if not os.path.exists(link): subprocess.run(['nix', 'build', root + '#reference', '--out-link', link], check=True)
+    return link + '/bin/aws'
 
 def wrapped():
-    aws = os.path.realpath(os.environ.get('AWS_REF') or shutil.which('aws'))
+    aws = os.path.realpath(find())
     inner = os.path.join(os.path.dirname(aws), '.aws-wrapped')
     return inner if os.path.exists(inner) else aws
 

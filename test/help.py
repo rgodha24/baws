@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + '/../gen')
 import ref
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OURS, REF = os.environ.get('OURS', ROOT + '/out/baws'), shutil.which('aws')
+OURS, REF = os.environ.get('OURS', ROOT + '/out/baws'), ref.find()
 HOME = tempfile.mkdtemp(prefix='help-', dir='/var/tmp')
 CAT, LESS = shutil.which('cat'), os.path.dirname(shutil.which('less') or '/')
 ENV = {'HOME': HOME, 'PATH': os.path.dirname(CAT) + ':' + os.path.dirname(shutil.which('sh')), 'PAGER': 'cat', 'AWS_EC2_METADATA_DISABLED': 'true'}

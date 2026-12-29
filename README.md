@@ -43,6 +43,9 @@ nothing else has to be installed.
 A Mac refuses what a browser downloaded and Apple doesn't know: get the archive with `curl`, or run
 `xattr -d com.apple.quarantine baws`.
 
+With Nix, `nix run github:rgodha24/baws -- s3 ls`, or take `packages.<system>.baws` from the flake. `packages.<system>.aws` is the
+same with the name `aws` too, to put in place of the real one.
+
 ## Build
 
 ```sh
